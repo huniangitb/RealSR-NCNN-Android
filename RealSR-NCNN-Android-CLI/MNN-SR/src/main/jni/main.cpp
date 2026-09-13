@@ -9,6 +9,7 @@
 #include <regex>
 #include <mutex>
 #include <condition_variable>
+#include <cmath>
 
 //#undef min
 //#undef max
@@ -129,7 +130,8 @@ static void print_usage() {
     fprintf(stderr, "  -o output-path       output image path (jpg/png/webp/bmp/tiff) or directory\n");
     fprintf(stderr, "  -s scale             upscale ratio (4, default=4)\n");
     fprintf(stderr,
-            "  -t tile-size         tile size (>=32/0=auto, default=0) can be 0,0,0 for multi-gpu\n");
+            "  -t tile-size         max tile size in pixels (>=2048: pixel budget, tile edge = floor(sqrt(N)/64)*64;\n"
+            "                       32..1024: legacy fixed edge length; 0=auto(65536), default=0)\n");
     fprintf(stderr, "  -m model-path        realsr model path (default=models-DF2K_JPEG)\n");
     //fprintf(stderr,
     //        "  -g gpu-id            gpu device to use (-1=cpu, default=auto) can be 0,1,2 for multi-gpu\n");
@@ -152,9 +154,10 @@ static void print_usage() {
     fprintf(stderr,
             "  -d decensor-mode     remove censor mode (Not=-1, Mosaic=0, default=-1)\n");
     fprintf(stderr, "  -T                   enable GPU(WIDE) operator tuning (first run slow, result cached; default=off)\n");
-    fprintf(stderr, "  -P prepadding        tile boundary padding pixels (Real-ESRGAN=10, CUGAN 2x=18/3x=14/4x=19, default=4 for .mnn)\n");
-    fprintf(stderr, "  -l load-opt          tile load optimization (0=legacy, 1=merged matrix convert, default=0)\n");
-    fprintf(stderr, "  -B blend             cross-tile blending (0=hard crop paste, 1=cross-dissolve at seams, default=1)\n");
+    fprintf(stderr, "  -P prepadding        tile boundary padding pixels (Real-ESRGAN=10, CUGAN 2x=18/3x=14/4x=19, default=12 for .mnn)\n");
+    fprintf(stderr, "  -l load-opt          tile load pipeline (0=sync load+infer, 1=prefetch next tile during inference, default=0)\n");
+    fprintf(stderr, "  -B blend             cross-tile stitching (0=hard crop paste, 1=cross-dissolve at seams, default=1)\n");
+    fprintf(stderr, "  -R / -r              reflect pre-padding of whole image, ON by default (-r disables: fall back to zero-padding edge tiles)\n");
 }
 
 class Task {
@@ -506,8 +509,10 @@ int main(int argc, char **argv)
     // 与 CLI 选项对齐的参数: 切块边界填充 / 切块加载优化
     int prepadding = 0;          // -P: 切块边界填充(Real-ESRGAN=10, Real-CUGAN 2x=18/3x=14/4x=19)
     bool prepadding_set = false; // 是否显式传 -P(区分 "-P 0" 与未设置, 未设置才套默认值)
-    int loadOpt = 0;             // -l: 切块加载优化(0=legacy, 1=矩阵合并 convert)
-    int blendMode = 1;           // -B: 跨 tile 交叉溶解(0=硬裁剪拼接, 1=混合, 默认1)
+    int loadOpt = 0;             // -l: 切块加载优化(0=同步, 1=预取流水线)
+    int blendMode = 1;           // -B: 拼接方式(0=硬拼, 1=交叉溶解, 默认1)
+                                 // 注: halo+core(-B 2/-H)经真机 PSNR/SSIM 实测质量性能均劣于交叉溶解, 已移除
+    bool reflectPad = true;      // -R 镜像预扩边(默认开启, -r 关闭回退零填充旧语义)
 
 #if _WIN32
     setlocale(LC_ALL, "");
@@ -576,7 +581,7 @@ int main(int argc, char **argv)
     }
 #else // _WIN32
     int opt;
-    while ((opt = getopt(argc, argv, "b:i:o:s:c:d:t:m:g:j:f:vxhk:e:p:TP:l:B:")) != -1) {
+    while ((opt = getopt(argc, argv, "b:i:o:s:c:d:t:m:g:j:f:vxhk:e:p:TP:l:B:Rr")) != -1) {
         switch (opt) {
             case 'i':
                 inputpath = optarg;
@@ -641,7 +646,13 @@ int main(int argc, char **argv)
                 loadOpt = atoi(optarg);      // 切块加载优化(与 JNI -l 对齐)
                 break;
             case 'B':
-                blendMode = atoi(optarg);    // 跨 tile 交叉溶解(0=硬裁剪, 1=混合)
+                blendMode = atoi(optarg);    // 拼接方式(0=硬拼, 1=交叉溶解)
+                break;
+            case 'R':
+                reflectPad = true;           // 镜像预扩边(默认已开, 显式传入兼容旧脚本)
+                break;
+            case 'r':
+                reflectPad = false;          // 关闭镜像预扩边, 回退零填充旧语义
                 break;
             case 'h':
             default:
@@ -739,8 +750,8 @@ int main(int argc, char **argv)
 #else
     if (model.find(PATHSTR("models-")) != path_t::npos || model.ends_with(".mnn")) {
 #endif
-        if (!prepadding_set) {   // 仅在未显式 -P(含 -P 0)时设默认 4
-            prepadding = 4;
+        if (!prepadding_set) {   // 仅在未显式 -P(含 -P 0)时设默认 12
+            prepadding = 12;     // 真机扫描实测: 12 接近 P=16 的接缝质量峰值(接缝 SSIM 0.796 vs 0.801)且无额外耗时
         }
     }
     else {
@@ -884,13 +895,24 @@ int main(int argc, char **argv)
             // (tilesize-2*prepadding)过小, 边缘 tile 大量 copyMakeBorder 黑边, 拼接输出错乱;
             // 且设备端 MNN 对部分模型在 128x128 输入有推理 bug(64/256 正常), 统一 256 规避。
             tilesize = 256;
+        } else if (tilesize >= 2048) {
+            // 像素量语义: -t N(>=2048) = 单 tile 最大输入像素预算,
+            // 边长取 <=sqrt(N) 的最大 64 倍数(与 GUI 滑条 64 步进对齐), 钳位 [64,1024]。
+            // 例: 262144 -> 512, 65536 -> 256。变长切块下实际块数仍为 ceil(W/T)*ceil(H/T) 最少值。
+            long long edge = (long long)std::llround(std::sqrt((double)tilesize));
+            edge = edge / 64 * 64;
+            if (edge < 64) edge = 64;
+            if (edge > 1024) edge = 1024;
+            fprintf(stderr, "tile pixel budget %d -> tile edge %lld\n", tilesize, edge);
+            tilesize = (int)edge;
         }
         if (tilesize < 64)
             tilesize = 64;
         mnnsr.tilesize = tilesize;
         mnnsr.prepadding = prepadding;
-        mnnsr.load_opt = loadOpt;   // -l 切块加载优化(与 JNI -l 对齐)
-        mnnsr.doBlend = (blendMode != 0);   // -B 跨 tile 交叉溶解(默认开启)
+        mnnsr.load_opt = loadOpt;   // -l 切块加载优化(0=同步, 1=预取流水线)
+        mnnsr.doBlend = (blendMode == 1);       // -B 1 交叉溶解, -B 0 硬拼
+        mnnsr.reflectPad = reflectPad;          // -R 镜像预扩边
         if (backend_type >= 0 && backend_type <= 14)
             mnnsr.backend_type = static_cast<MNNForwardType>(backend_type);
         mnnsr.tuneMode = tuneMode;   // -T 开启 GPU WIDE 调优

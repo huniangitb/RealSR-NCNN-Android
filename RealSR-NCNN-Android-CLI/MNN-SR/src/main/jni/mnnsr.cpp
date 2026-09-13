@@ -25,6 +25,23 @@
 
 using namespace MNN;
 
+MNN::CV::ImageProcess *MNNSR::createPretreat() {
+    // 用旧版 5 参 API 创建 ImageProcess(BGR->目标, /255 归一化)。
+    // 此前改用 Config API(create(Config)) 后在设备(Android libMNN)上 convert 输出全 0
+    // (本机 Linux libMNN 正常), 旧 API 与 5c79fad 时代(设备验证正常)一致。
+    // meanVals_ = {0,0,0}, normVals_ = {1/255,1/255,1/255}(见 mnnsr.h)。
+    if (color == ColorType::RGB)
+        return MNN::CV::ImageProcess::create(MNN::CV::BGR, MNN::CV::RGB, meanVals_, 3, normVals_, 3);
+    if (color == ColorType::GRAY || color == ColorType::Gray2YCbCr ||
+        color == ColorType::Gray2YUV)
+        return MNN::CV::ImageProcess::create(MNN::CV::BGR, MNN::CV::GRAY, meanVals_, 3, normVals_, 3);
+    if (color == ColorType::YCbCr)
+        return MNN::CV::ImageProcess::create(MNN::CV::BGR, MNN::CV::YCrCb, meanVals_, 3, normVals_, 3);
+    if (color == ColorType::YUV)
+        return MNN::CV::ImageProcess::create(MNN::CV::BGR, MNN::CV::YUV, meanVals_, 3, normVals_, 3);
+    return nullptr;
+}
+
 MNNSR::MNNSR(int color_type, int decensor_mode) {
     this->decensor_mode = decensor_mode;
     if (decensor_mode > 0) {
@@ -33,30 +50,17 @@ MNNSR::MNNSR(int color_type, int decensor_mode) {
     }
     color = static_cast<ColorType>(color_type);
     // 统一用 Config 创建 ImageProcess: wrap=ZERO 使 convert 越界采样填 setPadding 值,
-    // 配合 setMatrix 平移可从原图直接裁剪+padding(切块加载优化), 与 legacy 的
+    // 配合 setMatrix 平移可从原图直接裁剪+padding, 与 legacy 的
     // copyMakeBorder(BORDER_CONSTANT, 0) 填充语义一致。
-    // 用旧版 5 参 API 创建 ImageProcess(BGR->目标, /255 归一化)。
-    // 此前改用 Config API(create(Config)) 后在设备(Android libMNN)上 convert 输出全 0
-    // (本机 Linux libMNN 正常), 旧 API 与 5c79fad 时代(设备验证正常)一致。
-    // meanVals_ = {0,0,0}, normVals_ = {1/255,1/255,1/255}(见 mnnsr.h)。
-    if (color == ColorType::RGB)
-        pretreat_ = std::shared_ptr<MNN::CV::ImageProcess>(
-                MNN::CV::ImageProcess::create(MNN::CV::BGR, MNN::CV::RGB, meanVals_, 3, normVals_, 3));
-    else if (color == ColorType::GRAY || color == ColorType::Gray2YCbCr ||
-             color == ColorType::Gray2YUV) {
-        model_channel = 1;
-        pretreat_ = std::shared_ptr<MNN::CV::ImageProcess>(
-                MNN::CV::ImageProcess::create(MNN::CV::BGR, MNN::CV::GRAY, meanVals_, 3, normVals_, 3));
-    } else if (color == ColorType::YCbCr) {
-        pretreat_ = std::shared_ptr<MNN::CV::ImageProcess>(
-                MNN::CV::ImageProcess::create(MNN::CV::BGR, MNN::CV::YCrCb, meanVals_, 3, normVals_, 3));
-    } else if (color == ColorType::YUV) {
-        pretreat_ = std::shared_ptr<MNN::CV::ImageProcess>(
-                MNN::CV::ImageProcess::create(MNN::CV::BGR, MNN::CV::YUV, meanVals_, 3, normVals_, 3));
-    } else {
+    if (color != ColorType::RGB && color != ColorType::GRAY && color != ColorType::Gray2YCbCr &&
+        color != ColorType::Gray2YUV && color != ColorType::YCbCr && color != ColorType::YUV) {
         fprintf(stderr, "color space error\n");
         exit(1);
     }
+    if (color == ColorType::GRAY || color == ColorType::Gray2YCbCr ||
+        color == ColorType::Gray2YUV)
+        model_channel = 1;
+    pretreat_.reset(createPretreat());
     pretreat_->setPadding(0);
 }
 
@@ -66,6 +70,7 @@ MNNSR::~MNNSR() {
         return;
     }
     MNN::Tensor::destroy(input_tensor);
+    MNN::Tensor::destroy(input_tensor2);
     MNN::Tensor::destroy(output_tensor);
     interpreter->releaseSession(session);
     interpreter->releaseModel();
@@ -396,83 +401,129 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
     int outWidth = inWidth * scale;
     int outHeight = inHeight * scale;
 
-    // 等宽切块 (5c79fad 语义):
-    // 1) 固定 tile 输入尺寸 = tilesize(含 2*prepadding), 有效区 tileWidth = tilesize - 2*prepadding;
-    // 2) xtiles = ceil(inWidth/tileWidth), 所有 tile 等宽(不削边缘像素);
-    // 3) 余数通过重新分配 prepadding 吸收: xtiles*(tilesize-2*preP) + preP = inWidth,
-    //    使最后一个 tile 的有效区多出 preP, 完整覆盖边缘像素, 且每个 tile 输入都是满 tilesize(无黑边浪费)。
-    // 背景: 634df5d 引入的 computeTileSizes 变宽切分(中心大块)削减边缘 tile,
-    // 边缘 tile 有效区被削小/输入非满幅, 推理拼接后出现条状条纹(9~14dB vs 正常 26dB);
-    // 3a047f7 已等宽化但仍是"前 n-1 满块 + 尾部余数小块"(480 -> [108,108,108,108,48]),
-    // 尾块有效区过小(48px)且输入仅 68px(大量黑边), 边缘仍被切像素。本实现完全回退 5c79fad 语义。
-    int tileWidth = tilesize - prepadding * 2;
-    int tileHeight = tilesize - prepadding * 2;
+    // 变长切块(最少块数):
+    // 1) 单 tile 最大有效区 maxValid = tilesize - 2*prepadding;
+    // 2) nx = ceil(inWidth/maxValid), ny = ceil(inHeight/maxValid) —— 块数理论下限;
+    // 3) 各 tile 有效宽高按 inWidth/nx 均匀分配(±1 吸收余数), 输入 = 有效区 + prepadding 上下文,
+    //    图像外侧缺上下文的边用 0 填充(与旧 copyMakeBorder(BORDER_CONSTANT) 语义一致),
+    //    无固定 tilesize 的黑边浪费, 也不再需要 prepadding 重分配公式;
+    // 4) 输入形状 = (有效宽+2p, 有效高+2p), 均匀分配下宽/高各最多 2 种取值 → 最多 4 种形状,
+    //    按形状分桶连续推理, 仅形状切换时 resizeTensor/resizeSession(GPU 后端 resize 有重编译开销)。
+    int p = prepadding;
+    int maxValidW = tilesize - 2 * p;
+    int maxValidH = tilesize - 2 * p;
+    if (maxValidW < 32) maxValidW = 32;   // 防御: prepadding 过大时保底有效区
+    if (maxValidH < 32) maxValidH = 32;
 
-    uint xtiles = (inWidth + tileWidth - 1) / tileWidth;
-    uint ytiles = (inHeight + tileHeight - 1) / tileHeight;
+    uint nx = (uint)((inWidth + maxValidW - 1) / maxValidW);
+    uint ny = (uint)((inHeight + maxValidH - 1) / maxValidH);
+    if (nx < 1) nx = 1;
+    if (ny < 1) ny = 1;
 
-    int xPrepadding = prepadding, yPrepadding = prepadding;
-
-    // 待重新分配的像素数(水平)
-    int left = inWidth % tileWidth;
-    if (xtiles > 1 && left > 0) {
-        if (left < prepadding) {
-            // 倒数第2个tile的prepadding已经包含了推理结果
-            xtiles--;
-        }
-        else {
-            if ((left + 1) / 2 <= prepadding)
-                xtiles--;
-            // xtiles * (tilesize - 2 * xPrepadding) + xPrepadding = inWidth
-            int xPrepaddingCand = (xtiles * tilesize - inWidth) / (2 * xtiles - 1);
-            // 余量守卫: 当 inWidth 接近 tilesize 的整数倍时, 重分配会把 prepadding 撑爆
-            // (枚举验证 inWidth=129..138,237..305,... 时 xPrepadding 达 15~42, 远超配置值),
-            // 使重叠带/源越界扩大, 边缘 tile 有效区过小。此时放弃重分配,
-            // 回退为原始 prepadding + tileWidth(=tilesize-2*prepadding), 块数保持 ceil(inWidth/tileWidth)
-            // 的 5c79fad 语义, 最后一块吸收余数(见下方 out_tile_w 分支), 保证最少块数且不浪费黑边。
-            if (xPrepaddingCand > prepadding) {
-                xPrepadding = prepadding;
-                tileWidth = tilesize - prepadding * 2;
-            }
-            else {
-                xPrepadding = xPrepaddingCand;
-                tileWidth = tilesize - xPrepadding * 2;
-            }
-        }
-    }
-    // 待重新分配的像素数(垂直)
-    left = inHeight % tileHeight;
-    if (ytiles > 1 && left > 0) {
-        if (left < prepadding) {
-            // 倒数第2个tile的prepadding已经包含了推理结果
-            ytiles--;
-        }
-        else {
-            if ((left + 1) / 2 <= prepadding)
-                ytiles--;
-            // ytiles * (tilesize - 2 * yPrepadding) + yPrepadding = inHeight
-            int yPrepaddingCand = (ytiles * tilesize - inHeight) / (2 * ytiles - 1);
-            if (yPrepaddingCand > prepadding) {
-                yPrepadding = prepadding;
-                tileHeight = tilesize - prepadding * 2;
-            }
-            else {
-                yPrepadding = yPrepaddingCand;
-                tileHeight = tilesize - yPrepadding * 2;
-            }
-        }
+    std::vector<int> colW(nx), rowH(ny);
+    for (;;) {   // 均匀分配; 守卫: 单块超 maxValid 则加块重排(理论上不触发)
+        bool tooBig = false;
+        colW.assign(nx, 0); rowH.assign(ny, 0);
+        for (uint i = 0; i < nx; i++)
+            colW[i] = inWidth / (int)nx + (i < (uint)(inWidth % (int)nx) ? 1 : 0);
+        for (uint j = 0; j < ny; j++)
+            rowH[j] = inHeight / (int)ny + (j < (uint)(inHeight % (int)ny) ? 1 : 0);
+        if (*std::max_element(colW.begin(), colW.end()) > maxValidW) { nx++; tooBig = true; }
+        if (*std::max_element(rowH.begin(), rowH.end()) > maxValidH) { ny++; tooBig = true; }
+        if (!tooBig) break;
     }
 
-    // 等宽数组(供既有 colOffs/rowOffs 循环结构复用)
-    std::vector<int> colWidths(xtiles, tileWidth);
-    std::vector<int> rowHeights(ytiles, tileHeight);
-    std::vector<int> colOffs(xtiles + 1, 0), rowOffs(ytiles + 1, 0);
-    for (uint i = 0; i < xtiles; i++) colOffs[i + 1] = colOffs[i] + colWidths[i];
-    for (uint i = 0; i < ytiles; i++) rowOffs[i + 1] = rowOffs[i] + rowHeights[i];
+    std::vector<int> colOffs(nx + 1, 0), rowOffs(ny + 1, 0);
+    for (uint i = 0; i < nx; i++) colOffs[i + 1] = colOffs[i] + colW[i];
+    for (uint j = 0; j < ny; j++) rowOffs[j + 1] = rowOffs[j] + rowH[j];
+
+    // 单形状钳制模式(MNN_SR_FIXED_SHAPE=1 环境变量): GPU resizeSession 开销过大的回退开关,
+    // 全部 tile 统一 tilesize×tilesize 输入(右侧/下侧多出部分补 0), 块数不变, 输入形状仅 1 种。
+    static const bool fixedShape = [] {
+        const char *e = getenv("MNN_SR_FIXED_SHAPE");
+        return e && e[0] == '1';
+    }();
+
+    // 镜像预扩边(-R): 整图一次性扩 p 像素(BORDER_REFLECT), 各 tile 的输入上下文
+    // (含图像外侧)全部从扩边图裁取 —— 边缘 tile 不再零填充, 消除输出四周发暗带
+    // (官方 pre_pad 的 reflect 语义)。网格/接缝位置/输出尺寸仍按原图计算, 输出无需裁回
+    // (写回坐标不变); 扩边图坐标 = 原图坐标 + srcOff。
+    // fixedShape 模式(统一 tilesize 输入)可能越界读扩边图, 两者不叠加(fixedShape 优先)。
+    cv::Mat paddedRef;
+    const cv::Mat *src = &inimage;
+    int srcOff = 0;
+    if (reflectPad && p > 0 && !fixedShape) {
+        cv::copyMakeBorder(inimage, paddedRef, p, p, p, p, cv::BORDER_REFLECT);
+        src = &paddedRef;
+        srcOff = p;
+    }
+
+    struct TileJob {
+        uint xi, yi;
+        int x0, y0, w, h;      // 有效区(原图坐标)
+        int inX0, inY0;        // 输入 ROI 左上(原图坐标)
+        int lpad, tpad;        // 图像边缘侧的零填充像素(输入左侧/上侧)
+        int inW, inH;          // 模型输入尺寸(有效区 + prepadding 上下文)
+    };
+
+    // 生成 tile 序列: mask 全 0 的 tile 直接三次插值放大贴回, 不进推理序列;
+    // 其余按输入形状分桶(std::map 同形状连续), 最小化 resizeSession 次数。
+    std::map<std::pair<int, int>, std::vector<TileJob>> groups;
+    uint totalInfer = 0;
+    for (uint yi = 0; yi < ny; yi++) {
+        for (uint xi = 0; xi < nx; xi++) {
+            TileJob tj;
+            tj.xi = xi; tj.yi = yi;
+            tj.x0 = colOffs[xi]; tj.y0 = rowOffs[yi];
+            tj.w = colW[xi]; tj.h = rowH[yi];
+            if (!inMask.empty()) {
+                cv::Mat maskTile = inMask(cv::Rect(tj.x0, tj.y0, tj.w, tj.h));
+                if (cv::countNonZero(maskTile) == 0) {
+                    cv::Mat inputTile = inimage(cv::Rect(tj.x0, tj.y0, tj.w, tj.h));
+                    cv::Mat outputTile;
+                    cv::resize(inputTile, outputTile, cv::Size(tj.w * scale, tj.h * scale), 0, 0,
+                        cv::INTER_CUBIC);
+                    outputTile.copyTo(
+                        outimage(cv::Rect(tj.x0 * scale, tj.y0 * scale, outputTile.cols,
+                            outputTile.rows)));
+                    skiped_tile++;
+                    continue;
+                }
+            }
+            tj.inW = fixedShape ? (int)tilesize : tj.w + 2 * p;
+            tj.inH = fixedShape ? (int)tilesize : tj.h + 2 * p;
+            if (reflectPad && !fixedShape) {
+                // 扩边图坐标: 图像外侧上下文也真实存在, 张量布局无零填充带
+                tj.lpad = 0;
+                tj.tpad = 0;
+                tj.inX0 = tj.x0 + srcOff - p;
+                tj.inY0 = tj.y0 + srcOff - p;
+            } else {
+                tj.lpad = std::max(0, p - tj.x0);
+                tj.tpad = std::max(0, p - tj.y0);
+                tj.inX0 = std::max(0, tj.x0 - p);
+                tj.inY0 = std::max(0, tj.y0 - p);
+            }
+            groups[std::make_pair(tj.inW, tj.inH)].push_back(tj);
+            totalInfer++;
+        }
+    }
+    if (fixedShape && groups.size() > 1) {
+        // 钳制模式全部归并为一组, 避免重复 resize(形状相同)
+        std::vector<TileJob> all;
+        for (auto &g : groups)
+            all.insert(all.end(), g.second.begin(), g.second.end());
+        groups.clear();
+        groups[std::make_pair((int)tilesize, (int)tilesize)] = std::move(all);
+    }
 
     fprintf(stderr,
-        "process tiles: %d x %d, tilesize: %d -> %d %d, prepadding: %d -> %d %d\n",
-        xtiles, ytiles, tilesize, tileWidth, tileHeight, prepadding, xPrepadding, yPrepadding);
+        "process tiles: %u infer + %u skipped (grid %ux%u), maxTile: %d, prepadding: %d, input shapes: %zu%s\n",
+        totalInfer, skiped_tile, nx, ny, tilesize, p, groups.size(),
+        fixedShape ? " [fixed-shape]" : "");
+#ifdef MNN_LOAD_PROFILE
+    const uint shapeCount = (uint)groups.size();
+#endif
 
     high_resolution_clock::time_point begin = high_resolution_clock::now();
     high_resolution_clock::time_point time_print_progress;
@@ -487,6 +538,7 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
     // 全图浮点缓冲。
     cv::Mat accum;
     cv::Mat weightMap;
+    std::vector<float> wxCache;   // blend 列权重缓存(跨 tile 复用, 避免 tile 循环内反复分配)
     if (doBlend) {
         accum.create(outHeight, outWidth, CV_32FC3);
         weightMap.create(outHeight, outWidth, CV_32FC1);
@@ -496,112 +548,180 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
 
     //    cv::Mat imageOut(outHeight, outWidth, inimage.type()); // 填充灰色背景
 
-    for (uint yi = 0; yi < ytiles; yi++) {
-        // 从inimage中裁剪出含padding的tile （但是四边的tile需要再次padding）
-        int tileH = rowHeights[yi];
-        int in_tile_y0 = (rowOffs[yi] - yPrepadding);
-        if (in_tile_y0 < 0)
-            in_tile_y0 = 0;
-        int in_tile_y1 = (rowOffs[yi + 1] + yPrepadding);
-        if (in_tile_y1 > inHeight)
-            in_tile_y1 = inHeight;
-        // 从tile推理结果去除padding部分
-        int out_tile_y0 = scale * yPrepadding;
+    // ---- tile 加载原语: 从原图裁 ROI + 图像边缘侧补 0, convert 写入指定 host tensor ----
+    // (取代旧 load_opt 矩阵映射路径; 内部 tile 走 ROI+step 紧凑采样, 无中间 Mat 分配)
+    auto convertTile = [&](const TileJob &tj, MNN::Tensor *dst) {
+        MNN::CV::ImageProcess *ip =
+            (dst == input_tensor2 && pretreat2_) ? pretreat2_.get() : pretreat_.get();
+        // ROI 右/下边界: 有效区 + prepadding 上下文, 钳到源图内;
+        // reflectPad 时 inX0/inY0 为扩边图坐标(srcOff 已计入), 源始终够宽(无零填充带)
+        const cv::Mat &S = *src;
+        int roiW = std::min(S.cols, tj.x0 + srcOff + tj.w + p) - tj.inX0;
+        int roiH = std::min(S.rows, tj.y0 + srcOff + tj.h + p) - tj.inY0;
+        int rpad = tj.inW - tj.lpad - roiW;
+        int bpad = tj.inH - tj.tpad - roiH;
+        cv::Mat roi = S(cv::Rect(tj.inX0, tj.inY0, roiW, roiH));
+        if (tj.lpad || tj.tpad || rpad || bpad) {
+            // 图像外侧缺上下文时补零(未开启 -R 的旧行为);
+            // 开启 -R 后此处不会触发(扩边图已提供全部上下文)
+            cv::Mat padded;
+            cv::copyMakeBorder(roi, padded, tj.tpad, bpad, tj.lpad, rpad,
+                cv::BORDER_CONSTANT, cv::Scalar(0));
+            ip->convert(padded.data, padded.cols, padded.rows, (int)padded.step[0], dst);
+        } else {
+            ip->convert(roi.data, roi.cols, roi.rows, (int)roi.step[0], dst);
+        }
+    };
 
-        // 绘制到outimage的位置
-        int out_y0 = rowOffs[yi] * scale;
-        // 5c79fad 语义: 最后一块有效区吸收余数(xtiles*tileWidth+xPrepadding=inWidth)
-        int out_tile_h = (yi + 1 == ytiles) ? inHeight * scale - out_y0 : tileH * scale;
+    // ---- load_opt=1 预取流水线: worker 线程把下一 tile 的裁剪/补边/convert 与当前 tile 的
+    // GPU 推理重叠, 消除"推理等待加载"的串行空档。双 host 输入 tensor 交替使用。
+    // 单 tile / 非连续图 / 总块数<2 时自动退回同步路径。
+    // (reflectPad 时源为扩边图 paddedRef, copyMakeBorder 输出必连续)
+    bool usePipe = (load_opt >= 1) && src->isContinuous() && totalInfer >= 2;
+    std::mutex pfMtx;
+    std::condition_variable pfCv, pfDoneCv;
+    bool pfHasJob = false, pfBusy = false, pfQuit = false;
+    TileJob pfJob;
+    MNN::Tensor *pfDst = nullptr;
+    std::thread pfThread;
+    auto waitPfIdle = [&]() {
+        std::unique_lock<std::mutex> lk(pfMtx);
+        // 必须同时等 pfHasJob=false: 任务已投递但 worker 尚未取走时 pfBusy 仍为 false,
+        // 提前返回会导致主线程复用 worker 正在写的 tensor(竞态)
+        pfDoneCv.wait(lk, [&] { return !pfBusy && !pfHasJob; });
+    };
+    auto stopPrefetch = [&]() {
+        {
+            std::lock_guard<std::mutex> lk(pfMtx);
+            pfQuit = true;
+        }
+        pfCv.notify_all();
+        if (pfThread.joinable())
+            pfThread.join();
+    };
+    // RAII: 任意路径退出 process(含出错/取消 return)都先停掉预取线程
+    struct PfGuard {
+        std::function<void()> fn;
+        ~PfGuard() { if (fn) fn(); }
+    } pfGuard{stopPrefetch};
 
-        for (uint xi = 0; xi < xtiles; xi++) {
-            int tileW = colWidths[xi];
+    // 形状切换: 仅形状变化时 resizeTensor/resizeSession(GPU 后端 resize 开销大);
+    // host input/output tensor 同步重建(与 setInputSize 相同流程, 支持非正方形)。
+    // 重建前必须排空预取(在途任务引用旧 host tensor)。
+    int curW = 0, curH = 0;
+#ifdef MNN_LOAD_PROFILE
+    double prof_resize = 0;
+#endif
+    auto resizeTo = [&](int w, int h) {
+        if (w == curW && h == curH)
+            return;
+#ifdef MNN_LOAD_PROFILE
+        high_resolution_clock::time_point tp_resize = high_resolution_clock::now();
+#endif
+        if (pfThread.joinable())
+            waitPfIdle();
+        // 注意: resizeTensor 参数顺序为 (batch, channel, height, width),
+        // 传反会导致非正方形 tile 输出宽高调换(旧代码恒为正方形未暴露)
+        interpreter->resizeTensor(interpreter_input, 1, model_channel, h, w);
+        interpreter->resizeSession(session);
+        interpreter_input = interpreter->getSessionInput(session, nullptr);
+        interpreter_output = interpreter->getSessionOutput(session, nullptr);
+        MNN::Tensor *newIn = new MNN::Tensor(interpreter_input,
+            nchw_ ? MNN::Tensor::CAFFE : MNN::Tensor::TENSORFLOW);
+        MNN::Tensor *newOut = new MNN::Tensor(interpreter_output,
+            nchw_ ? MNN::Tensor::CAFFE : MNN::Tensor::TENSORFLOW);
+        MNN::Tensor::destroy(input_tensor);
+        MNN::Tensor::destroy(output_tensor);
+        input_tensor = newIn;
+        output_tensor = newOut;
+        input_buffer = input_tensor->host<float>();
+        output_buffer = output_tensor->host<float>();
+        if (usePipe) {
+            MNN::Tensor *newIn2 = new MNN::Tensor(interpreter_input,
+                nchw_ ? MNN::Tensor::CAFFE : MNN::Tensor::TENSORFLOW);
+            MNN::Tensor::destroy(input_tensor2);
+            input_tensor2 = newIn2;
+        }
+        curW = w;
+        curH = h;
+#ifdef MNN_LOAD_PROFILE
+        prof_resize += duration_cast<duration<double>>(high_resolution_clock::now() - tp_resize).count();
+#endif
+    };
+
+    if (usePipe) {
+        if (!pretreat2_) {
+            pretreat2_.reset(createPretreat());
+            if (pretreat2_)
+                pretreat2_->setPadding(0);
+        }
+        if (!pretreat2_) {
+            // 第二 ImageProcess 创建失败(未知 color), 退回同步路径
+            usePipe = false;
+        } else {
+            pfThread = std::thread([&]() {
+                std::unique_lock<std::mutex> lk(pfMtx);
+                while (true) {
+                    pfCv.wait(lk, [&] { return pfQuit || pfHasJob || cancelFlag_; });
+                    if (pfQuit || (cancelFlag_ && !pfHasJob))
+                        break;
+                    if (cancelFlag_ && pfHasJob) {
+                        // 取消请求: 丢弃未开始的任务, 主线程 waitPfIdle 直接通过
+                        pfHasJob = false;
+                        pfBusy = false;
+                        pfDoneCv.notify_all();
+                        break;
+                    }
+                    TileJob tj = pfJob;
+                    MNN::Tensor *dst = pfDst;
+                    pfHasJob = false;
+                    pfBusy = true;
+                    lk.unlock();
+                    convertTile(tj, dst);
+                    lk.lock();
+                    pfBusy = false;
+                    pfDoneCv.notify_all();
+                }
+            });
+        }
+    }
+
+    auto postJob = [&](const TileJob &tj, MNN::Tensor *dst) {
+        std::unique_lock<std::mutex> lk(pfMtx);
+        pfDoneCv.wait(lk, [&] { return !pfBusy && !pfHasJob; });   // 上一任务必须已结束并被取走
+        pfJob = tj;
+        pfDst = dst;
+        pfHasJob = true;
+        lk.unlock();
+        pfCv.notify_all();
+    };
+
+    uint doneCnt = skiped_tile;   // 已完成 tile 数(含 mask 跳过)
+    for (auto &kv : groups) {
+        const int gw = kv.first.first, gh = kv.first.second;
+        std::vector<TileJob> &jobs = kv.second;
+        resizeTo(gw, gh);
+        MNN::Tensor *cur = input_tensor;
+        MNN::Tensor *nxt = input_tensor2;
+        const size_t gj = jobs.size();
+        bool filled = false;   // cur 是否已含当前 tile 数据(上一轮预取完成)
+        for (size_t k = 0; k < gj; k++) {
+            TileJob &tj = jobs[k];
 #ifdef MNN_LOAD_PROFILE
             high_resolution_clock::time_point tp_stage = high_resolution_clock::now();
 #endif
+            const bool pipeHere = usePipe && nxt && (k + 1 < gj);
+            if (pipeHere)
+                postJob(jobs[k + 1], nxt);   // 下一 tile 的加载与本次推理重叠
+            if (!filled)
+                convertTile(tj, cur);        // 首 tile/非流水线路径: 同步加载
 
-            if (!inMask.empty()) {
-                // 5c79fad 语义: 最后一块 mask 尺寸吸收余数(inWidth-colOffs[xi])
-                int x0 = colOffs[xi], x = (xi + 1 == xtiles) ? inWidth - colOffs[xi] : tileW;
-                int y0 = rowOffs[yi], y = (yi + 1 == ytiles) ? inHeight - rowOffs[yi] : tileH;
-                cv::Mat maskTile = inMask(cv::Rect(x0, y0, x, y));
-
-                // 判断maskTile是否全部为0
-                if (cv::countNonZero(maskTile) == 0) {
-                    // 如果maskTile全部为0，跳过该tile
-                    cv::Mat inputTile = inimage(
-                        cv::Rect(x0, y0, x, y));
-                    cv::Mat outputTile;
-                    cv::resize(inputTile, outputTile, cv::Size(x * scale, y * scale), 0, 0,
-                        cv::INTER_CUBIC);
-
-                    outputTile.copyTo(
-                        outimage(cv::Rect(x0 * scale, y0 * scale, outputTile.cols,
-                            outputTile.rows)));
-                    skiped_tile++;
-                    continue;
-                }
-            }
-
-
-            // 从inimage中裁剪出含padding的tile （但是四边的tile需要再次padding）
-            int in_tile_x0 = (colOffs[xi] - xPrepadding);
-            if (in_tile_x0 < 0)
-                in_tile_x0 = 0;
-            int in_tile_x1 = (colOffs[xi + 1] + xPrepadding);
-            if (in_tile_x1 > inWidth)
-                in_tile_x1 = inWidth;
-
-            // 从tile推理结果去除padding部分
-            int out_tile_x0 = scale * xPrepadding;
-
-            // 绘制到outimage的位置
-            int out_x0 = colOffs[xi] * scale;
-            // 5c79fad 语义: 最后一块有效区吸收余数(xtiles*tileWidth+xPrepadding=inWidth)
-            int out_tile_w = (xi + 1 == xtiles) ? inWidth * scale - out_x0 : tileW * scale;
-
-            if (load_opt >= 1 && inimage.isContinuous()) {
-                // 优化路径: 用 ImageProcess 矩阵平移 + wrap=ZERO, 直接从原图裁剪+padding 一步 convert,
-                // 消除 inputTile/paddedTile 中间 Mat 的分配与全量拷贝(降低切块加载时间)。
-                int t = (yi == 0) ? yPrepadding : 0;
-                int l = (xi == 0) ? xPrepadding : 0;
-                MNN::CV::Matrix m;
-                // MNN ImageProcess::convert 用矩阵直接映射(实测验证): 采样 src = dest*sx + tx。
-                // 要 dest(x) 采样原图 (in_tile_x0 - l + x), 则 tx = in_tile_x0 - l。
-                // 注意: 此前误用 tx = l - in_tile_x0(逆矩阵语义), 导致非首 tile 采样全 0/错位。
-                m.setScaleTranslate(1.f, 1.f, (float)(in_tile_x0 - l), (float)(in_tile_y0 - t));
-                pretreat_->setMatrix(m);
-                pretreat_->convert((const uint8_t*)inimage.data, inWidth, inHeight,
-                    inimage.cols * inimage.channels(), input_tensor);
-            } else {
-                cv::Mat inputTile = inimage(cv::Rect(in_tile_x0, in_tile_y0, in_tile_x1 - in_tile_x0,
-                    in_tile_y1 - in_tile_y0));
-
-                cv::Mat paddedTile;
-                if (inputTile.cols < tilesize || inputTile.rows < tilesize) {
-                    int t = (yi == 0) ? yPrepadding : 0;
-                    int b = tilesize + in_tile_y0 - in_tile_y1 - t;
-                    int l = (xi == 0) ? xPrepadding : 0;
-                    int r = tilesize + in_tile_x0 - in_tile_x1 - l;
-                    cv::copyMakeBorder(inputTile, paddedTile, t, b, l, r, cv::BORDER_CONSTANT);
-
-                    pretreat_->convert(paddedTile.data, paddedTile.cols, paddedTile.rows,
-                        paddedTile.cols * paddedTile.channels(),
-                        input_tensor);
-                } else {
-                    // 优化1: 内部 tile 尺寸已为 tilesize, 跳过空 copyMakeBorder(0,0,0,0) 的全量拷贝。
-                    // ROI 的行距必须传 step(=整图行距), 传 cols*channels 会让 convert 按错位步长
-                    // 采样出剪切错乱的模型输入(表现为内部 tile 密集条纹伪影)。
-                    pretreat_->convert(inputTile.data, inputTile.cols, inputTile.rows,
-                        (int)inputTile.step[0],
-                        input_tensor);
-                }
-            }
-
-            bool r = interpreter_input->copyFromHostTensor(input_tensor);
 #ifdef MNN_LOAD_PROFILE
             prof_load += duration_cast<duration<double>>(high_resolution_clock::now() - tp_stage).count();
             tp_stage = high_resolution_clock::now();
 #endif
+
+            interpreter_input->copyFromHostTensor(cur);
 
             interpreter->runSession(session);
 #ifdef MNN_LOAD_PROFILE
@@ -617,9 +737,9 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
                     return -1;
 				}
 
-                // paddedTile 经 copyMakeBorder 补边后尺寸恒为 tilesize(优化路径不创建 paddedTile), 用 tilesize 等价替代
-                if (outputTile.cols != tilesize * scale || outputTile.rows != tilesize * scale) {
-                    float actual_model_scale = static_cast<float>(outputTile.cols) / static_cast<float>(tilesize);
+                // 变长切块: 期望输出尺寸随 tile 输入尺寸 (inW/inH) 变化
+                if (outputTile.cols != tj.inW * scale || outputTile.rows != tj.inH * scale) {
+                    float actual_model_scale = static_cast<float>(outputTile.cols) / static_cast<float>(tj.inW);
                     if (actual_model_scale > 1e-5) { // Avoid division by zero or invalid scale
                         this->interp_scale = static_cast<float>(scale) / actual_model_scale;
                         fprintf(stderr,
@@ -640,14 +760,25 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
 
             // After potential resizing, the outputTile should have dimensions corresponding to the target 'scale'.
             // Now, we double-check if the final tile size is as expected before cropping.
-            if (outputTile.cols != tilesize * scale || outputTile.rows != tilesize * scale) {
+            if (outputTile.cols != tj.inW * scale || outputTile.rows != tj.inH * scale) {
                 fprintf(stderr,
                     "[err] Post-interpolation tile size is still incorrect. Expected %dx%d, but got %dx%d. Aborting.\n",
-                    tilesize * scale, tilesize * scale, outputTile.cols, outputTile.rows);
+                    tj.inW * scale, tj.inH * scale, outputTile.cols, outputTile.rows);
                 return -1; // Critical error if even after correction the size is wrong
             }
-            // --- END: MODIFIED LOGIC ---
 
+            // 变长切块: 输出 tile 中有效区的偏移。张量第 0 列对应源图 inX0-lpad(前置零带)
+            // 或扩边图 inX0-srcOff(前置真实上下文), 有效区 (x0,y0) 之前恒有 p 列前置区:
+            // 偏移 = lpad + (x0+srcOff-inX0) = p。旧公式 (x0-inX0)*scale 在 x0=0 边缘 tile
+            // 和 -R 模式(此时 lpad=0, inX0 为扩边图坐标)下算出 0, 导致裁剪内容整体平移
+            // +p*scale: 轻则边缘错位, 重则 blend 角点覆盖窗钳位后 w<=0.5 守卫跳过,
+            // 暴露未初始化输出(接缝交点黑块)。marker 标记图实测: 修复前过渡 144(应 96)。
+            int out_tile_x0 = (tj.lpad + tj.x0 + srcOff - tj.inX0) * scale;
+            int out_tile_y0 = (tj.tpad + tj.y0 + srcOff - tj.inY0) * scale;
+            int out_tile_w = tj.w * scale;
+            int out_tile_h = tj.h * scale;
+            int out_x0 = tj.x0 * scale;
+            int out_y0 = tj.y0 * scale;
 
             cv::Rect cropRect(out_tile_x0, out_tile_y0, out_tile_w, out_tile_h);
             cv::Mat croppedTile = outputTile(cropRect);
@@ -663,13 +794,14 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
                 // 扩展区取模型对本 tile padding 上下文的重建(padding 是真实上下文, 其重建是合法内容)。
                 // 权重为以接缝为中心、宽 2*Ov 的线性斜坡, 相邻 tile 的斜坡互补(重叠区权重和恒为 1);
                 // 图像外侧边缘无邻居, 权重保持 1 不衰减。
+                // 变长切块下相邻 tile 侧的输入上下文恰为 prepadding, Ov 扩展始终有真实源;
                 // 注意: 不能把权重在有效区内衰减到 0(旧实现) —— 接缝两侧同时趋 0 造成零覆盖,
                 // 归一化守卫(w>0.5)跳过后暴露未初始化输出, 表现为每条 tile 边界的黑边。
-                const int Ov = prepadding * scale;
-                int dstX = out_x0 - ((xi > 0) ? Ov : 0);
-                int dstY = out_y0 - ((yi > 0) ? Ov : 0);
-                int dstX2 = out_x0 + out_tile_w + ((xi + 1 < xtiles) ? Ov : 0);
-                int dstY2 = out_y0 + out_tile_h + ((yi + 1 < ytiles) ? Ov : 0);
+                const int Ov = p * scale;
+                int dstX = out_x0 - ((tj.xi > 0) ? Ov : 0);
+                int dstY = out_y0 - ((tj.yi > 0) ? Ov : 0);
+                int dstX2 = out_x0 + out_tile_w + ((tj.xi + 1 < nx) ? Ov : 0);
+                int dstY2 = out_y0 + out_tile_h + ((tj.yi + 1 < ny) ? Ov : 0);
                 if (dstX < 0) dstX = 0;
                 if (dstY < 0) dstY = 0;
                 if (dstX2 > outWidth) dstX2 = outWidth;
@@ -680,8 +812,8 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
                 int reqSrcY0 = (int)out_tile_y0 - (out_y0 - dstY);
                 int srcX = std::max(0, reqSrcX0);
                 int srcY = std::max(0, reqSrcY0);
-                int srcX2 = std::min((int)(tilesize * scale), reqSrcX0 + (dstX2 - dstX));
-                int srcY2 = std::min((int)(tilesize * scale), reqSrcY0 + (dstY2 - dstY));
+                int srcX2 = std::min((int)(tj.inW * scale), reqSrcX0 + (dstX2 - dstX));
+                int srcY2 = std::min((int)(tj.inH * scale), reqSrcY0 + (dstY2 - dstY));
                 if (srcX2 <= srcX || srcY2 <= srcY) {
                     // 兜底: 无源可写, 直接硬拼接
                     croppedTile.copyTo(outimage(cv::Rect(out_x0, out_y0, croppedTile.cols, croppedTile.rows)));
@@ -698,33 +830,47 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
                     const float v0x = (float)out_x0, v1x = (float)(out_x0 + out_tile_w);
                     const float v0y = (float)out_y0, v1y = (float)(out_y0 + out_tile_h);
                     const float ramp = 2.0f * (float)Ov;
+                    // 预计算列权重 wx[xx](行内不变), 内层循环消除乘除与边界钳制
+                    if ((int)wxCache.size() < wW)
+                        wxCache.resize(wW);
+                    for (int xx = 0; xx < wW; xx++) {
+                        float wx = 1.0f;
+                        if (ramp > 0) {
+                            if (tj.xi > 0)
+                                wx = std::min(wx, ((covDstX + xx) - (v0x - Ov)) / ramp);
+                            if (tj.xi + 1 < nx)
+                                wx = std::min(wx, ((v1x + Ov) - (covDstX + xx)) / ramp);
+                            if (wx < 0) wx = 0; else if (wx > 1) wx = 1;
+                        }
+                        wxCache[xx] = wx;
+                    }
+                    // 行指针遍历, 消除 at<> 的每像素边界检查/除法开销
+                    const uchar *srcRow = tileSrc.ptr<uchar>(0);
+                    float *accRow = dstAcc.ptr<float>(0);
+                    float *wmRow = dstWm.ptr<float>(0);
+                    const size_t srcStep = tileSrc.step[0];
+                    const size_t accStep = dstAcc.step[0];
+                    const size_t wmStep = dstWm.step[0];
                     for (int yy = 0; yy < wH; yy++)
                     {
                         float wy = 1.0f;
                         if (ramp > 0) {
-                            if (yi > 0)
+                            if (tj.yi > 0)
                                 wy = std::min(wy, ((covDstY + yy) - (v0y - Ov)) / ramp);
-                            if (yi + 1 < ytiles)
+                            if (tj.yi + 1 < ny)
                                 wy = std::min(wy, ((v1y + Ov) - (covDstY + yy)) / ramp);
                             if (wy < 0) wy = 0; else if (wy > 1) wy = 1;
                         }
+                        const cv::Vec3b *s = (const cv::Vec3b *)(srcRow + yy * srcStep);
+                        cv::Vec3f *a = (cv::Vec3f *)((uchar *)accRow + yy * accStep);
+                        float *wm = (float *)((uchar *)wmRow + yy * wmStep);
                         for (int xx = 0; xx < wW; xx++)
                         {
-                            float wx = 1.0f;
-                            if (ramp > 0) {
-                                if (xi > 0)
-                                    wx = std::min(wx, ((covDstX + xx) - (v0x - Ov)) / ramp);
-                                if (xi + 1 < xtiles)
-                                    wx = std::min(wx, ((v1x + Ov) - (covDstX + xx)) / ramp);
-                                if (wx < 0) wx = 0; else if (wx > 1) wx = 1;
-                            }
-                            float w = wx * wy;
-                            const cv::Vec3b& s = tileSrc.at<cv::Vec3b>(yy, xx);
-                            cv::Vec3f& a = dstAcc.at<cv::Vec3f>(yy, xx);
-                            a[0] += (float)s[0] * w;
-                            a[1] += (float)s[1] * w;
-                            a[2] += (float)s[2] * w;
-                            dstWm.at<float>(yy, xx) += w;
+                            const float w = wxCache[xx] * wy;
+                            a[xx][0] += (float)s[xx][0] * w;
+                            a[xx][1] += (float)s[xx][1] * w;
+                            a[xx][2] += (float)s[xx][2] * w;
+                            wm[xx] += w;
                         }
                     }
                 }
@@ -737,18 +883,18 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
             high_resolution_clock::time_point end = high_resolution_clock::now();
             double time_span_print_progress = duration_cast<duration<double>>(
                 end - time_print_progress).count();
-            float progress_tile = (float)(yi * xtiles + xi + 1);
-            // 进度回调（JNI 桥接使用）：每个 tile 完成后上报 (已完成, 总数, 当前tile有效宽, 当前tile有效高)；
+            // 进度回调（JNI 桥接使用）：每个 tile 完成后上报 (已完成含跳过, 总数, 当前tile有效宽, 当前tile有效高)；
             // 返回 false 表示请求取消，提前退出整个处理
-            if (progressCallback_ && !progressCallback_(static_cast<int>(progress_tile), static_cast<int>(ytiles * xtiles), tileW, tileH))
+            if (progressCallback_ && !progressCallback_(static_cast<int>(doneCnt), static_cast<int>(nx * ny), tj.w, tj.h))
             {
                 fprintf(stderr, "progress callback cancel requested\n");
+                cancelFlag_ = true;   // worker 感知后丢弃在途任务, PfGuard 负责 join
                 return -1;
             }
-            if (time_span_print_progress > 0.5 || (yi + 1 == ytiles && xi + 3 > xtiles)) {
-                double progress = progress_tile / (ytiles * xtiles);
+            if (time_span_print_progress > 0.5 || doneCnt == (uint)nx * ny) {
+                double progress = (double)doneCnt / ((double)nx * ny);
                 // progress2 用于计算剩余时间，由于跳过的tile不会运行这段函数，因此不会出现分母为0或者分子为0的情况
-                double progress2 = (progress_tile - skiped_tile) / (ytiles * xtiles - skiped_tile);
+                double progress2 = (doneCnt - skiped_tile) / (double)(nx * ny - skiped_tile);
                 double time_span = duration_cast<duration<double>>(end - begin).count();
 #ifdef __ANDROID__
                 fprintf(stderr, "%5.2f%%\t[%5.2fs /%5.2f ETA]\n", progress * 100, time_span,
@@ -761,6 +907,15 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
 
                 time_print_progress = end;
             }
+
+            // 流水线收敛: 等待下一 tile 的预取完成(其 convert 已与本次推理+后处理重叠)
+            if (pipeHere)
+                waitPfIdle();
+            filled = pipeHere;
+            // 仅流水线模式交换双 tensor; -l 0 时 nxt 为 nullptr, 交换会让 cur 变空
+            if (usePipe)
+                std::swap(cur, nxt);
+            doneCnt++;
 
         }
     }
@@ -819,8 +974,8 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
 
 
 #ifdef MNN_LOAD_PROFILE
-    fprintf(stderr, "[profile] load=%.3fs infer=%.3fs post=%.3fs (tiles=%ux%u)\n",
-            prof_load, prof_infer, prof_post, xtiles, ytiles);
+    fprintf(stderr, "[profile] load=%.3fs infer=%.3fs post=%.3fs resize=%.3fs (infer tiles=%u, shapes=%zu)\n",
+            prof_load, prof_infer, prof_post, prof_resize, totalInfer, shapeCount);
 #endif
 
     // 把 GPU 调优结果写回 cache 文件: WIDE 调优在首次 resizeSession/推理时才真正执行,

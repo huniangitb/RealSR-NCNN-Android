@@ -5,6 +5,7 @@
 
 #include <string>
 #include <functional>
+#include <atomic>
 
 #include <opencv2/opencv.hpp>
 
@@ -67,10 +68,10 @@ public:
     uint prepadding;
     /**
      * 切块加载优化开关:
-     *  0 = legacy: 裁剪 ROI + copyMakeBorder 补 padding 后 convert(仅内部 tile 跳过空拷贝);
-     *  1 = 合并: 用 ImageProcess 矩阵平移 + wrap=ZERO 直接从原图裁剪+padding 一步 convert,
-     *      消除 paddedTile 的分配与全量拷贝(降低切块加载时间)。
-     * 默认 0: 合并路径曾因矩阵方向 bug 导致输入错位/推理异常, 修正后待真机验证再默认开启。
+     *  0 = 同步: 每 tile 裁剪/补边/convert 后立即推理(串行);
+     *  1 = 预取流水线: worker 线程把下一 tile 的裁剪/补边/convert 与当前 tile 的推理重叠,
+     *      双 host 输入 tensor 交替使用(单 tile/非连续图自动退回同步路径)。
+     * 默认 0。
      */
     int load_opt = 0;
 
@@ -78,10 +79,20 @@ public:
      * 跨 tile 混合开关(CLI -B):
      *  false = 硬裁剪直接拼(5c79fad/官方语义);
      *  true  = 交叉溶解: 写入窗口向相邻 tile 扩 prepadding*scale, 取模型对 padding
-     *          上下文的重建参与加权, 接缝两侧线性斜坡互补(权重和恒 1)。
+     *          上下文的重建参与加权, 接缝两侧线性斜坡互补(权重和恒为 1)。
      * 默认 true(CLI -B 0 关闭)。
+     * 注: 曾实现 halo+core(加宽真实上下文+只写有效区, -B 2/-H), 真机 PSNR/SSIM
+     * 实测接缝指标反而劣于交叉溶解且 tile 数 +50%(halo 侵占 maxValid), 已移除。
      */
     bool doBlend = true;
+
+    /**
+     * 镜像预扩边(CLI -R 默认开启, -r 关闭): process() 开头对整图做一次 prepadding 像素的
+     * BORDER_REFLECT 预扩边, 各 tile 的输入上下文(含图像外侧)从扩边图裁取 —— 图像边缘
+     * tile 不再零填充, 消除输出四周发暗带(官方 pre_pad 的 reflect 语义)。
+     * 切块网格/接缝位置/输出尺寸不受影响(网格仍按原图尺寸计算, 输出裁剪回原尺寸)。
+     */
+    bool reflectPad = true;
 
     /**
      * GPU 后端调优开关 (OpenCL/Vulkan):
@@ -106,9 +117,17 @@ private:
     MNN::Tensor *interpreter_output;
     MNN::Tensor *input_tensor;
     MNN::Tensor *output_tensor;
+    // 预取流水线(load_opt=1)专用: 第二 host 输入 tensor 与独立 ImageProcess,
+    // worker 线程写 input_tensor2, 主线程推 input_tensor, 交替角色避免竞争。
+    MNN::Tensor *input_tensor2 = nullptr;
     std::shared_ptr<MNN::CV::ImageProcess> pretreat_ = nullptr;
+    std::shared_ptr<MNN::CV::ImageProcess> pretreat2_ = nullptr;
+    // 按 color 配置新建 ImageProcess(构造函数与预取线程初始化共用), 失败返回 nullptr
+    MNN::CV::ImageProcess *createPretreat();
     const float meanVals_[3] = {0, 0, 0};
     const float normVals_[3] = {1.0 / 255, 1.0 / 255, 1.0 / 255};
+    // 预取流水线取消标志: 进度回调请求取消时置位, worker 线程感知后提前收尾
+    std::atomic<bool> cancelFlag_{false};
     bool cachemodel;
     int decensor_mode=-1;
     bool nchw_ = true;   // load 时的 tensor 布局标志(CAFFE=NCHW / TENSORFLOW=NHWC), 重建 host tensor 时必须一致
