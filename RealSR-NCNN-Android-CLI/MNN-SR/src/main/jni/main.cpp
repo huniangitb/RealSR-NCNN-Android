@@ -363,10 +363,17 @@ void *proc(void *args) {
         if (v.id == -233)
             break;
 
-        if (ptp->decensor_mode == -1)
-            mnnsr->process(v.inimage, v.outimage);
-        else
+        if (ptp->decensor_mode == -1) {
+            // 返回值必须检查: 推理失败(GPU CL ERROR / 取消)时 outimage 是半成品或未初始化,
+            // 直接 put 会把坏图保存到磁盘且提示 [done]。置空后复用 save 线程既有的
+            // "invalid result" 路径: 打印文件名并跳过写盘(不影响 -233 哨兵终止)。
+            if (mnnsr->process(v.inimage, v.outimage) != 0)
+                v.outimage.release();
+        } else {
+            // 注: decensor 的 -1 语义被重载(「未检测到马赛克」也返回 -1, 且已 copyTo 原图,
+            // 属于要正常保存的结果), 故此处不按返回值丢弃, 维持既有行为。
             mnnsr->decensor(v.inimage, v.outimage);
+        }
 
         tosave.put(v);
     }
@@ -490,6 +497,10 @@ int main(int argc, char **argv)
     high_resolution_clock::time_point prg_start = high_resolution_clock::now();
     int backend_type = MNN_FORWARD_OPENCL;
     int tuneMode = 0;   // -T: 开启 GPU WIDE 调优(默认关闭首跑快; GUI 对勾选模型附加 -T)
+    int tuneLevel = 0;  // -u 1: NORMAL 调优档(有界搜索, 调优快; 默认 0=WIDE)
+    int autoTile = 0;      // -a[N]: 自动探测最大可用 tile, N 为探测上限(默认 1024)
+    int autoTileCap = 1024;
+    int autoTileMargin = 0;   // -A: 探测结果保留余量(64 的倍数档数, 默认 0=不加余量)
     path_t inputpath;
     path_t outputpath;
     int scale = 4;
@@ -581,7 +592,7 @@ int main(int argc, char **argv)
     }
 #else // _WIN32
     int opt;
-    while ((opt = getopt(argc, argv, "b:i:o:s:c:d:t:m:g:j:f:vxhk:e:p:TP:l:B:Rr")) != -1) {
+    while ((opt = getopt(argc, argv, "b:i:o:s:c:d:t:m:g:j:f:vxhk:e:p:TP:l:B:Rra::A:u:")) != -1) {
         switch (opt) {
             case 'i':
                 inputpath = optarg;
@@ -637,6 +648,24 @@ int main(int argc, char **argv)
                 break;
             case 'T':
                 tuneMode = 1;   // 开启 GPU WIDE 调优(与 GUI 语义一致: -T=开启, 默认关闭)
+                break;
+            case 'u':
+                tuneLevel = atoi(optarg);   // -u 1 = NORMAL 档(仅 -T 开启时生效)
+                if (tuneLevel < 0 || tuneLevel > 1)
+                    tuneLevel = 0;
+                break;
+            case 'A':
+                autoTileMargin = atoi(optarg);
+                if (autoTileMargin < 0) autoTileMargin = 0;
+                break;
+            case 'a':
+                // -a 自动探测最大 tile; -a768 指定探测上限。结果写 <model>.tile<backend>
+                autoTile = 1;
+                if (optarg && optarg[0]) {
+                    int v = atoi(optarg);
+                    if (v >= 64 && v <= 8192)
+                        autoTileCap = v;
+                }
                 break;
             case 'P':
                 prepadding = atoi(optarg);   // 切块边界填充
@@ -915,7 +944,11 @@ int main(int argc, char **argv)
         mnnsr.reflectPad = reflectPad;          // -R 镜像预扩边
         if (backend_type >= 0 && backend_type <= 14)
             mnnsr.backend_type = static_cast<MNNForwardType>(backend_type);
-        mnnsr.tuneMode = tuneMode;   // -T 开启 GPU WIDE 调优
+        mnnsr.tuneMode = tuneMode;   // -T 开启 GPU 调优
+        mnnsr.tuneLevel = tuneLevel; // -u 1: NORMAL 档(仅 -T 时生效)
+        mnnsr.autoTile = (autoTile != 0);   // -a 自动探测最大 tile
+        mnnsr.autoTileCap = autoTileCap;
+        mnnsr.autoTileMargin = autoTileMargin;
 
         //fprintf(stderr, "model loaded, %d MB, %s\n", modelsize, modelsize > 10 ? "cache" : "not cache");
         mnnsr.scale = scale;

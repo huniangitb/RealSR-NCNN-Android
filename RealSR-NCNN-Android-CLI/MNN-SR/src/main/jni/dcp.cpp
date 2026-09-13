@@ -212,13 +212,21 @@ int DCP::process(const cv::Mat &inimage, cv::Mat &outimage, const cv::Mat &mask)
                            inMask.cols * inMask.channels(),
                            input_tensor2);
     }
-    interpreter->runSession(session);
+    // 返回值必须检查: 失败时 output tensor 内容未定义, 直接 TensorToCvMat 会得到坏图,
+    // 且随后 updateCacheFile 会把失败状态下的缓存写回(与 MNNSR::process 同样处理)。
+    MNN::ErrorCode runRet = interpreter->runSession(session);
+    if (runRet != MNN::NO_ERROR) {
+        fprintf(stderr, "[err] DCP runSession failed: %s\n", mnn_error_name(runRet));
+        return -1;
+    }
     outimage = TensorToCvMat();
 
 
-    if (cachemodel)
-        interpreter->
-                updateCacheFile(session);
+    if (cachemodel) {
+        MNN::ErrorCode cacheRet = interpreter->updateCacheFile(session);
+        if (cacheRet != MNN::NO_ERROR)
+            fprintf(stderr, "[warn] DCP updateCacheFile failed: %s\n", mnn_error_name(cacheRet));
+    }
     return 0;
 }
 
@@ -297,7 +305,13 @@ DCP::predict_region(const cv::Mat &ori, const std::vector<cv::Point> &region, co
 
     cv::Mat pred_img_array;
 
-    process(resized_crop_img, pred_img_array, resized_mask);
+    // 返回值必须检查: process 失败时 pred_img_array 为空, 空 Mat 进 cv::resize 会抛
+    // cv::Exception, 而 proc 线程(main.cpp)无 try/catch -> std::terminate -> 整批崩溃。
+    // 退回未处理的原图裁剪区(尺寸恰为 bounding_box): 该区域不去码, 但不影响其他区域。
+    if (process(resized_crop_img, pred_img_array, resized_mask) != 0 || pred_img_array.empty()) {
+        fprintf(stderr, "[warn] predict_region: 推理失败, 该区域保留原图\n");
+        return std::make_pair(crop_img.clone(), bounding_box);
+    }
 
 
 //    cv::Mat pred_img_array = predict(resized_crop_img, resized_mask, is_mosaic);

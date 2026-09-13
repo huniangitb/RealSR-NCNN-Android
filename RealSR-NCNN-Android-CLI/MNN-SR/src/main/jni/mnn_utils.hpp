@@ -5,6 +5,7 @@
 #define REALSR_NCNN_ANDROID_CLI_MNNSR_UTILS_HPP
 
 #include <string>
+#include <cstdio>   // snprintf (mnn_error_name 未知码格式化)
 #include "MNN/Tensor.hpp"
 #include "MNN/Interpreter.hpp"
 #include "MNN/ImageProcess.hpp"
@@ -38,6 +39,30 @@ static std::string get_backend_name(MNNForwardType backend_type) {
             return "Auto";
         default:
             return std::to_string(static_cast<int>(backend_type));
+    }
+}
+
+/**
+ * MNN ErrorCode 可读名称(runSession/updateCacheFile 失败诊断用)。
+ * 返回静态字符串, 未知码返回 "ErrorCode(n)" 形式的线程局部缓冲。
+ */
+static const char* mnn_error_name(MNN::ErrorCode code) {
+    switch (code) {
+        case MNN::NO_ERROR:           return "NO_ERROR";
+        case MNN::OUT_OF_MEMORY:      return "OUT_OF_MEMORY";
+        case MNN::NOT_SUPPORT:        return "NOT_SUPPORT";
+        case MNN::COMPUTE_SIZE_ERROR: return "COMPUTE_SIZE_ERROR";
+        case MNN::NO_EXECUTION:       return "NO_EXECUTION";
+        case MNN::INVALID_VALUE:      return "INVALID_VALUE";
+        case MNN::INPUT_DATA_ERROR:   return "INPUT_DATA_ERROR";
+        case MNN::CALL_BACK_STOP:     return "CALL_BACK_STOP";
+        case MNN::TENSOR_NOT_SUPPORT: return "TENSOR_NOT_SUPPORT";
+        case MNN::TENSOR_NEED_DIVIDE: return "TENSOR_NEED_DIVIDE";
+        default: {
+            static thread_local char buf[32];
+            snprintf(buf, sizeof(buf), "ErrorCode(%d)", static_cast<int>(code));
+            return buf;
+        }
     }
 }
 

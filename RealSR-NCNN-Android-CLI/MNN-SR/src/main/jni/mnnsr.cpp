@@ -18,6 +18,14 @@
 #include <vector>
 #include <string>
 #include <cmath>
+#include <memory>
+#include <functional>   // std::function (forkRun 隔离执行的判定闭包参数)
+#include <cstring>      // strstr (探测子进程 CL ERROR 快速扫描)
+#ifndef _WIN32
+#include <unistd.h>
+#include <sys/wait.h>
+#include <fcntl.h>
+#endif
 #include <algorithm>
 #include <vector>
 #include <cstdio> // For fprintf
@@ -174,8 +182,11 @@ int MNNSR::load(const std::string &modelpath, bool cachemodel,const bool nchw)
         // 选最优 LWS, 大模型首跑极慢且 GPU 满载(用户体验为卡死), 仅 tuneMode=1 时用。
         // MNN_GPU_MEMORY_IMAGE | MNN_GPU_TUNING_NONE —— 跳过调优, 首跑只编译 kernel,
         // 各设备首次运行快速可用(默认)。推理性能略低于调优后, 但可接受。
+        // tuneLevel(CLI -u): 0=WIDE(默认, 与 GUI 一致), 1=NORMAL(有界搜索, 调优时间大减,
+        // 性能待对比)。NORMAL 仅 OpenCL 有效。
+        int tuningLevel = (tuneLevel == 1) ? MNN_GPU_TUNING_NORMAL : MNN_GPU_TUNING_WIDE;
         config.numThread = tuneMode
-                ? (MNN_GPU_MEMORY_IMAGE | MNN_GPU_TUNING_WIDE)
+                ? (MNN_GPU_MEMORY_IMAGE | tuningLevel)
                 : (MNN_GPU_MEMORY_IMAGE | MNN_GPU_TUNING_NONE);
     }
 
@@ -221,11 +232,17 @@ int MNNSR::load(const std::string &modelpath, bool cachemodel,const bool nchw)
     // CLI 场景: 首次回调时输出 TUNING| 状态行(GUI 据此显示"正在调优", 仅实际调优时打印,
     // 缓存命中二次运行时无调优则不输出)与 TUNE_PROGRESS: done/total 机器进度行
     // (GUI 复用 PROGRESS 通道显示百分比, 覆盖式不刷屏)。
+    // 调优状态在每次 load 重置(同一实例换模型时不残留; 粘性标志尤其必须清)
+    tuningReported_ = false;
+    tuneDone_ = 0;
+    tuneTotal_ = 0;
     MNN::setGpuTuneProgressCallback([this](int done, int total) {
         if (!tuningReported_) {
             tuningReported_ = true;
             fprintf(stderr, "TUNING|模型算子调优中(首次运行较慢, 进度见下)...\n");
         }
+        tuneDone_ = done;
+        tuneTotal_ = total;
         fprintf(stderr, "TUNE_PROGRESS: %d/%d\n", done, total);
         if (progressCallback_) {
             progressCallback_(done, total, 0, 0);
@@ -234,6 +251,49 @@ int MNNSR::load(const std::string &modelpath, bool cachemodel,const bool nchw)
 
     // 可能对某些硬件取得正确推理结果有帮助
     //interpreter->setSessionHint(Interpreter::GEOMETRY_COMPUTE_MASK, 0);
+
+    // ---- 自动探测最大 tile(-a): 必须在正式 createSession 之前完成 ----
+    // 探测用 TUNING_NONE 的临时 session: 开 WIDE 时二分每步都会触发整轮调优(分钟级),
+    // 而 tile 上限由显存决定、与调优档位无关, 故探测与调优解耦。
+    if (autoTile) {
+        int cached = readTileCache(modelpath_);
+        if (cached > 0) {
+            fprintf(stderr, "probe: tile %d (cached)\n", cached);
+            tilesize = (uint)cached;
+        } else {
+            MNN::ScheduleConfig probeCfg = config;
+            if (backend_type != MNN_FORWARD_CPU)
+                probeCfg.numThread = (MNN_GPU_MEMORY_IMAGE | MNN_GPU_TUNING_NONE);
+            const auto pstart = std::chrono::high_resolution_clock::now();
+            int probed = probeMaxTileSize(probeCfg, autoTileCap, nchw);
+            const auto pdur = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::high_resolution_clock::now() - pstart);
+            if (probed > 0) {
+                // 保留余量: 探测已按最坏情况的两步分配模拟, 但 blend 缓冲/驱动开销等
+                // 未建模, 再降 autoTileMargin 档换稳健性(至少保留 64)
+                int finalTile = probed - autoTileMargin * 64;
+                if (finalTile < 64)
+                    finalTile = 64;
+                fprintf(stderr, "probe: max tile %d -> use %d (margin %d) (%.3f s)\n",
+                        probed, finalTile, autoTileMargin,
+                        static_cast<double>(pdur.count()) / 1000);
+                tilesize = (uint)finalTile;
+                writeTileCache(modelpath_, finalTile);
+            } else {
+                fprintf(stderr, "[warn] probe failed, keep tile %d\n", tilesize);
+            }
+        }
+    }
+
+    // GPU 后端强制 resize 时回收旧静态内存(默认 Session_Memory_Cache 是缓存不回收)。
+    // 必要性: load 按 tilesize x tilesize 预分配, 而 process 用的是"有效区+上下文"形状
+    // (如 512 图单块 -> 536x536), 两者不等时旧分配不释放 -> 峰值叠加 -> 撞破
+    // CL_DEVICE_MAX_MEM_ALLOC_SIZE(实测 Adreno 750 为 1024MB) -> CL ERROR -38/-52 且
+    // 输出坏块无任何返回值异常。实测: 探测判定 t=704 可用, 但处理阶段仍报 19 次 -38,
+    // 正是 704^2 的旧分配未释放所致。
+    // 必须在 createSession 之前设置。
+    if (backend_type != MNN_FORWARD_CPU)
+        interpreter->setSessionMode(MNN::Interpreter::Session_Memory_Collect);
 
     session = interpreter->createSession(config);
     if (session == nullptr) {
@@ -300,6 +360,220 @@ int MNNSR::load(const std::string &modelpath, bool cachemodel,const bool nchw)
                 get_backend_name(backendType[1]).c_str());
 
     return 0;
+}
+
+int MNNSR::readTileCache(const std::string &modelpath) const {
+    std::string f = modelpath + ".tile" + gpuBackendTag(backend_type);
+    FILE *fp = fopen(f.c_str(), "r");
+    if (!fp)
+        return 0;
+    int v = 0;
+    if (fscanf(fp, "%d", &v) != 1)
+        v = 0;
+    fclose(fp);
+    if (v < 64 || v > 8192)
+        return 0;   // 文件损坏/越界, 视为无缓存
+    return v;
+}
+
+void MNNSR::writeTileCache(const std::string &modelpath, int tile) const {
+    std::string f = modelpath + ".tile" + gpuBackendTag(backend_type);
+    FILE *fp = fopen(f.c_str(), "w");
+    if (!fp) {
+        fprintf(stderr, "[warn] write tile cache failed: %s\n", f.c_str());
+        return;
+    }
+    fprintf(fp, "%d\n", tile);
+    fclose(fp);
+}
+
+int MNNSR::probeMaxTileSize(const MNN::ScheduleConfig &probeCfg, int capTile, bool nchw) {
+    if (!interpreter)
+        return 0;
+
+    // 模型输入为固定尺寸时无从探测, 直接采用该尺寸
+    {
+        MNN::Session *s0 = interpreter->createSession(const_cast<MNN::ScheduleConfig &>(probeCfg));
+        if (!s0)
+            return 0;
+        auto *in0 = interpreter->getSessionInput(s0, nullptr);
+        int fixed = 0;
+        if (in0) {
+            auto d = in0->shape();
+            if (d.size() == 4 && d[2] > 0 && d[3] > 0 && d[2] == d[3])
+                fixed = d[2];
+        }
+        interpreter->releaseSession(s0);
+        if (fixed > 0) {
+            fprintf(stderr, "probe: model has fixed input %dx%d, skip probing\n", fixed, fixed);
+            return fixed;
+        }
+    }
+
+    // 单个候选的实际测试(经 tryTile 在子进程中执行)。
+    // 返回 true 表示该 tile 可用。
+    // 注: 曾试过「runSession 返回后非阻塞扫描 stderr 管道里的提交期 CL ERROR 以跳过
+    // GPU 同步等待」的 fail-fast, 真机证伪 —— t=64(一直可用)也误判 fail, 且出现
+    // 段错误与残留进程; 子进程读自己的 stderr 管道与父进程排空竞争, 语义不可靠。
+    // 撤销为输出统计兜底(推理算完后判定)。
+    auto runCandidate = [&](int t) -> bool {
+        MNN::Session *sess = interpreter->createSession(const_cast<MNN::ScheduleConfig &>(probeCfg));
+        if (!sess)
+            return false;
+        auto *in = interpreter->getSessionInput(sess, nullptr);
+        if (!in)
+            return false;
+
+        // 必须两步模拟真实序列, 否则漏掉分配叠加:
+        //   步骤1 = load() 按 tilesize^2 预分配; 步骤2 = process() 换成"有效区+2p"形状。
+        // MNN 的 allocMemory 在 resize 期新旧并存(Session_Memory_Collect 的回收发生在
+        // resize 之后, 拦不住峰值), 峰值 ~ T^2 + S^2 而非 T^2。
+        // 实测: 只测单形状时探测报 704 可用, 实跑仍 19 次 CL -38; 手工扫描真值是 640。
+        // 步骤2 取 t-64(最接近 t 的不同形状), 峰值最接近最坏情况, 比真实形状更保守。
+        interpreter->resizeTensor(in, 1, model_channel, t, t);
+        interpreter->resizeSession(sess);
+        int status = 0;
+        if (interpreter->getSessionInfo(sess, MNN::Interpreter::RESIZE_STATUS, &status) && status != 0)
+            return false;
+
+        const int t2 = (t > 64) ? (t - 64) : t;
+        if (t2 != t) {
+            in = interpreter->getSessionInput(sess, nullptr);
+            if (!in)
+                return false;
+            interpreter->resizeTensor(in, 1, model_channel, t2, t2);
+            interpreter->resizeSession(sess);
+            status = 0;
+            if (interpreter->getSessionInfo(sess, MNN::Interpreter::RESIZE_STATUS, &status) && status != 0)
+                return false;
+            in = interpreter->getSessionInput(sess, nullptr);
+            if (!in)
+                return false;
+        }
+
+        auto *out = interpreter->getSessionOutput(sess, nullptr);
+        if (!out)
+            return false;
+
+        const auto layout = nchw ? MNN::Tensor::CAFFE : MNN::Tensor::TENSORFLOW;
+        std::unique_ptr<MNN::Tensor> hostIn(new MNN::Tensor(in, layout));
+        std::unique_ptr<MNN::Tensor> hostOut(new MNN::Tensor(out, layout));
+        if (!hostIn->host<float>() || !hostOut->host<float>())
+            return false;
+
+        // 渐变图案: 常量输入在某些模型上可能产出接近常量的结果, 无法与"全零坏块"区分
+        float *ib = hostIn->host<float>();
+        const int n = hostIn->elementSize();
+        for (int i = 0; i < n; i++)
+            ib[i] = 0.25f + 0.5f * (float)(i % 997) / 997.0f;
+
+        if (!in->copyFromHostTensor(hostIn.get()))
+            return false;
+        if (interpreter->runSession(sess) != MNN::NO_ERROR)
+            return false;
+        out->copyToHostTensor(hostOut.get());
+
+        // 执行期失败的典型表现: 输出恒零/含 NaN。OpenCL 后端在分配失败后仍返回 NO_ERROR
+        // 并打印 CL ERROR -38/-52, 坏块只能靠输出统计识别(实测 t 超限时恰是此形态)。
+        const float *ob = hostOut->host<float>();
+        const int m = hostOut->elementSize();
+        if (m <= 0)
+            return false;
+        double sum = 0, sum2 = 0;
+        for (int i = 0; i < m; i++) {
+            const float v = ob[i];
+            if (std::isnan(v) || std::isinf(v))
+                return false;
+            sum += v;
+            sum2 += (double)v * v;
+        }
+        const double mean = sum / m;
+        const double var = sum2 / m - mean * mean;
+        return var > 1e-6;
+    };
+
+    // 每个候选都完整验证(两步分配模拟 + 真实推理 + 输出统计), 经 fork 隔离执行:
+    // OpenCL 分配失败可能直接崩在驱动内部(实测子进程 SIGSEGV 且无 tombstone),
+    // 且执行期分配失败在 RESIZE_STATUS 里不可见(实测: 仅查 status 会把 768 误判可用,
+    // 实跑 73 次 CL ERROR 输出全黑), 唯有真实推理能暴露。逐候选完整推理实测并不慢
+    // (二分 4~5 个候选约 50s), 不要为了省推理而用廉价判定替代。
+#ifdef _WIN32
+    // Windows 无 fork: 退回进程内探测(崩溃风险由调用方承担)
+    auto tryTile = [&](int t) -> bool { return runCandidate(t); };
+#else
+    auto tryTile = [&](int t) -> bool {
+        fflush(stdout);
+        fflush(stderr);
+        pid_t pid = fork();
+        if (pid < 0) {
+            fprintf(stderr, "[warn] probe fork failed, fallback to in-process\n");
+            return runCandidate(t);
+        }
+        if (pid == 0) {
+            // 子进程: 屏蔽 CL ERROR 噪声(失败候选会刷几十行), 判定结果用退出码回传
+            int devnull = open("/dev/null", O_WRONLY);
+            if (devnull >= 0) {
+                dup2(devnull, STDERR_FILENO);
+                dup2(devnull, STDOUT_FILENO);
+                close(devnull);
+            }
+            bool ok = false;
+            try {
+                ok = runCandidate(t);
+            } catch (...) {
+                ok = false;
+            }
+            // _exit: 不跑 atexit/不 flush 父进程继承来的缓冲区
+            _exit(ok ? 0 : 1);
+        }
+        int st = 0;
+        if (waitpid(pid, &st, 0) < 0)
+            return false;
+        return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+    };
+#endif
+
+    // 二分(64 步进): 假定单调 —— t 不可用则更大的 t 也不可用。
+    // 每个候选都走完整验证(tryTile 含真实推理): 曾试过"候选轮只查 RESIZE_STATUS、
+    // 赢家才推理"的提速, 真机证伪 —— status 全过但执行期失败只在真推理时暴露,
+    // 且降档循环的多次大尺寸推理反而更慢(234s vs 完整验证 51s)。
+    int lo = 64, hi = capTile / 64 * 64;
+    if (hi < lo)
+        hi = lo;
+    if (!tryTile(lo)) {
+        fprintf(stderr, "probe: even %d failed, give up\n", lo);
+        return 0;
+    }
+    int best = lo;
+    int l = lo / 64 + 1, r = hi / 64;
+    while (l <= r) {
+        const int mid = (l + r) / 2;
+        const int t = mid * 64;
+        const bool ok = tryTile(t);
+        fprintf(stderr, "probe: tile %d -> %s\n", t, ok ? "ok" : "fail");
+        if (ok) {
+            best = t;
+            l = mid + 1;
+        } else {
+            r = mid - 1;
+        }
+    }
+    return best;
+}
+
+bool MNNSR::checkResizeStatus(const char *where) {
+    if (!interpreter || !session)
+        return false;
+    int status = 0;
+    // 后端不支持该 info code 时返回 false, 视为"无信息"而非失败(不误报)
+    if (!interpreter->getSessionInfo(session, MNN::Interpreter::RESIZE_STATUS, &status))
+        return true;
+    if (status != 0) {
+        fprintf(stderr, "[warn] resizeSession(%s) status=%d (0=ready/1=need-malloc/2=need-resize)\n",
+                where, status);
+        return false;
+    }
+    return true;
 }
 
 int MNNSR::setInputSize(int n) {
@@ -386,6 +660,12 @@ cv::Mat MNNSR::TensorToCvMat(void) {
 // Replace the entire MNNSR::process function with this new version.
 
 int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mask) {
+    runFailed_ = false;   // 成员跨批量图片复用: 不重置会让首张失败后所有后续图片都拒绝写 cache
+    // cancelFlag_ 同样必须重置(它在取消/推理失败时置位且从不清零)。残留 true 时,
+    // 下次 process 的预取 worker 会在 pfCv.wait 谓词处立即满足并 break 退出, 而主线程
+    // postJob 仍设 pfHasJob=true —— 无人消费, tile 末尾 waitPfIdle() 永久阻塞(死锁)。
+    // 仅 -l 1(预取流水线)触发; -l 0 不建 worker 故不受影响。
+    cancelFlag_ = false;
     int skiped_tile = 0;
     cv::Mat inMask;
     if (mask.empty()) {
@@ -415,10 +695,29 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
     if (maxValidW < 32) maxValidW = 32;   // 防御: prepadding 过大时保底有效区
     if (maxValidH < 32) maxValidH = 32;
 
-    uint nx = (uint)((inWidth + maxValidW - 1) / maxValidW);
-    uint ny = (uint)((inHeight + maxValidH - 1) / maxValidH);
-    if (nx < 1) nx = 1;
-    if (ny < 1) ny = 1;
+    // 图像外侧上下文(pxe/pye)可降级, 接缝上下文(p)不可减:
+    //   接缝处的 p 是拼接正确性的硬需求(相邻 tile 靠它重建重叠带);
+    //   图像最外侧的 p 只影响边缘画质(reflect 扩边消除发暗带), 内存吃紧时可以退让。
+    // 修复: 512 图 + t=512 旧式算 ceil(512/(512-2p)) = 2 块 —— 为凑外侧上下文多切一刀,
+    // 反而引入一条本不存在的接缝(还多一倍推理量)。此时把外侧降到 (tilesize-W)/2 即可单块放下。
+    int pxe = p, pye = p;
+    uint nx, ny;
+    if (inWidth + 2 * p <= (int)tilesize) {
+        nx = 1;                                    // 完整外侧上下文也放得下
+    } else if (inWidth <= (int)tilesize) {
+        nx = 1;
+        pxe = ((int)tilesize - inWidth) / 2;       // 降级外侧上下文, 换单块无接缝
+    } else {
+        nx = (uint)((inWidth + maxValidW - 1) / maxValidW);
+    }
+    if (inHeight + 2 * p <= (int)tilesize) {
+        ny = 1;
+    } else if (inHeight <= (int)tilesize) {
+        ny = 1;
+        pye = ((int)tilesize - inHeight) / 2;
+    } else {
+        ny = (uint)((inHeight + maxValidH - 1) / maxValidH);
+    }
 
     std::vector<int> colW(nx), rowH(ny);
     for (;;) {   // 均匀分配; 守卫: 单块超 maxValid 则加块重排(理论上不触发)
@@ -428,8 +727,10 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
             colW[i] = inWidth / (int)nx + (i < (uint)(inWidth % (int)nx) ? 1 : 0);
         for (uint j = 0; j < ny; j++)
             rowH[j] = inHeight / (int)ny + (j < (uint)(inHeight % (int)ny) ? 1 : 0);
-        if (*std::max_element(colW.begin(), colW.end()) > maxValidW) { nx++; tooBig = true; }
-        if (*std::max_element(rowH.begin(), rowH.end()) > maxValidH) { ny++; tooBig = true; }
+        // nx==1 时有效区就是整幅宽, 必然 > maxValidW, 但它是合法的(外侧上下文已降级),
+        // 不能被这条守卫再加块 —— 否则又回到 2 块。
+        if (nx > 1 && *std::max_element(colW.begin(), colW.end()) > maxValidW) { nx++; tooBig = true; }
+        if (ny > 1 && *std::max_element(rowH.begin(), rowH.end()) > maxValidH) { ny++; tooBig = true; }
         if (!tooBig) break;
     }
 
@@ -490,19 +791,24 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
                     continue;
                 }
             }
-            tj.inW = fixedShape ? (int)tilesize : tj.w + 2 * p;
-            tj.inH = fixedShape ? (int)tilesize : tj.h + 2 * p;
+            // 每侧上下文: 图像外侧边用(可降级的) pxe/pye, 接缝侧恒用 p
+            const int cl = (xi == 0) ? pxe : p;          // 左侧
+            const int cr = (xi + 1 == nx) ? pxe : p;     // 右侧
+            const int ct = (yi == 0) ? pye : p;          // 上侧
+            const int cb = (yi + 1 == ny) ? pye : p;     // 下侧
+            tj.inW = fixedShape ? (int)tilesize : tj.w + cl + cr;
+            tj.inH = fixedShape ? (int)tilesize : tj.h + ct + cb;
             if (reflectPad && !fixedShape) {
                 // 扩边图坐标: 图像外侧上下文也真实存在, 张量布局无零填充带
                 tj.lpad = 0;
                 tj.tpad = 0;
-                tj.inX0 = tj.x0 + srcOff - p;
-                tj.inY0 = tj.y0 + srcOff - p;
+                tj.inX0 = tj.x0 + srcOff - cl;
+                tj.inY0 = tj.y0 + srcOff - ct;
             } else {
-                tj.lpad = std::max(0, p - tj.x0);
-                tj.tpad = std::max(0, p - tj.y0);
-                tj.inX0 = std::max(0, tj.x0 - p);
-                tj.inY0 = std::max(0, tj.y0 - p);
+                tj.lpad = std::max(0, cl - tj.x0);
+                tj.tpad = std::max(0, ct - tj.y0);
+                tj.inX0 = std::max(0, tj.x0 - cl);
+                tj.inY0 = std::max(0, tj.y0 - ct);
             }
             groups[std::make_pair(tj.inW, tj.inH)].push_back(tj);
             totalInfer++;
@@ -518,8 +824,8 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
     }
 
     fprintf(stderr,
-        "process tiles: %u infer + %u skipped (grid %ux%u), maxTile: %d, prepadding: %d, input shapes: %zu%s\n",
-        totalInfer, skiped_tile, nx, ny, tilesize, p, groups.size(),
+        "process tiles: %u infer + %u skipped (grid %ux%u), maxTile: %d, prepadding: %d (outer %d/%d), input shapes: %zu%s\n",
+        totalInfer, skiped_tile, nx, ny, tilesize, p, pxe, pye, groups.size(),
         fixedShape ? " [fixed-shape]" : "");
 #ifdef MNN_LOAD_PROFILE
     const uint shapeCount = (uint)groups.size();
@@ -556,8 +862,10 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
         // ROI 右/下边界: 有效区 + prepadding 上下文, 钳到源图内;
         // reflectPad 时 inX0/inY0 为扩边图坐标(srcOff 已计入), 源始终够宽(无零填充带)
         const cv::Mat &S = *src;
-        int roiW = std::min(S.cols, tj.x0 + srcOff + tj.w + p) - tj.inX0;
-        int roiH = std::min(S.rows, tj.y0 + srcOff + tj.h + p) - tj.inY0;
+        // 通用式: 张量第 lpad 列对应源图 inX0, 故源侧需求右界 = inX0 + (inW - lpad),
+        // 钳到源图内, 余量由 rpad 补零。旧式硬编码 +p, 对降级外侧(pxe<p)与 fixedShape 均不成立。
+        int roiW = std::min(S.cols, tj.inX0 + tj.inW - tj.lpad) - tj.inX0;
+        int roiH = std::min(S.rows, tj.inY0 + tj.inH - tj.tpad) - tj.inY0;
         int rpad = tj.inW - tj.lpad - roiW;
         int bpad = tj.inH - tj.tpad - roiH;
         cv::Mat roi = S(cv::Rect(tj.inX0, tj.inY0, roiW, roiH));
@@ -624,6 +932,9 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
         // 传反会导致非正方形 tile 输出宽高调换(旧代码恒为正方形未暴露)
         interpreter->resizeTensor(interpreter_input, 1, model_channel, h, w);
         interpreter->resizeSession(session);
+        // GPU 后端调优失败时 resize 可能未真正完成(见 checkResizeStatus), 仅告警不中止:
+        // 真正的硬闸门是下面推理的 runSession 返回值。
+        checkResizeStatus("tile-shape-switch");
         interpreter_input = interpreter->getSessionInput(session, nullptr);
         interpreter_output = interpreter->getSessionOutput(session, nullptr);
         MNN::Tensor *newIn = new MNN::Tensor(interpreter_input,
@@ -721,9 +1032,27 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
             tp_stage = high_resolution_clock::now();
 #endif
 
-            interpreter_input->copyFromHostTensor(cur);
+            // 输入拷贝失败(host/device 布局不符等): 继续推理会把上一 tile 的残留数据当成输入,
+            // 输出是"看起来正常"的错块, 必须中止。
+            if (!interpreter_input->copyFromHostTensor(cur)) {
+                fprintf(stderr, "\n[err] copyFromHostTensor failed at tile (%u,%u) shape %dx%d\n",
+                        tj.xi, tj.yi, tj.inW, tj.inH);
+                runFailed_ = true;
+                cancelFlag_ = true;   // PfGuard 负责 join 预取线程
+                return -1;
+            }
 
-            interpreter->runSession(session);
+            // 推理返回值必须检查: OpenCL 后端在 CL ERROR(-38 CL_INVALID_MEM_OBJECT /
+            // -52 CL_INVALID_KERNEL_ARGS 等)后仍会返回并继续下一 tile, 坏块被静默写进输出图,
+            // 且 process 末尾会把半成品调优结果写进 cache。这里中止, 让失败可见。
+            MNN::ErrorCode runRet = interpreter->runSession(session);
+            if (runRet != MNN::NO_ERROR) {
+                fprintf(stderr, "\n[err] runSession failed: %s, tile (%u,%u) shape %dx%d\n",
+                        mnn_error_name(runRet), tj.xi, tj.yi, tj.inW, tj.inH);
+                runFailed_ = true;
+                cancelFlag_ = true;
+                return -1;
+            }
 #ifdef MNN_LOAD_PROFILE
             prof_infer += duration_cast<duration<double>>(high_resolution_clock::now() - tp_stage).count();
             tp_stage = high_resolution_clock::now();
@@ -981,11 +1310,21 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
     // 把 GPU 调优结果写回 cache 文件: WIDE 调优在首次 resizeSession/推理时才真正执行,
     // load() 内的 updateCacheFile 调用发生在调优之前, 此时写入不含调优数据;
     // 推理结束后再写一次, 后续运行才能复用调优结果(秒开)。
-    if (cachemodel && interpreter && session) {
-        interpreter->updateCacheFile(session);
+    if (cachemodel && interpreter && session && !runFailed_) {
+        MNN::ErrorCode cacheRet = interpreter->updateCacheFile(session);
+        if (cacheRet != MNN::NO_ERROR)
+            fprintf(stderr, "[warn] updateCacheFile failed: %s\n", mnn_error_name(cacheRet));
         // 调优状态标记: 本次实际发生过算子调优(tuningReported_)才写 <model>.mnn.tuned。
         // .cache 文件在调优/未调优时都会生成(几何/权重缓存), GUI 无法仅凭 cache 判断
         // 是否已调优; .tuned 标记文件显式区分两种状态(未调优运行/缓存命中二次运行不写)。
+        // 门控只能做到"本次运行未检测到失败"。
+        // 无法判定"调优是否跑满": 自定义 MNN(MNN-3.6.1-tune)的进度语义是
+        // done 单调累加且从不重置(OpenCLRuntime::reportTuneProgress 的 fetch_add),
+        // 而 total 仅在首次 resize 时 setTuneProgressTotal 一次(受 getTuneProgressTotal()<0
+        // 保护, 后续形状不再更新)。第二个形状起 done 必然超过 total,
+        // fireGpuTuneProgress 又有 "done > effectiveTotal 则 effectiveTotal = done" 的兜底,
+        // 于是回调恒报 done==total —— 任何基于 done/total 的完成度判断都恒真, 是死代码。
+        // 要真正判定完成度, 需改 MNN 侧: 每轮 resize 重设 total(去掉 <0 保护)或每轮重置 done。
         if (tuningReported_ && !modelpath_.empty()) {
             // .tuned 标记与 cache 同样按后端分文件: 调优结果绑定后端,
             // OpenCL 调优完成不代表 Vulkan 可复用(GUI 按当前后端设置查对应标记)。

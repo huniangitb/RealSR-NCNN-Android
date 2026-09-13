@@ -103,6 +103,28 @@ public:
      * 调优期间会输出 "TUNING|..." 状态行与 "TUNE_PROGRESS: done/total" 进度行。
      */
     int tuneMode = 0;
+    /**
+     * 调优档位 (仅 tuneMode=1 时生效, CLI -u N):
+     *  0 = WIDE (默认, 与 GUI 语义一致): 宽扫 benchmark, 调优慢但结果最优;
+     *  1 = NORMAL: 有界搜索, 调优时间大减, 性能待实测对比。
+     * NORMAL/FAST 仅 OpenCL 有效; Vulkan 只支持 NONE/HEAVY/WIDE。
+     */
+    int tuneLevel = 0;
+
+    /**
+     * 自动探测最大可用 tile(CLI -a): load 时用 TUNING_NONE 的临时 session 二分试探,
+     * 找出该模型在本机后端上能真正跑通的最大 tile 边长(64 倍数), 写入
+     * <model>.tile<backendtag> 缓存, 后续运行直接读取。
+     * 判据两级: RESIZE_STATUS(分配期 OOM) + 实跑一次推理并检查输出统计(执行期 CL 错误)。
+     */
+    bool autoTile = false;
+    int autoTileCap = 1024;   // 探测上限(-a N 可改), 64 倍数
+    /**
+     * 探测结果保留余量(64 的倍数档数, CLI -A N)。探测已按最坏情况的两步分配模拟
+     * (load 预分配 + process 换形状的峰值叠加), 默认 0=不加余量, 探测值直接可用。
+     * 真实运行仍有 blend 缓冲/驱动开销等未建模项, 如遇极端场景可设 1~2 档换稳健性。
+     */
+    int autoTileMargin = 0;
 
     float *input_buffer;
     float *output_buffer;
@@ -135,6 +157,34 @@ private:
     std::function<bool(int, int, int, int)> progressCallback_ = nullptr;  // 进度回调 (已完成, 总数, tile宽, tile高); 返回 false 表示取消
     std::function<void(const std::string&)> infoCallback_ = nullptr;       // 文本信息回调 (探针进度等实时上报)
     bool tuningReported_ = false;  // TUNING| 状态行是否已打印(仅实际发生算子调优时置位, 缓存命中二次运行不打印)
+    // 调优进度快照(最后一次 TUNE_PROGRESS 回调的 done/total): 调优中途失败时 done<total,
+    // 据此拒绝写 .tuned 标记 —— 否则 GUI 会认为该模型"已调优"而不再重试, 永久卡在半调优状态。
+    int tuneDone_ = 0;
+    int tuneTotal_ = 0;
+    bool runFailed_ = false;       // 本次 process 发生过推理/resize 失败(禁止写 cache 与 .tuned)
+
+    /**
+     * 检查 resizeSession 之后的会话状态(resizeSession 返回 void, 失败无直接信号)。
+     * RESIZE_STATUS: 0=就绪可执行, 1=需要 malloc, 2=需要 resize —— 非 0 表示 resize 未真正完成,
+     * 此时继续推理会读到未分配/陈旧的 GPU buffer(输出为坏块且无报错)。
+     * @param where 调用点标识(日志用)
+     * @return true 就绪(或后端不支持该查询), false 未就绪
+     */
+    bool checkResizeStatus(const char *where);
+
+    /**
+     * 二分探测本机后端上该模型能跑通的最大 tile 边长。
+     * 在正式 createSession 之前调用(避免两个 session 的显存叠加)。
+     * @param probeCfg 探测用配置(GPU 必须是 TUNING_NONE, 否则二分每步都触发调优)
+     * @param capTile  探测上限(64 倍数)
+     * @param nchw     host tensor 布局, 与 load 一致
+     * @return 可用的最大 tile 边长; 0 表示探测失败(调用方应回退默认值)
+     */
+    int probeMaxTileSize(const MNN::ScheduleConfig &probeCfg, int capTile, bool nchw);
+
+    // <model>.tile<backendtag> 探测结果缓存读写; 读失败返回 0
+    int readTileCache(const std::string &modelpath) const;
+    void writeTileCache(const std::string &modelpath, int tile) const;
     std::string modelpath_;        // load 时的模型路径(UTF-8), 用于写调优标记文件
 
     bool scale_checked = false; // Flag to check scale only once
