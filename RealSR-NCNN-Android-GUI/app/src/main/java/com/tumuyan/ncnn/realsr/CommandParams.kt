@@ -24,6 +24,14 @@ object CommandParams {
          * -t 仍同时注入作为探测失败/无缓存时的回落值。
          */
         val autoTile: Boolean = false,
+        /**
+         * 自动择优的显存余量档(仅 autoTile=true 时透传 CLI -A):
+         *  -1 = 自适应(默认, 不注入 -A; 探测水位贴近单次分配上限 10% 内才扣 1 档);
+         *   0 = 不扣余量(信任探测值, 注入 -A 0);
+         *  N>0 = 固定扣 N 档(注入 -A N)。
+         * 自适应默认已真机验收; 个别机型探测值不稳/偶发 CL 分配失败时加大档数换稳健性。
+         */
+        val autoTileMargin: Int = -1,
     )
 
     /** 从命令中提取人类可读的模型名(用于日志/完成摘要显示) */
@@ -51,7 +59,7 @@ object CommandParams {
 
     /**
      * 统一为 mnnsr 命令注入公共参数(与 CLI/JNI 解析对齐):
-     *  -b 后端、-t 最大切块、-l 切块加载优化、-d 去马赛克、-T/-u GPU 调优档位、-a 自动择优。
+     *  -b 后端、-t 最大切块、-l 切块加载优化、-d 去马赛克、-T/-u GPU 调优档位、-a 自动择优、-A 探测余量。
      * 自定义参数优先: 命令中已存在的参数一律不覆盖、不剥离(例如 tuneMode=0 不剥离自定义 -T,
      * tuneMode=2 不剥离自定义 -u 1)。
      * tuneMode: 0=关闭(默认, 不注入调优参数); 1=普通档(-T -u 1 NORMAL);
@@ -76,6 +84,9 @@ object CommandParams {
             }
         }
         if (o.autoTile && !hasFlag(b, "-a")) b.append(" -a")   // 自动择优(需用户手动开启)
+        // 余量仅在自动择优下有意义: 默认 -1=自适应(不注入, 用 CLI 默认), >=0 固定档位透传
+        if (o.autoTile && o.autoTileMargin >= 0 && !hasFlag(b, "-A"))
+            b.append(" -A ").append(o.autoTileMargin)
         return b.toString()
     }
 

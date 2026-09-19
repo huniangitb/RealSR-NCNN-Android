@@ -138,6 +138,17 @@ public:
      */
     int autoTileMargin = -1;
     int marginRungsUsed_ = 0;
+    /**
+     * v4 探测缓存内容(读取端按调用方当前 -A 现算生效 tile, 改余量无需重探):
+     *  probedMaxRung_  探测到的原始最大安全 rung(未扣余量)
+     *  adaptiveMargin_ 水位自适应余量档(-1 = 本次探测未能算出: 固定档不做昂贵兜底)
+     *  probedRungs_    完整已验证 rung 表(升序, 未按余量裁剪)
+     * 注: safeRungs_ 始终是"按余量裁剪后"的 snap 集合(切块形状恒 ≤ tilesize, 防越界),
+     *     probedRungs_ 只用于缓存落盘, 不参与 snap。
+     */
+    int probedMaxRung_ = 0;
+    int adaptiveMargin_ = -1;
+    std::vector<int> probedRungs_;
 
     float *input_buffer;
     float *output_buffer;
@@ -203,7 +214,7 @@ private:
 
     // <model>.tile<backendtag> 探测结果缓存读写(v3: "v3 <tile> <rung,...>"); 读失败返回 0
     int readTileCache(const std::string &modelpath);
-    void writeTileCache(const std::string &modelpath, int tile) const;
+    void writeTileCache(const std::string &modelpath) const;
     std::string modelpath_;        // load 时的模型路径(UTF-8), 用于写调优标记文件
 
     bool scale_checked = false; // Flag to check scale only once

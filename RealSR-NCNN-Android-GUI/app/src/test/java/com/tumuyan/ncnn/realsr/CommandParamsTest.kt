@@ -1,0 +1,83 @@
+package com.tumuyan.ncnn.realsr
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * mnnsr 公共参数注入的回归测试: 重点覆盖 -a 自动择优与 -A 探测余量的透传规则,
+ * 以及"命令中已存在的参数不覆盖、不剥离"的自定义参数优先语义。
+ */
+class CommandParamsTest {
+
+    private fun build(cmd: String, auto: Boolean, margin: Int): String =
+        CommandParams.buildMnnsrCommand(
+            cmd,
+            CommandParams.MnnsrOptions(autoTile = auto, autoTileMargin = margin),
+        )
+
+    private val base = "./mnnsr-ncnn -i input.png -o output.png -m models-Real-ESRGAN/x4.mnn -s 4"
+
+    /** 手动固定切块(默认): 不注入 -a, 也不注入 -A。 */
+    @Test
+    fun manualTileInjectsNoProbeFlags() {
+        val c = build(base, auto = false, margin = -1)
+        assertFalse("manual mode must not inject -a: $c", Regex("\\s-a(\\s|$)").containsMatchIn(c))
+        assertFalse("manual mode must not inject -A: $c", Regex("\\s-A(\\s|$)").containsMatchIn(c))
+    }
+
+    /** 自动择优 + 自适应余量(默认): 只注入 -a, 余量交给 CLI 默认(自适应)。 */
+    @Test
+    fun autoTileAdaptiveInjectsOnlyA() {
+        val c = build(base, auto = true, margin = -1)
+        assertTrue("auto mode must inject -a: $c", Regex("\\s-a(\\s|$)").containsMatchIn(c))
+        assertFalse("adaptive margin must not inject -A: $c", Regex("\\s-A(\\s|$)").containsMatchIn(c))
+    }
+
+    /** 自动择优 + 固定余量档: -a 与 -A N 同时注入。 */
+    @Test
+    fun autoTileFixedMarginInjectsBoth() {
+        for (m in 0..2) {
+            val c = build(base, auto = true, margin = m)
+            assertTrue("margin $m must inject -a: $c", Regex("\\s-a(\\s|$)").containsMatchIn(c))
+            assertTrue("margin $m must inject -A $m: $c", c.contains(" -A $m"))
+        }
+    }
+
+    /** 余量档在手动模式下无意义, 即使设置了也不注入。 */
+    @Test
+    fun marginIgnoredWithoutAutoTile() {
+        val c = build(base, auto = false, margin = 2)
+        assertFalse("margin without -a must be dropped: $c", Regex("\\s-A(\\s|$)").containsMatchIn(c))
+    }
+
+    /** 自定义参数优先: 命令里已有的 -a/-A 不重复注入、不覆盖。 */
+    @Test
+    fun customProbeFlagsAreNotOverridden() {
+        val c = build("$base -a -A 2", auto = true, margin = 1)
+        assertEquals("exactly one -a expected: $c", 1, Regex("\\s-a(\\s|$)").findAll(c).count())
+        assertEquals("exactly one -A expected: $c", 1, Regex("\\s-A(\\s|$)").findAll(c).count())
+        assertTrue("custom -A 2 must win: $c", c.contains(" -A 2"))
+        assertFalse("custom -A 2 must not be overridden: $c", c.contains(" -A 1"))
+    }
+
+    /** 调优档位: OpenCL(3) 注入 -T/-u, Vulkan(7) 跳过; 不影响 -a/-A 透传。 */
+    @Test
+    fun tuneModeIsOpenClOnlyAndIndependentOfProbeFlags() {
+        val opencl = CommandParams.buildMnnsrCommand(
+            base,
+            CommandParams.MnnsrOptions(mnnBackend = 3, tuneMode = 1, autoTile = true, autoTileMargin = 0),
+        )
+        assertTrue("NORMAL tuning must inject -T: $opencl", opencl.contains(" -T"))
+        assertTrue("NORMAL tuning must inject -u 1: $opencl", opencl.contains(" -u 1"))
+        assertTrue("probe flags must survive: $opencl", opencl.contains(" -a -A 0"))
+
+        val vulkan = CommandParams.buildMnnsrCommand(
+            base,
+            CommandParams.MnnsrOptions(mnnBackend = 7, tuneMode = 2, autoTile = true, autoTileMargin = 0),
+        )
+        assertFalse("Vulkan must not inject -T: $vulkan", Regex("\\s-T(\\s|$)").containsMatchIn(vulkan))
+        assertTrue("probe flags must survive on Vulkan: $vulkan", vulkan.contains(" -a -A 0"))
+    }
+}

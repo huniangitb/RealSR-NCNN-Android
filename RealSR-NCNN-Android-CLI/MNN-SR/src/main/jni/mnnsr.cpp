@@ -263,7 +263,8 @@ int MNNSR::load(const std::string &modelpath, bool cachemodel,const bool nchw)
     if (autoTile) {
         int cached = readTileCache(modelpath_);
         if (cached > 0) {
-            fprintf(stderr, "probe: tile %d (cached)\n", cached);
+            fprintf(stderr, "probe: tile %d (cached, margin %d%s)\n", cached, marginRungsUsed_,
+                    autoTileMargin < 0 ? ", adaptive" : "");
             tilesize = (uint)cached;
         } else {
             MNN::ScheduleConfig probeCfg = config;
@@ -280,7 +281,7 @@ int MNNSR::load(const std::string &modelpath, bool cachemodel,const bool nchw)
                         autoTileMargin < 0 ? ", adaptive" : "",
                         static_cast<double>(pdur.count()) / 1000);
                 tilesize = (uint)probed;
-                writeTileCache(modelpath_, probed);
+                writeTileCache(modelpath_);
             } else {
                 fprintf(stderr, "[warn] probe failed, keep tile %d\n", tilesize);
             }
@@ -372,62 +373,89 @@ int MNNSR::load(const std::string &modelpath, bool cachemodel,const bool nchw)
     return 0;
 }
 
-// tile 缓存格式 v3("v3 <tile> <rung,...>"): 生效值 + 安全 rung 集合(切块 snap 用)。
-// 旧格式(裸数字 v1/两步模拟 v2)无法区分, 一律视为无效强制重探。
-// readTileCache 同时恢复 safeRungs_, 故取消 const。
+// v4 缓存: "v4 <maxSafe> <adaptiveMargin> <rung,...>"
+// 生效 tile = 在完整已验证集合中取 ≤(maxSafe - 余量档*64) 的最大 rung; 余量档取调用方
+// 当前 -A N(N>=0 固定)或缓存里的自适应档(-A -1)。自适应档需水位才能复算, 若本次探测
+// 未算出(-1)而调用方又请求自适应, 则缓存无效 -> 重探。
+// 旧格式(裸数字 v1 / 两步模拟 v2 / v3 最终值)一律视为无效强制重探。
+// readTileCache 同时恢复 safeRungs_(按余量裁剪, 供 snap)与 marginRungsUsed_, 故取消 const。
 int MNNSR::readTileCache(const std::string &modelpath) {
     safeRungs_.clear();
     std::string f = modelpath + ".tile" + gpuBackendTag(backend_type);
     FILE *fp = fopen(f.c_str(), "r");
     if (!fp)
         return 0;
-    char line[512];
+    char line[1024];
     if (!fgets(line, sizeof(line), fp)) {
         fclose(fp);
         return 0;
     }
     fclose(fp);
-    int v = 0;
-    // "v3 <tile> <rung,...>"
-    const char *sp = strchr(line, ' ');
-    if (!line[0] || line[0] != 'v' || line[1] != '3' || !sp)
-        return 0;   // 旧格式/损坏, 强制重探
-    v = atoi(sp + 1);
-    if (v < 64 || v > 8192)
+    // 头: "v4 <maxSafe> <adaptiveMargin>"
+    if (line[0] != 'v' || line[1] != '4' || line[2] != ' ')
         return 0;
-    const char *lp = strchr(sp + 1, ' ');
-    if (!lp)
+    char *p = line + 3;
+    char *end = nullptr;
+    long maxSafe = strtol(p, &end, 10);
+    if (end == p)
         return 0;
+    p = end;
+    long adaptive = strtol(p, &end, 10);
+    if (end == p)
+        return 0;
+    p = end;
+    if (maxSafe < 64 || maxSafe > 8192 || maxSafe % 64 != 0)
+        return 0;
+    if (adaptive < -1 || adaptive > 16)
+        return 0;
+    // rung 表: 严格升序、64 倍数、≤maxSafe、非空、最大值 == maxSafe
     std::vector<int> rungs;
-    const char *p = lp + 1;
     while (*p) {
         while (*p == ' ' || *p == ',')
             p++;
         if (!*p || *p == '\n')
             break;
-        int r = atoi(p);
-        if (r < 64 || r > v || r % 64 != 0)
-            return 0;   // 非法 rung, 强制重探
-        rungs.push_back(r);
-        while (*p && *p != ',' && *p != '\n')
-            p++;
+        long r = strtol(p, &end, 10);
+        if (end == p)
+            return 0;
+        if (r < 64 || r > maxSafe || r % 64 != 0)
+            return 0;
+        if (!rungs.empty() && r <= rungs.back())
+            return 0;
+        rungs.push_back((int)r);
+        p = end;
     }
-    if (rungs.empty() || rungs.back() != v)
-        return 0;   // 生效值必须在集合内(集合最大值), 否则强制重探
-    safeRungs_ = rungs;
-    return v;
+    if (rungs.empty() || rungs.back() != (int)maxSafe)
+        return 0;
+    // 按调用方当前 -A 现算生效值(改余量无需重探)
+    int eff = (autoTileMargin >= 0) ? autoTileMargin : (int)adaptive;
+    if (eff < 0)
+        return 0;   // 请求自适应但本次探测未算出 -> 重探
+    long lim = maxSafe - (long)eff * 64;
+    int best = 0;
+    for (int r : rungs)
+        if (r <= lim)
+            best = r;
+    if (best < 64)
+        return 0;   // 余量扣完无可用 rung -> 重探
+    // safeRungs_ 裁剪到 ≤best: 切块形状恒 ≤tilesize, snap 不得越界
+    for (int r : rungs)
+        if (r <= best)
+            safeRungs_.push_back(r);
+    marginRungsUsed_ = eff;
+    return best;
 }
 
-void MNNSR::writeTileCache(const std::string &modelpath, int tile) const {
+void MNNSR::writeTileCache(const std::string &modelpath) const {
     std::string f = modelpath + ".tile" + gpuBackendTag(backend_type);
     FILE *fp = fopen(f.c_str(), "w");
     if (!fp) {
         fprintf(stderr, "[warn] write tile cache failed: %s\n", f.c_str());
         return;
     }
-    fprintf(fp, "v3 %d ", tile);
-    for (size_t i = 0; i < safeRungs_.size(); i++)
-        fprintf(fp, "%s%d", i ? "," : "", safeRungs_[i]);
+    fprintf(fp, "v4 %d %d ", probedMaxRung_, adaptiveMargin_);
+    for (size_t i = 0; i < probedRungs_.size(); i++)
+        fprintf(fp, "%s%d", i ? "," : "", probedRungs_[i]);
     fprintf(fp, "\n");
     fclose(fp);
 }
@@ -843,14 +871,17 @@ int MNNSR::probeMaxTileSize(const MNN::ScheduleConfig &probeCfg, int capTile, bo
     // 贴近单次分配上限(usage/vkMaxAlloc >= 0.9, 即余量不足 10%)才扣 1 档,
     // 反之 0 档直取最大值。分母用 Vulkan maintenance3(Adreno 750 上报 1024MB,
     // 可信); OpenCL 的 MAX_MEM_ALLOC_SIZE 在高通驱动上是 16KB stub, 不可用。
-    int marginRungs = autoTileMargin;
-    if (marginRungs < 0) {
-        // 自适应: 水位优先取 ladder 子进程回传(best-64 形状处, 与生产峰值同构),
-        // 取不到才进程内重跑采样(旧路径, 约慢 125s)
+    //
+    // 自适应值(-1 请求时用, 也写入 v4 缓存供读取端复用)在每次探测都尽量算出:
+    // 水位优先取 ladder 子进程回传(best-64 形状处, 与生产峰值同构); 取不到时
+    // 只有自适应请求才做进程内重跑兜底(旧路径, 约慢 125s)——固定档不为缓存
+    // 多付这笔钱, 记 adaptiveMargin = -1(读取端请求自适应时会重探)。
+    int adaptiveMargin = -1;
+    {
         float liveMB = 0.f, peakMB = 0.f;
         bool haveWater = (topBest >= 128)
             && waterOfShape(topBest - 64, liveMB, peakMB) && peakMB > 0.f;
-        if (!haveWater && topBest >= 128) {
+        if (!haveWater && topBest >= 128 && autoTileMargin < 0) {
             float useMB = 0.f;
             if (runRung(safeRungs_.back(), &useMB, &liveMB, &peakMB) && peakMB > 0.f)
                 haveWater = true;
@@ -860,14 +891,22 @@ int MNNSR::probeMaxTileSize(const MNN::ScheduleConfig &probeCfg, int capTile, bo
         if (haveWater) {
             double maxAllocMB = queryVkMaxAllocMB();
             double ratio = (maxAllocMB > 0.0) ? peakMB / maxAllocMB : 1.0;
-            marginRungs = (ratio >= 0.9) ? 1 : 0;
+            adaptiveMargin = (ratio >= 0.9) ? 1 : 0;
             fprintf(stderr, "probe: live %.0fMB peak %.0fMB / maxAlloc %.0fMB (ratio %.2f) -> margin %d rung(s)\n",
-                liveMB, peakMB, maxAllocMB, ratio, marginRungs);
+                liveMB, peakMB, maxAllocMB, ratio, adaptiveMargin);
+        } else if (topBest >= 128) {
+            adaptiveMargin = 1;
         } else {
-            marginRungs = (topBest >= 128) ? 1 : 0;
+            adaptiveMargin = 0;
         }
+        if (topBest < 128) adaptiveMargin = 0;   // 已是最小 rung, 无档可扣
     }
+    int marginRungs = (autoTileMargin >= 0) ? autoTileMargin : adaptiveMargin;
     if (topBest < 128) marginRungs = 0;   // 已是最小 rung, 无档可扣
+    // v4 缓存素材: 原始最大安全 rung + 完整已验证集合(裁剪前) + 自适应档
+    adaptiveMargin_ = adaptiveMargin;
+    probedMaxRung_ = safeRungs_.back();
+    probedRungs_ = safeRungs_;
     int lim = safeRungs_.back() - marginRungs * 64;
     marginRungsUsed_ = marginRungs;   // 供 use tile 打印实际生效档
     int best = 0;

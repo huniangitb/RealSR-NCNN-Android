@@ -98,6 +98,8 @@ internal fun MainActivity.SettingsContent() {
     var mnnTuneMode by rememberSaveable { mutableIntStateOf(sp.getInt("mnnTuneMode", 0)) }
     // 最大切块: 0=手动固定(用 maxTileSize 滑杆值)/1=自动择优(-a 探测, 需用户手动开启)
     var mnnAutoTile by rememberSaveable { mutableIntStateOf(sp.getInt("mnnAutoTile", 0)) }
+    // 自动择优的显存余量档(透传 -A): -1=自适应(默认)/0=不扣/1=扣1档/2=扣2档
+    var mnnAutoTileMargin by rememberSaveable { mutableIntStateOf(sp.getInt("mnnAutoTileMargin", -1)) }
 
     var keepScreen by rememberSaveable { mutableStateOf(sp.getBoolean("keepScreen", false)) }
     var useMultFiles by rememberSaveable { mutableStateOf(sp.getBoolean("useMultFiles", false)) }
@@ -346,6 +348,21 @@ internal fun MainActivity.SettingsContent() {
                 },
             )
             // 自动择优模式隐藏固定切块滑杆(-t 回落值冻结为上次保存值, 切回手动可再调)
+            // 探测余量(仅自动择优下显示, 透传 CLI -A): 默认自适应(水位贴近单次分配上限
+            // 10% 内才扣 1 档)已真机验收; 个别机型探测值不稳时用固定扣档换稳健性。
+            if (mnnAutoTile == 1) {
+                val marginItems = listOf("自适应(推荐)", "不扣余量", "扣 1 档", "扣 2 档")
+                OverlayDropdownPreference(
+                    items = marginItems,
+                    selectedIndex = (mnnAutoTileMargin + 1).coerceIn(0, marginItems.size - 1),
+                    title = "探测余量",
+                    onSelectedIndexChange = {
+                        mnnAutoTileMargin = it - 1
+                        sp.edit().putInt("mnnAutoTileMargin", mnnAutoTileMargin).apply()
+                        activity.mnnAutoTileMargin = mnnAutoTileMargin
+                    },
+                )
+            }
             if (mnnAutoTile != 1) SliderPreference(
                 title = getString(R.string.max_tile_size),
                 summary = (maxTileSize.toIntOrNull() ?: 256).toString(),

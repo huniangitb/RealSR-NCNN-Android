@@ -94,6 +94,8 @@ class MainActivity : ComponentActivity() {
     internal var mnnTuneMode = 0
     // 最大切块自动择优: 0=手动固定(默认, 保守, 用 maxTileSize)/1=自动探测(-a)
     internal var mnnAutoTile = 0
+    // 自动择优的显存余量档(透传 -A): -1=自适应(默认)/0=不扣/1=扣1档/2=扣2档
+    internal var mnnAutoTileMargin = -1
     internal var keepScreen = false
     internal var useMultFiles = false
     internal var prePng = true
@@ -187,6 +189,7 @@ class MainActivity : ComponentActivity() {
         mnnsrLoadOpt = sp.getInt("mnnsrLoadOpt", 0)
         mnnTuneMode = sp.getInt("mnnTuneMode", 0)
         mnnAutoTile = sp.getInt("mnnAutoTile", 0)
+        mnnAutoTileMargin = sp.getInt("mnnAutoTileMargin", -1)
         // 旧版按模型调优键已不适配全局档位, 直接清空
         if (sp.contains("tuneModels")) sp.edit().remove("tuneModels").apply()
         autoSave = sp.getBoolean("autoSave", false)
@@ -308,6 +311,7 @@ class MainActivity : ComponentActivity() {
         loadOpt = mnnsrLoadOpt,
         tuneMode = mnnTuneMode,
         autoTile = (mnnAutoTile == 1),
+        autoTileMargin = mnnAutoTileMargin,
     )
 
     /** 统一注入 mnnsr 公共参数(委托 CommandParams, 规则见该类文档) */
