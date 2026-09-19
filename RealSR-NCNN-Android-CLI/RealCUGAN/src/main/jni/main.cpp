@@ -897,9 +897,11 @@ int main(int argc, char** argv)
             }
             if (scale == 3)
             {
-                if (heap_budget > 3300)
-                    tilesize[i] = 400;
-                else if (heap_budget > 1900)
+                // NOTE: cap x3 GPU tiles at 300. The x3-pro weights produce ~10x larger
+                // fp16 intermediates (conv15) than x2; tiles >= ~350 overflow fp16 on
+                // Adreno (inf->NaN with fp16 arithmetic, saturation garbage without),
+                // silently corrupting output. Verified: t300 perfect, t350+/t400 garbage.
+                if (heap_budget > 1900)
                     tilesize[i] = 300;
                 else if (heap_budget > 950)
                     tilesize[i] = 200;
@@ -921,6 +923,17 @@ int main(int argc, char** argv)
                 else
                     tilesize[i] = 32;
             }
+        }
+    }
+
+    // clamp explicit -t for x3 on GPU: tiles > 300 overflow fp16 (x3-pro only, see above)
+    for (int i = 0; i < use_gpu_count; i++)
+    {
+        bool is_x3_pro = scale == 3 && model.find(PATHSTR("models-pro")) != path_t::npos;
+        if (is_x3_pro && gpuid[i] != -1 && tilesize[i] > 300)
+        {
+            fprintf(stderr, "warning: x3 tilesize %d clamped to 300 (larger tiles overflow fp16)\n", tilesize[i]);
+            tilesize[i] = 300;
         }
     }
 

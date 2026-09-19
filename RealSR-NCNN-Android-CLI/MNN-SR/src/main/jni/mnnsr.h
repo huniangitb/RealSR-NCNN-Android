@@ -4,6 +4,7 @@
 #define MNNSR_H
 
 #include <string>
+#include <vector>
 #include <functional>
 #include <atomic>
 
@@ -112,13 +113,24 @@ public:
     int tuneLevel = 0;
 
     /**
-     * 自动探测最大可用 tile(CLI -a): load 时用 TUNING_NONE 的临时 session 二分试探,
-     * 找出该模型在本机后端上能真正跑通的最大 tile 边长(64 倍数), 写入
-     * <model>.tile<backendtag> 缓存, 后续运行直接读取。
+     * 自动探测可用 tile(CLI -a): load 时用 TUNING_NONE 的临时 session 阶梯验证
+     * 64~cap 的正方形 rung(64 倍数), 通过的 rung 记入 safeRungs_, 生效值取
+     * min(用户 -t, cap) 范围内最大安全 rung, 写入 <model>.tile<backendtag> 缓存。
+     * 背景: MNN OpenCL 存在形状相关坏核(267²/268²/280²/312² 定点 -38/-52,
+     * 64 倍数方块全过), 按 tile 边长二分judge是错的粒度 —— 384 二分 ok, 真跑
+     * 731 图(268/267 形状)180+ CL ERROR。有效性是 per-shape 而非 per-tile,
+     * 故探针验证形状集合、切块 snap 只产生集合内形状(自洽, 见 snapRung)。
      * 判据两级: RESIZE_STATUS(分配期 OOM) + 实跑一次推理并检查输出统计(执行期 CL 错误)。
      */
     bool autoTile = false;
     int autoTileCap = 1024;   // 探测上限(-a N 可改), 64 倍数
+    // 阶梯探针验证通过的正方形边长(升序, 64 倍数)。切块时 inW/inH 取 max 后 snap
+    // 到其中最小的 ≥v 者, 真跑形状恒为其子集 —— 探针结论按构造传递, 无覆盖缺口。
+    // 为空(未探针/手动 -t)时退化为 64 倍数上取整(形状卫生, 无验证保证)。
+    std::vector<int> safeRungs_;
+    // 切块边长 snap: 返回 safeRungs_ 中最小的 ≥v 者(必存在调用, v≤tilesize=最大安全值);
+    // safeRungs_ 为空时返回 64 倍数上取整。
+    int snapRung(int v) const;
     /**
      * 探测结果保留余量(64 的倍数档数, CLI -A N)。探测已按最坏情况的两步分配模拟
      * (load 预分配 + process 换形状的峰值叠加), 默认 0=不加余量, 探测值直接可用。
@@ -162,6 +174,10 @@ private:
     int tuneDone_ = 0;
     int tuneTotal_ = 0;
     bool runFailed_ = false;       // 本次 process 发生过推理/resize 失败(禁止写 cache 与 .tuned)
+    // 会话配置快照(load() 填充): process() 定期重建 session 时复用, 指针挂到成员
+    // sessionBackendCfg_(load 内局部 backendConfig 不可外泄)。
+    MNN::BackendConfig sessionBackendCfg_;
+    MNN::ScheduleConfig sessionCfg_;
 
     /**
      * 检查 resizeSession 之后的会话状态(resizeSession 返回 void, 失败无直接信号)。
@@ -173,17 +189,19 @@ private:
     bool checkResizeStatus(const char *where);
 
     /**
-     * 二分探测本机后端上该模型能跑通的最大 tile 边长。
+     * 阶梯验证本机后端上该模型能跑通的正方形 rung 集合(64~capTile, 64 步进)。
      * 在正式 createSession 之前调用(避免两个 session 的显存叠加)。
-     * @param probeCfg 探测用配置(GPU 必须是 TUNING_NONE, 否则二分每步都触发调优)
+     * 通过的 rung 记入 safeRungs_(升序); 返回 min(调用方 tilesize, cap) 范围内
+     * 最大安全 rung(扣余量后仍取安全 rung, 空洞跳过), 无可用时返回 0。
+     * @param probeCfg 探测用配置(GPU 必须是 TUNING_NONE, 否则每步都触发调优)
      * @param capTile  探测上限(64 倍数)
      * @param nchw     host tensor 布局, 与 load 一致
-     * @return 可用的最大 tile 边长; 0 表示探测失败(调用方应回退默认值)
+     * @return 生效 tile 边长; 0 表示探测失败(调用方应回退默认值)
      */
     int probeMaxTileSize(const MNN::ScheduleConfig &probeCfg, int capTile, bool nchw);
 
-    // <model>.tile<backendtag> 探测结果缓存读写; 读失败返回 0
-    int readTileCache(const std::string &modelpath) const;
+    // <model>.tile<backendtag> 探测结果缓存读写(v3: "v3 <tile> <rung,...>"); 读失败返回 0
+    int readTileCache(const std::string &modelpath);
     void writeTileCache(const std::string &modelpath, int tile) const;
     std::string modelpath_;        // load 时的模型路径(UTF-8), 用于写调优标记文件
 

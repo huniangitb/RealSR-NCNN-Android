@@ -87,13 +87,6 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.runtime.rememberCoroutineScope
 import kotlinx.coroutines.launch
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.tween
 import java.io.File
 
 @Composable
@@ -172,8 +165,6 @@ internal fun MainActivity.MainScreen() {
             }
             // Tab 容器: HorizontalPager(与 miuix demo 一致) — 连续滑动过渡,
             // 且 pager 按页裁剪, 修复切换时页面大标题横穿 NavigationRail 的问题
-            // 内容区容器: pager 与二级页(调优管理)叠放在同一 Box 内,
-            // 二级页以覆盖形式滑入, 不与 pager 分栏(避免进入时布局跳变)
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -192,10 +183,6 @@ internal fun MainActivity.MainScreen() {
                         else -> AboutContent()
                     }
                 }
-                // 调优管理页(宽屏: 覆盖内容区, rail 保持可见 — 同 miuix demo 宽屏二级页)
-                if (isWideScreen) {
-                    TunePageOverlay(visible = showTunePage, modifier = Modifier.fillMaxSize())
-                }
             }
         }
         }
@@ -203,23 +190,6 @@ internal fun MainActivity.MainScreen() {
         if (previewFullscreen) {
             FullscreenPreviewOverlay()
         }
-        // 调优管理页(窄屏: 全窗口覆盖, 盖住底栏 — 同 miuix demo 窄屏 push 语义)
-        if (!isWideScreen) {
-            TunePageOverlay(visible = showTunePage)
-        }
-    }
-}
-
-/** 调优管理页的滑入/滑出过渡(450ms FastOutSlowIn, 取自 miuix demo CrossActivityTransition ClassicMotion 参数) */
-@Composable
-private fun MainActivity.TunePageOverlay(visible: Boolean, modifier: Modifier = Modifier) {
-    AnimatedVisibility(
-        visible = visible,
-        enter = slideInHorizontally(animationSpec = tween(450, easing = FastOutSlowInEasing)) { it } + fadeIn(animationSpec = tween(83)),
-        exit = slideOutHorizontally(animationSpec = tween(300, easing = FastOutSlowInEasing)) { it } + fadeOut(animationSpec = tween(150)),
-        modifier = modifier,
-    ) {
-        TuneManagePage()
     }
 }
 

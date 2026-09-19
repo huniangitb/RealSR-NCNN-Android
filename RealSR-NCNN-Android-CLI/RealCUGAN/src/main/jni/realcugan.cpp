@@ -97,8 +97,14 @@ int RealCUGAN::load(const std::string& parampath, const std::string& modelpath)
 {
     net.opt.use_vulkan_compute = vkdev != nullptr;
     net.opt.use_fp16_packed = true;
-    net.opt.use_fp16_storage = true;
-    net.opt.use_fp16_arithmetic = true;
+    // NOTE (x3-pro corruption fix): match upstream option policy.
+    // - use_fp16_arithmetic must be false: fp16 partial sums overflow (inf->NaN from
+    //   conv15) for x3-pro weights on high-contrast content at large tiles.
+    // - use_fp16_storage follows vkdev (upstream dda20d7): forcing fp16 storage on CPU
+    //   breaks CPU inference entirely (all-black output).
+    // 4a37b9d had forced both true ("fix cup infer"); that caused this regression.
+    net.opt.use_fp16_storage = vkdev != nullptr;
+    net.opt.use_fp16_arithmetic = false;
     net.opt.use_int8_storage = true;
     net.opt.use_int8_arithmetic = false; // 如果是 int8 模型，这一项也建议为 true
     net.opt.use_winograd_convolution = true; // 开启 Winograd 卷积优化 (通常默认开启)

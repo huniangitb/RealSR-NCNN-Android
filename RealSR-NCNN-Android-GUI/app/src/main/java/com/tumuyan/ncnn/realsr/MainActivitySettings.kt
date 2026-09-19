@@ -3,23 +3,17 @@ package com.tumuyan.ncnn.realsr
 import android.app.Activity
 import android.content.Intent
 import android.content.SharedPreferences
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.getValue
@@ -28,37 +22,25 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.toMutableStateList
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.Card
-import top.yukonga.miuix.kmp.basic.Icon
-import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.basic.TextField
-import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.extended.Back
-import top.yukonga.miuix.kmp.icon.extended.More
 import top.yukonga.miuix.kmp.preference.ArrowPreference
 import top.yukonga.miuix.kmp.preference.CheckboxPreference
 import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
 import top.yukonga.miuix.kmp.preference.SliderPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
-import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
 import top.yukonga.miuix.kmp.basic.TopAppBar
 import top.yukonga.miuix.kmp.utils.overScrollVertical
 import androidx.compose.ui.input.nestedscroll.nestedScroll
-import androidx.activity.compose.BackHandler
-import android.content.Context
 import java.io.File
 
 /** 设置页默认命令(初始值与"恢复默认"共用一份, 避免两处字符串漂移) */
@@ -87,7 +69,6 @@ CommandListManager.PROGRAM_ANIME4K to R.string.hide_anime4k,
 internal fun MainActivity.SettingsContent() {
     val activity = this
     val focusManager = LocalFocusManager.current
-    val context = LocalContext.current
     val sp = getSharedPreferences("config", Activity.MODE_PRIVATE)
 
     // ---------- 读取已有配置 ----------
@@ -114,6 +95,10 @@ internal fun MainActivity.SettingsContent() {
     var savePath by rememberSaveable { mutableStateOf(sp.getString("savePath", "") ?: "") }
     var mnnBackend by rememberSaveable { mutableStateOf(sp.getInt("mnnBackend", 3).toString()) }
     var mnnsrLoadOpt by rememberSaveable { mutableIntStateOf(sp.getInt("mnnsrLoadOpt", 0)) }
+    // GPU 调优档位(全局): 0=关闭(默认, 保守)/1=普通档 NORMAL/2=最高档 WIDE
+    var mnnTuneMode by rememberSaveable { mutableIntStateOf(sp.getInt("mnnTuneMode", 0)) }
+    // 最大切块: 0=手动固定(用 maxTileSize 滑杆值)/1=自动择优(-a 探测, 需用户手动开启)
+    var mnnAutoTile by rememberSaveable { mutableIntStateOf(sp.getInt("mnnAutoTile", 0)) }
 
     var keepScreen by rememberSaveable { mutableStateOf(sp.getBoolean("keepScreen", false)) }
     var useMultFiles by rememberSaveable { mutableStateOf(sp.getBoolean("useMultFiles", false)) }
@@ -301,12 +286,6 @@ internal fun MainActivity.SettingsContent() {
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 6.dp),
         ) {
-            // MNN 已改为 CLI 子进程调用(经 nsrun 绕开 linker namespace 加载 OpenCL),
-            // 版本随 assets 内 mnnsr-ncnn/libMNN*.so 决定, 不再由 JNI 提供。
-            Text(
-                text = "MNN 推理: CLI 子进程(nsrun 包装, OpenCL 可用)",
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-            )
             SwitchPreference(
                 title = getString(R.string.decensor),
                 checked = decensor,
@@ -322,29 +301,27 @@ internal fun MainActivity.SettingsContent() {
                 selectedIndex = MNN_BACKEND_VALUES.indexOf(mnnBackend.toIntOrNull() ?: 3)
                     .let { if (it >= 0) it else MNN_BACKEND_VALUES.indexOf(3) },
                 title = getString(R.string.mnn_backend),
-                onSelectedIndexChange = { mnnBackend = MNN_BACKEND_VALUES[it].toString() },
+                onSelectedIndexChange = {
+                    mnnBackend = MNN_BACKEND_VALUES[it].toString()
+                    sp.edit().putInt("mnnBackend", MNN_BACKEND_VALUES[it]).apply()
+                    // 同步类级字段: 命令构建器读 this.mnnBackend, 同前台会话内即时生效
+                    activity.mnnBackend = MNN_BACKEND_VALUES[it]
+                },
             )
-            // 调优管理入口: 点击打开独立调优管理页(列表选择模型 + 显示已调优状态)
-            val allMnnsrModels = remember { collectMnnsrModels(context, sp) }
-            val tunedModelCount = allMnnsrModels.count { m ->
-                tuneModels.split(',').any { it.isNotBlank() && m.second.contains(it.trim()) }
-            }
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { showTunePage = true }
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text(getString(R.string.mnn_tune_models))
-                    Text(
-                        text = "已开启 ${tunedModelCount} / ${allMnnsrModels.size} 个模型" +
-                            if (tunedModelCount == 0) "(全部跳过调优)" else "",
-                    )
-                }
-                Icon(MiuixIcons.More, contentDescription = null)
-            }
+            // GPU 调优档位(全局单选, 所有 mnnsr 模型生效): 默认关闭(保守), 需用户手动开启;
+            // 仅 OpenCL 有效, Vulkan 下不可用(buildMnnsrCommand 直接跳过注入, 自定义 -T/-u 不受影响)
+            val isVulkanBackend = (mnnBackend.toIntOrNull() ?: 3) == 7
+            val tuneModeItems = listOf("关闭", "NORMAL", "WIDE")
+            OverlayDropdownPreference(
+                items = tuneModeItems,
+                selectedIndex = mnnTuneMode.coerceIn(0, 2),
+                title = if (isVulkanBackend) "GPU 算子调优(Vulkan 不可用)" else "GPU 算子调优",
+                onSelectedIndexChange = {
+                    mnnTuneMode = it
+                    sp.edit().putInt("mnnTuneMode", it).apply()
+                    activity.mnnTuneMode = it
+                },
+            )
             SwitchPreference(
                 title = getString(R.string.mnn_load_opt),
                 checked = mnnsrLoadOpt == 1,
@@ -355,7 +332,22 @@ internal fun MainActivity.SettingsContent() {
                     activity.mnnsrLoadOpt = mnnsrLoadOpt
                 },
             )
-            SliderPreference(
+            // 最大切块模式(默认手动固定 256, 保守; 自动择优需用户手动开启):
+            // 自动 = CLI -a 探测最大可用 tile(结果按模型+后端缓存, 首跑有探测成本);
+            // 手动 = 固定用下方滑杆值。
+            val autoTileItems = listOf("手动固定(用滑杆值)", "自动择优(探测最大可用)")
+            OverlayDropdownPreference(
+                items = autoTileItems,
+                selectedIndex = if (mnnAutoTile == 1) 1 else 0,
+                title = "最大切块模式",
+                onSelectedIndexChange = {
+                    mnnAutoTile = it
+                    sp.edit().putInt("mnnAutoTile", it).apply()
+                    activity.mnnAutoTile = it
+                },
+            )
+            // 自动择优模式隐藏固定切块滑杆(-t 回落值冻结为上次保存值, 切回手动可再调)
+            if (mnnAutoTile != 1) SliderPreference(
                 title = getString(R.string.max_tile_size),
                 summary = (maxTileSize.toIntOrNull() ?: 256).toString(),
                 value = (maxTileSize.toIntOrNull() ?: 256).toFloat().coerceIn(128f, 512f),
@@ -572,8 +564,14 @@ internal fun MainActivity.SettingsContent() {
                 extraPath = ""; mnnBackend = "3"
                 mnnsrLoadOpt = 0
                 activity.mnnsrLoadOpt = 0
-                tuneModels = ""
-                sp.edit().putString("tuneModels", "").apply()
+                mnnTuneMode = 0
+                activity.mnnTuneMode = 0
+                sp.edit().putInt("mnnTuneMode", 0).apply()
+                mnnAutoTile = 0
+                activity.mnnAutoTile = 0
+                sp.edit().putInt("mnnAutoTile", 0).apply()
+                // 旧版按模型调优键已不适配全局档位, 直接清空
+                sp.edit().remove("tuneModels").apply()
                 defaultCommand = DEFAULT_COMMAND
                 classicalFilters = getString(R.string.default_classical_filters)
                 magickFilters = getString(R.string.default_magick_filters)
@@ -596,143 +594,6 @@ internal fun MainActivity.SettingsContent() {
                 .padding(horizontal = 12.dp),
         )
             Spacer(modifier = Modifier.height(16.dp))
-        }
-    }
-}
-
-/** 从设置命令列表提取全部 mnnsr 模型: (辨识显示名, 调优键, 模型相对路径)。调优键与命令注入的 extractModelName 规则一致, 保证勾选后 -T 匹配生效 */
-internal fun collectMnnsrModels(context: Context, sp: SharedPreferences): List<Triple<String, String, String>> {
-    val clm = CommandListManager(
-        context.resources.getStringArray(R.array.style_array),
-        (sp.getString("extraPath", "") ?: "").trim(),
-        (sp.getString("extraCommand", "") ?: "").trim(),
-        (sp.getString("classicalFilters", context.getString(R.string.default_classical_filters)) ?: "")
-            .split(Regex("\\s+")).toTypedArray(),
-        (sp.getString("magickFilters", context.getString(R.string.default_magick_filters)) ?: "")
-            .split(Regex("\\s+")).toTypedArray(),
-    )
-    return clm.commandList
-        .filter { it.startsWith("./mnnsr") }
-        .mapNotNull { cmd ->
-            val m = Regex("-m\\s+(\\S+)").find(cmd)?.groupValues?.get(1)
-            m?.let { path ->
-                val dir = path.substringBeforeLast('/')
-                val file = path.substringAfterLast('/').removeSuffix(".mnn")
-                val dirBase = if (dir.startsWith("models-")) dir.removePrefix("models-") else dir
-                val scaleTag = Regex("(x[0-9]|up[0-9])").find(file)?.groupValues?.get(1)
-                // 显示名: 通用目录(models-XXX)用 目录名/倍率; models-MNN 等用文件名主体
-                val dispName = if (dir == "models-MNN" || !dir.startsWith("models-")) file
-                    else dirBase + (scaleTag?.let { "/$it" } ?: "")
-                // 调优键: 通用目录用目录名(同模型多倍率共用开关); models-MNN/自定义用文件名(精确避免误匹配)
-                val tuneKey = if (dir == "models-MNN" || !dir.startsWith("models-")) file else dirBase
-                Triple(dispName, tuneKey, path)
-            }
-        }
-        .distinctBy { it.third }
-}
-
-/** 调优管理页(全屏二级页, 参照 miuix demo 的 push 页 + CrossActivityTransition 过渡): 选择开启 WIDE 调优的 mnnsr 模型 */
-@Composable
-internal fun MainActivity.TuneManagePage() {
-    val context = LocalContext.current
-    val sp = getSharedPreferences("config", Activity.MODE_PRIVATE)
-    val allModels = remember { collectMnnsrModels(context, sp) }
-    var filter by remember { mutableStateOf("") }
-    // 打开时清理旧格式残留(如旧输入框时代存下的 "x4" 纯文件名, 会导致所有 x4 模型被误调优)
-    LaunchedEffect(Unit) {
-        val validKeys = allModels.map { it.second }.toSet()
-        val keys = tuneModels.split(',').map { it.trim() }.filter { it.isNotEmpty() }
-        val cleaned = keys.filter { k -> validKeys.any { it.contains(k) } }.distinct()
-        if (cleaned != keys) {
-            val newVal = cleaned.joinToString(",")
-            sp.edit().putString("tuneModels", newVal).apply()
-            tuneModels = newVal
-        }
-    }
-    BackHandler { showTunePage = false }
-
-    val topAppBarScrollBehavior = MiuixScrollBehavior()
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(MiuixTheme.colorScheme.background),
-    ) {
-        TopAppBar(
-            title = getString(R.string.mnn_tune_models),
-            subtitle = "已开启 ${allModels.count { m -> tuneModels.split(',').any { it.isNotBlank() && m.second.contains(it.trim()) } }} / ${allModels.size} 个模型",
-            navigationIcon = {
-                IconButton(onClick = { showTunePage = false }) { Icon(MiuixIcons.Back, contentDescription = null) }
-            },
-            scrollBehavior = topAppBarScrollBehavior,
-        )
-        Text(
-            text = "勾选 = 开启 WIDE 调优(首跑较慢, 结果缓存后秒开); 未勾选跳过调优。",
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-        )
-        TextField(
-            value = filter,
-            onValueChange = { filter = it },
-            label = "搜索模型",
-            useLabelAsPlaceholder = true,
-            singleLine = true,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 6.dp),
-        )
-        val models = if (filter.isBlank()) allModels
-        else allModels.filter { (disp, key, path) ->
-            disp.contains(filter, ignoreCase = true) || key.contains(filter, ignoreCase = true) || path.contains(filter, ignoreCase = true)
-        }
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
-                .overScrollVertical()
-                .nestedScroll(topAppBarScrollBehavior.nestedScrollConnection),
-        ) {
-            if (models.isEmpty()) {
-                item {
-                    Text(
-                        text = "无匹配模型",
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                        color = MiuixTheme.colorScheme.onSurfaceVariantActions,
-                    )
-                }
-            }
-            items(models.size) { index ->
-                val (dispName, key, relPath) = models[index]
-                val tunedOn = tuneModels.split(',').any { it.isNotBlank() && key.contains(it.trim()) }
-                // 已调优状态 = CLI 实际完成过算子调优时写入的 <model>.mnn.tuned 标记。
-                // 不能看 .cache 文件: 调优/未调优运行时都会生成几何/权重缓存。
-                // 标记与 cache 同样按后端分文件(.tuned.cl/.tuned.vk), 调优结果绑定后端;
-                // 自定义模型(-m 绝对路径)的 .tuned 由 CLI 写在模型同目录, 直接按绝对路径查。
-                val tuned = try {
-                    val tag = when (sp.getInt("mnnBackend", 3)) { 3 -> ".cl"; 7 -> ".vk"; else -> "" }
-                    if (relPath.startsWith("/")) File("$relPath.tuned$tag").exists()
-                    else File(context.cacheDir, "realsr/$relPath.tuned$tag").exists()
-                } catch (e: Exception) { false }
-                val stateText = when {
-                    tunedOn && tuned -> "调优 · 已完成"
-                    tunedOn -> "调优 · 待首次运行"
-                    tuned -> "已完成(当前跳过)"
-                    else -> "跳过调优"
-                }
-                SwitchPreference(
-                    title = dispName,
-                    summary = "$stateText · $relPath",
-                    checked = tunedOn,
-                    onCheckedChange = {
-                        val keys = tuneModels.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toMutableSet()
-                        if (key in keys) keys.remove(key) else keys.add(key)
-                        val newVal = keys.joinToString(",")
-                        sp.edit().putString("tuneModels", newVal).apply()
-                        tuneModels = newVal
-                    },
-                )
-            }
-            item { Spacer(modifier = Modifier.height(16.dp)) }
         }
     }
 }

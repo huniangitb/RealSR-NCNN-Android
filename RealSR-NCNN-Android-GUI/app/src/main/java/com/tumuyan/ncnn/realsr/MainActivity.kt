@@ -56,8 +56,6 @@ class MainActivity : ComponentActivity() {
     internal var shareEnabled by mutableStateOf(false)
     /** 全屏预览(类似视频全屏:隐藏系统栏, 覆盖全窗口) */
     internal var previewFullscreen by mutableStateOf(false)
-    /** 调优管理页是否打开(全屏二级页, 由设置页入口/页面返回控制) */
-    internal var showTunePage by mutableStateOf(false)
     internal var imagePath by mutableStateOf<String?>(null)
     internal var showImagePreview by mutableStateOf(false)
 
@@ -92,8 +90,10 @@ class MainActivity : ComponentActivity() {
     internal var useCPU = false
     internal var mnnBackend = 3
     internal var mnnsrLoadOpt = 0
-    // 开启 GPU 调优的模型名(逗号分隔子串, 匹配到即对该模型追加 -T; 空=全部跳过调优)
-    internal var tuneModels = ""
+    // GPU 算子调优档位(全局, 所有 mnnsr 模型生效): 0=关闭(默认)/1=普通档 NORMAL/2=最高档 WIDE
+    internal var mnnTuneMode = 0
+    // 最大切块自动择优: 0=手动固定(默认, 保守, 用 maxTileSize)/1=自动探测(-a)
+    internal var mnnAutoTile = 0
     internal var keepScreen = false
     internal var useMultFiles = false
     internal var prePng = true
@@ -185,7 +185,10 @@ class MainActivity : ComponentActivity() {
         useCPU = sp.getBoolean("useCPU", false)
         mnnBackend = sp.getInt("mnnBackend", 3)
         mnnsrLoadOpt = sp.getInt("mnnsrLoadOpt", 0)
-        tuneModels = sp.getString("tuneModels", "") ?: ""
+        mnnTuneMode = sp.getInt("mnnTuneMode", 0)
+        mnnAutoTile = sp.getInt("mnnAutoTile", 0)
+        // 旧版按模型调优键已不适配全局档位, 直接清空
+        if (sp.contains("tuneModels")) sp.edit().remove("tuneModels").apply()
         autoSave = sp.getBoolean("autoSave", false)
         showFinalCommand = sp.getBoolean("showFinalCommand", false)
         notify = sp.getInt("notify", 0)
@@ -297,13 +300,14 @@ class MainActivity : ComponentActivity() {
 
     internal fun extractModelName(cmd: String): String = CommandParams.extractModelName(cmd)
 
-    /** 当前界面状态对应的 mnnsr 注入参数(后端/切块/加载优化/去马赛克/模型级调优) */
+    /** 当前界面状态对应的 mnnsr 注入参数(后端/切块/加载优化/去马赛克/调优档位) */
     internal fun mnnsrOptions() = CommandParams.MnnsrOptions(
         mnnBackend = mnnBackend,
         maxTileSize = maxTileSize,
         decensor = decensor,
         loadOpt = mnnsrLoadOpt,
-        tuneModels = tuneModels,
+        tuneMode = mnnTuneMode,
+        autoTile = (mnnAutoTile == 1),
     )
 
     /** 统一注入 mnnsr 公共参数(委托 CommandParams, 规则见该类文档) */

@@ -5,6 +5,7 @@
 #include <vector>
 #include <clocale>
 #include <thread>
+#include <atomic>
 #include <filesystem>
 #include <regex>
 #include <mutex>
@@ -44,6 +45,11 @@
 
 using namespace std::chrono;
 namespace fs = std::filesystem;
+
+// 失败结果计数(proc 推理失败/outimage 置空/save 写盘失败): 终局决定进程退出码。
+// CL ERROR 静默坏块经 process() 全零检查拦截后走"invalid result"跳过写盘,
+// 必须非零退出, 否则调用方(GUI/脚本)误判成功。
+static std::atomic<int> g_failed_results{0};
 
 #if _WIN32
 #include <wchar.h>
@@ -128,7 +134,7 @@ static void print_usage() {
     fprintf(stderr, "  -v                   verbose output\n");
     fprintf(stderr, "  -i input-path        input image path (jpg/png/webp/bmp/tiff) or directory (recursive)\n");
     fprintf(stderr, "  -o output-path       output image path (jpg/png/webp/bmp/tiff) or directory\n");
-    fprintf(stderr, "  -s scale             upscale ratio (4, default=4)\n");
+    fprintf(stderr, "  -s scale             target upscale ratio (model mismatch bridged by resample, default=4)\n");
     fprintf(stderr,
             "  -t tile-size         max tile size in pixels (>=2048: pixel budget, tile edge = floor(sqrt(N)/64)*64;\n"
             "                       32..1024: legacy fixed edge length; 0=auto(65536), default=0)\n");
@@ -402,11 +408,12 @@ void *save(void *args) {
             break;
 
         if (v.outimage.empty()) {
-#if _WIN32  
+#if _WIN32
             fwprintf(stderr, L"[err] invalid result %ls\n", v.inpath.c_str());
-#else  
+#else
             fprintf(stderr, "[err] invalid result %s\n", v.inpath.c_str());
 #endif
+            g_failed_results++;
             continue;
         }
 
@@ -846,8 +853,9 @@ int main(int argc, char **argv)
         mp = fopen(modelfullpath.c_str(), "rb");
 #endif
         if (mp) {
-            fprintf(stderr, "Fix scale: %d -> %d\n", scale, s);
-            scale = s;
+            // 目录形式缺目标倍率文件: 用找到的模型推理, 输出仍按用户 -s 目标尺寸
+            // (推理后插值桥接, 见 mnnsr.cpp interp_scale; 缩小走降采样标识)
+            fprintf(stderr, "Model scale x%d, target scale x%d (bridged by resample)\n", s, scale);
             break;
         } else {
             fprintf(stderr, "Fix scale fail -> %d\n", s);
@@ -1013,6 +1021,10 @@ int main(int argc, char **argv)
     duration<double> time_span = duration_cast<duration<double>>(prg_end - prg_start);
     fprintf(stderr, "Total use time: %.3lf\n", time_span.count());
 
-
+    if (g_failed_results > 0) {
+        fprintf(stderr, "[err] %d result(s) failed, no/bad output written for them\n",
+                (int)g_failed_results);
+        return 1;
+    }
     return 0;
 }

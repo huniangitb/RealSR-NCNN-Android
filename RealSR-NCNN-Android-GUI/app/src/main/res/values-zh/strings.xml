@@ -73,7 +73,7 @@
     <string name="busy">在忙</string>
     <string name="default_select_command">默认选中哪个预设命令</string>
     <string name="tile_size">预设命令的Tile尺寸</string>
-    <string name="decensor">去马赛克(MNN)</string>
+    <string name="decensor">去马赛克</string>
     <string name="off">关闭</string>
     <string name="mnn_settings">MNN</string>
     <string name="max_tile_size">最大切块大小(128-512)</string>
@@ -144,8 +144,7 @@
     <string name="not_support_animation">不支持动画</string>
     <string name="choose_mult_files">一次选择多张图片(自动保存到相册)</string>
     <string name="mnn_backend">MNN后端(CPU=0,CL=3,VK=7)</string>
-    <string name="mnn_load_opt">切块加载优化(开启可减少切块预处理耗时)</string>
-    <string name="mnn_tune_models">GPU 调优模型管理</string>
+    <string name="mnn_load_opt">切块预加载(减少预处理耗时)</string>
     <string name="show_final_command">使用列表中的模型时，在命令输入框内显示最终调用的命令</string>
     <string name="label_editor_title">模型备注</string>
     <string name="label_editor_desc">自定义命令列表的显示名称</string>

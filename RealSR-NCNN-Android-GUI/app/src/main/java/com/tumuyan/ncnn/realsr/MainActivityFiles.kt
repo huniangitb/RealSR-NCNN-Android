@@ -483,14 +483,44 @@ private fun MainActivity.estimateMemorySuffix(file: File): String {
         val h = opts.outHeight
         if (w <= 0 || h <= 0) return ""
         val s = Regex("\\s-s\\s+(\\d+)").find(cur)?.groupValues?.get(1)?.toIntOrNull() ?: 4
-        val tile = maxTileSize.coerceIn(128, 512)
-        // 模型文件大小(从 -m 解析, 相对路径基于 dir; 内置/外载模型均可)
+        // -m 支持含空格路径(惰性匹配到下一个 flag 或串尾)
+        val m = Regex("\\s-m\\s+(.+?)(?=\\s+-[a-zA-Z]|$)").find(cur)?.groupValues?.get(1)?.trim()
+        var modelFile: File? = null
         var modelBytes = 0L
-        val m = Regex("\\s-m\\s+(\\S+)").find(cur)?.groupValues?.get(1)
         if (m != null) {
-            val mp = if (m.startsWith("/")) m else dir + "/" + m
-            val f = File(mp)
-            if (f.exists()) modelBytes = f.length()
+            val f = if (m.startsWith("/")) File(m) else File(dir, m)
+            if (f.exists()) {
+                modelFile = f
+                modelBytes = f.length()
+            } else {
+                // 内置模型尚未解压到 dir: 读 assets 长度
+                try {
+                    assets.openFd("realsr/$m").use { modelBytes = it.length }
+                } catch (_: Exception) {
+                }
+            }
+        }
+        // 自动择优模式滑杆已隐藏: 用 <model>.tile<tag> 探测缓存值估算, 无缓存才用回落值
+        val auto = (mnnAutoTile == 1)
+        var tile = maxTileSize.coerceIn(128, 512)
+        var tileSrc = "回落值"
+        if (auto && modelFile != null) {
+            val tag = when (mnnBackend) {
+                3 -> ".cl"
+                7 -> ".vk"
+                else -> ""
+            }
+            try {
+                val txt = File(modelFile.absolutePath + ".tile" + tag).readText().trim()
+                // v3 "v3 <tile> <rung,...>" / v2 "v2 <tile>" / v1 裸数字, 依次兼容
+                val cached = Regex("^v[23]\\s+(\\d+)").find(txt)?.groupValues?.get(1)?.toIntOrNull()
+                    ?: txt.toIntOrNull()
+                if (cached != null && cached in 64..8192) {
+                    tile = cached
+                    tileSrc = "探测值"
+                }
+            } catch (_: Exception) {
+            }
         }
         val inBytes = w.toLong() * h * 3
         val outBytes = w.toLong() * s * h * s * 3
@@ -501,7 +531,10 @@ private fun MainActivity.estimateMemorySuffix(file: File): String {
         // CPU↔GPU 数据拷贝等(阿里云实践/MNN issue #2870: GPU 后端 CPU 内存反而更高)。
         val tileBytes = tile.toLong() * tile * s * s * 3 * 4
         val totalMB = (modelBytes + inBytes + outBytes + blendBytes + tileBytes) * 12L / 1_000_000L
-        return ", 预计内存约 $totalMB MB (x$s, 切块 $tile, 模型 ${modelBytes / 1_000_000L}MB)"
+        // 单块输出缓冲(fp32, GPU 侧): 越大越易触单次分配上限(-38/-52 根因), 仅作风险提示
+        val tileOutMB = tile.toLong() * tile * s * s * 3 * 4 / 1_000_000L
+        val tileNote = if (auto) "自动择优($tileSrc$tile)" else "切块$tile"
+        return ", 预计内存约 $totalMB MB (x$s, $tileNote, 单块输出约 $tileOutMB MB, 模型 ${modelBytes / 1_000_000L}MB)"
     } catch (e: Exception) {
         return ""
     }
