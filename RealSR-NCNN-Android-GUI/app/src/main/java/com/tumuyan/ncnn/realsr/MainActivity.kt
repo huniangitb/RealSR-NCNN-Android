@@ -482,7 +482,6 @@ class MainActivity : ComponentActivity() {
             || cmd.startsWith("./srmd-ncnn")
             || cmd.startsWith("./realcugan-ncnn")
             || cmd.startsWith("./resize-ncnn")
-            || cmd.startsWith("./waifu2x-ncnn")
             || cmd.startsWith("./magick input")
             || cmd.startsWith("./Anime4k")
         ) {
@@ -494,7 +493,7 @@ class MainActivity : ComponentActivity() {
                     val dirFormats = resources.getStringArray(R.array.dir_output_format)
                     if (dirOutputFormat > 0 && dirOutputFormat < dirFormats.size) {
                         if (!finalCmd.contains(" -f ") &&
-                            finalCmd.matches("./(realsr|srmd|waifu2x|realcugan|mnnsr)-ncnn.*".toRegex())
+                            finalCmd.matches("./(realsr|srmd|realcugan|mnnsr)-ncnn.*".toRegex())
                         ) {
                             finalCmd += " -f " + dirFormats[dirOutputFormat]
                         }
@@ -533,11 +532,6 @@ class MainActivity : ComponentActivity() {
                 modelName = cmd.replaceFirst(
                     ".+\\s-m(\\s+)(bicubic|bilinear|nearest|lancir|avir|de-nearest).*".toRegex(),
                     "Classical-$2",
-                )
-            } else if (cmd.matches(".*waifu2x.+models-(cugan|cunet|upconv).*".toRegex())) {
-                modelName = cmd.replaceFirst(
-                    ".*waifu2x.+models-(cugan|cunet|upconv_7_photo|upconv_7_anime).*".toRegex(),
-                    "Waifu2x-$1",
                 )
             } else if (cmd.startsWith("./magick input")) {
                 modelName = if (cmd.contains("-filter"))

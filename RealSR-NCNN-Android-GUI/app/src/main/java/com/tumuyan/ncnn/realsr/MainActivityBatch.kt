@@ -288,7 +288,7 @@ private fun MainActivity.startBatch(
     val baseCommand = commandList[modelIndex]
     // 统一参数注入(mnnsr 后端/切块/调优, ncnn -t/-g, Anime4k -p), 规则集中 in CommandParams
     var finalCmd = CommandParams.injectParams(baseCommand, tileSize, useCPU, mnnsrOptions())
-    if (finalCmd.matches("./(realsr|srmd|waifu2x|realcugan|mnnsr)-ncnn.+".toRegex())) {
+    if (finalCmd.matches("./(realsr|srmd|realcugan|mnnsr)-ncnn.+".toRegex())) {
         val dirFormats = resources.getStringArray(R.array.dir_output_format)
         if (dirOutputFormat > 0 && dirOutputFormat < dirFormats.size && !baseCommand.contains(" -f ")) {
             finalCmd += " -f " + dirFormats[dirOutputFormat]
@@ -346,7 +346,7 @@ private fun MainActivity.startBatch(
             runOnUiThread {
                 busy = false
                 val modelName = extractModelName(finalCmd)
-                val isNcnn = finalCmd.matches("./(realsr|srmd|waifu2x|realcugan|mnnsr)-ncnn.*".toRegex())
+                val isNcnn = finalCmd.matches("./(realsr|srmd|realcugan|mnnsr)-ncnn.*".toRegex())
                 newLog.appendLine(newLog.getCompletionSummary(success, modelName, isNcnn))
                 onLog(newLog.getDisplayText(), newLog)
                 if (success) {

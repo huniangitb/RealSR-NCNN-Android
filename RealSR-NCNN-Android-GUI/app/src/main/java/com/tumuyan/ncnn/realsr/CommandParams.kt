@@ -90,7 +90,7 @@ object CommandParams {
         mnnsr: MnnsrOptions?,
     ): String {
         return when {
-            baseCommand.matches("./(realsr|srmd|waifu2x|realcugan|mnnsr)-ncnn.+".toRegex()) -> {
+            baseCommand.matches("./(realsr|srmd|realcugan|mnnsr)-ncnn.+".toRegex()) -> {
                 if (baseCommand.startsWith("./mnnsr") && mnnsr != null) {
                     buildMnnsrCommand(baseCommand, mnnsr)
                 } else {

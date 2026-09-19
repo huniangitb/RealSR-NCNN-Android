@@ -57,7 +57,6 @@ private val MNN_BACKEND_VALUES = listOf(3, 7, 4, 0, 2, 5, 6, 8, 9)
 private val HIDDEN_PROGRAM_ITEMS = listOf(
 CommandListManager.PROGRAM_REALSR to R.string.hide_realsr,
 CommandListManager.PROGRAM_SRMD to R.string.hide_srmd,
-CommandListManager.PROGRAM_WAIFU2X to R.string.hide_waifu2x,
 CommandListManager.PROGRAM_REALCUGAN to R.string.hide_realcugan,
 CommandListManager.PROGRAM_MNNSR to R.string.hide_mnnsr,
 CommandListManager.PROGRAM_RESIZE to R.string.hide_resize,

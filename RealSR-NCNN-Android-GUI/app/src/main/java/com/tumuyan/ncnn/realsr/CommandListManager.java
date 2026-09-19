@@ -25,7 +25,6 @@ public class CommandListManager {
 
     public static final String PROGRAM_REALSR = "realsr";
     public static final String PROGRAM_SRMD = "srmd";
-    public static final String PROGRAM_WAIFU2X = "waifu2x";
     public static final String PROGRAM_REALCUGAN = "realcugan";
     public static final String PROGRAM_MNNSR = "mnnsr";
     public static final String PROGRAM_RESIZE = "resize";
@@ -33,7 +32,7 @@ public class CommandListManager {
     public static final String PROGRAM_ANIME4K = "anime4k";
 
     public static final String[] ALL_PROGRAMS = {
-            PROGRAM_REALSR, PROGRAM_SRMD, PROGRAM_WAIFU2X, PROGRAM_REALCUGAN,
+            PROGRAM_REALSR, PROGRAM_SRMD, PROGRAM_REALCUGAN,
             PROGRAM_MNNSR, PROGRAM_RESIZE, PROGRAM_MAGICK, PROGRAM_ANIME4K
     };
 
@@ -125,21 +124,115 @@ public class CommandListManager {
                 classicalFilters, sanitizeMagickFilters(magickFilters), extraCmdList);
 
         int l = COMMAND_0.length;
-        commandList = new String[extraCmdList.size() + l];
-        System.arraycopy(COMMAND_0, 0, commandList, 0, l);
-        for (int i = 0; i < extraCmdList.size(); i++)
-            commandList[l + i] = extraCmdList.get(i);
+        List<String> allCmds = new ArrayList<>(Arrays.asList(COMMAND_0));
+        allCmds.addAll(extraCmdList);
 
-        defaultLabels = new String[extraCmdLabels.size() + l];
+        List<String> allLabels = new ArrayList<>(l + extraCmdLabels.size());
         // 安全处理：presetLabels 可能与 COMMAND_0 长度不一致（版本更新时）
-        int copyLen = Math.min(presetLabels.length, l);
-        System.arraycopy(presetLabels, 0, defaultLabels, 0, copyLen);
-        // 如果 presetLabels 比 COMMAND_0 短，补充默认值
-        for (int i = copyLen; i < l; i++) {
-            defaultLabels[i] = commandFingerprint(COMMAND_0[i]);
+        for (int i = 0; i < l; i++) {
+            if (i < presetLabels.length) allLabels.add(presetLabels[i]);
+            else allLabels.add(commandFingerprint(COMMAND_0[i]));
         }
-        for (int i = 0; i < extraCmdLabels.size(); i++)
-            defaultLabels[l + i] = extraCmdLabels.get(i);
+        allLabels.addAll(extraCmdLabels);
+
+        // 为所有 MNN 模型自动派生降采样变体(见 expandMnnsrDownsampleVariants)
+        expandMnnsrDownsampleVariants(allCmds, allLabels);
+
+        commandList = allCmds.toArray(new String[0]);
+        defaultLabels = allLabels.toArray(new String[0]);
+    }
+
+    /**
+     * 为所有 MNN 模型自动派生降采样命令: 原生 -s N (N>2) 的 mnnsr 命令,
+     * 在其后追加 -s 2..N-1 变体(CLI 走 INTER_AREA 降采样并保持目标尺寸),
+     * 标签记为 "<base>-xS(downsample)", 与 parseLabelDims 锚点规则对应,
+     * 直接合并进放大倍率下拉(而不是在模型下拉另起条目)。
+     * 同一模型原生已覆盖的倍率不再派生(原生永远优先, 降采样只填补空缺,
+     * 如 v2-anime 有原生 x2/x4 时只补 x3); 已存在的相同命令去重跳过,
+     * 因此对手写条目和用户自定义命令同样生效。
+     */
+    private static void expandMnnsrDownsampleVariants(List<String> cmds, List<String> labels) {
+        // 第一遍: 按模型收集原生倍率(标签不带 (downsample) 的条目)
+        Map<String, Set<Integer>> nativeScales = new HashMap<>();
+        for (int i = 0; i < cmds.size(); i++) {
+            if (!cmds.get(i).startsWith("./mnnsr-ncnn")) continue;
+            if (labels.get(i).contains("(downsample)")) continue;
+            String[] dims = labelModelScale(labels.get(i), cmds.get(i));
+            if (dims[1].matches("x\\d+")) {
+                try {
+                    int s = Integer.parseInt(dims[1].substring(1));
+                    if (!nativeScales.containsKey(dims[0]))
+                        nativeScales.put(dims[0], new HashSet<Integer>());
+                    nativeScales.get(dims[0]).add(s);
+                } catch (NumberFormatException e) { /* ignore */ }
+            }
+        }
+        // 第二遍: 派生空缺倍率
+        for (int i = 0; i < cmds.size(); i++) {
+            String cmd = cmds.get(i);
+            if (!cmd.startsWith("./mnnsr-ncnn")) continue;
+            java.util.regex.Matcher sm =
+                    java.util.regex.Pattern.compile("\\s-s\\s+(\\d+)").matcher(cmd);
+            if (!sm.find()) continue;
+            int nativeScale;
+            try {
+                nativeScale = Integer.parseInt(sm.group(1));
+            } catch (NumberFormatException e) {
+                continue;
+            }
+            if (nativeScale <= 2) continue;
+            String[] dims = labelModelScale(labels.get(i), cmd);
+            Set<Integer> covered = nativeScales.get(dims[0]);
+            String baseLabel = labels.get(i);
+            int insertAt = i + 1;
+            for (int s = 2; s < nativeScale; s++) {
+                // 原生已覆盖该倍率: 永不显示降采样作为下位替代
+                if (covered != null && covered.contains(s)) continue;
+                String vcmd = cmd.replaceFirst("\\s-s\\s+\\d+", " -s " + s);
+                if (cmds.contains(vcmd)) continue;
+                String vlabel = baseLabel.matches(".*-x\\d+$")
+                        ? baseLabel.replaceFirst("-x\\d+$", "-x" + s + "(downsample)")
+                        : baseLabel + "-x" + s + "(downsample)";
+                cmds.add(insertAt, vcmd);
+                labels.add(insertAt, vlabel);
+                insertAt++;
+            }
+            i = insertAt - 1;
+        }
+    }
+
+    /**
+     * 与 MainActivityHome.parseLabelDims 同规则的模型/倍率提取
+     * (Java 侧去重与原生覆盖判断用): 返回 {模型, 倍率}, 无锚点时倍率从 -s/-f 兜底。
+     */
+    private static String[] labelModelScale(String label, String cmd) {
+        if (label == null) label = "";
+        String[] parts = label.split("-");
+        int anchor = -1;
+        for (int k = 0; k < parts.length; k++) {
+            if (parts[k].matches("x\\d+.*")) { anchor = k; break; }
+        }
+        if (anchor < 0) {
+            String raw = "";
+            java.util.regex.Matcher m =
+                    java.util.regex.Pattern.compile("-s\\s+(\\S+)").matcher(cmd == null ? "" : cmd);
+            if (m.find()) raw = m.group(1);
+            else {
+                m = java.util.regex.Pattern.compile("-f\\s+(\\S+)").matcher(cmd == null ? "" : cmd);
+                if (m.find()) raw = m.group(1);
+            }
+            String scale = raw.matches("x\\d+") ? raw : (raw.matches("\\d+") ? "x" + raw : raw);
+            return new String[] { label, scale };
+        }
+        java.util.regex.Matcher m =
+                java.util.regex.Pattern.compile("(x\\d+)(.*)").matcher(parts[anchor]);
+        String scale = m.matches() ? m.group(1) : parts[anchor];
+        StringBuilder model = new StringBuilder();
+        for (int k = 0; k < anchor; k++) {
+            if (k > 0) model.append("-");
+            model.append(parts[k]);
+        }
+        return new String[] { model.toString(), scale };
     }
 
     public int getCommandCount() {
@@ -171,7 +264,7 @@ public class CommandListManager {
 
     /**
      * 判断命令是否支持目录批量处理模式。
-     * 支持：realsr-ncnn, srmd-ncnn, waifu2x-ncnn, realcugan-ncnn, mnnsr-ncnn, resize-ncnn
+     * 支持：realsr-ncnn, srmd-ncnn, realcugan-ncnn, mnnsr-ncnn, resize-ncnn
      * 不支持：magick（只能处理单文件）、Anime4k（v3.2.0 CLI 无目录模式，仅支持多输入文件列表）
      */
     public static boolean supportsDirectoryMode(String command) {
@@ -179,7 +272,6 @@ public class CommandListManager {
         String cmd = command.trim().toLowerCase();
         return cmd.startsWith("./realsr-ncnn") ||
                cmd.startsWith("./srmd-ncnn") ||
-               cmd.startsWith("./waifu2x-ncnn") ||
                cmd.startsWith("./realcugan-ncnn") ||
                cmd.startsWith("./mnnsr-ncnn") ||
                cmd.startsWith("./resize-ncnn");
@@ -386,7 +478,7 @@ public class CommandListManager {
                     String name = folder.getName();
                     if (folder.isDirectory()) {
                         // 全 MNN: 目录内扫描 .mnn 模型(ncnn 模型不再支持, 用户自定义
-                        // waifu2x/SRMD 等目录放 .mnn 即可自动生成 mnnsr 命令)
+                        // SRMD 等目录放 .mnn 即可自动生成 mnnsr 命令)
                         File[] files = folder.listFiles();
                         if (files != null && files.length > 0) {
                             Arrays.sort(files, Comparator.comparing(File::getName));
@@ -508,7 +600,6 @@ public class CommandListManager {
         String cmd = command.trim().toLowerCase();
         if (cmd.startsWith("./realsr-ncnn")) return PROGRAM_REALSR;
         if (cmd.startsWith("./srmd-ncnn")) return PROGRAM_SRMD;
-        if (cmd.startsWith("./waifu2x-ncnn")) return PROGRAM_WAIFU2X;
         if (cmd.startsWith("./realcugan-ncnn")) return PROGRAM_REALCUGAN;
         if (cmd.startsWith("./mnnsr-ncnn")) return PROGRAM_MNNSR;
         if (cmd.startsWith("./resize-ncnn")) return PROGRAM_RESIZE;

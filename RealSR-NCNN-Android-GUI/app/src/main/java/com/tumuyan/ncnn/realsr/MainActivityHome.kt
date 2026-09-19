@@ -190,15 +190,17 @@ internal fun MainActivity.HomeContent() {
                     }
                     map
                 }
-                // 倍率: 优先按模型文件名扫描(up2x/up3x/up4x 或 x2/x3/x4), 扫描为空回退标签锚点;
-                // 注意 Magick 等命令无 -m 路径, 此时 modelPaths 为空, 扫描失败直接回退标签锚点
+                // 倍率: 模型文件扫描(up2x/up3x/up4x 或 x2/x3/x4)与标签锚点取并集,
+                // 扫描到的倍率直接并到放大倍率选项中(如 MNN x4 模型的 -s 2/3 降采样项),
+                // 而不是只在模型下拉里另起条目; Magick 等无 -m 路径的命令扫描为空, 仅用标签倍率
                 val scalesByModel = remember(dims, modelPathsByModel, assets) {
                     val result = mutableMapOf<String, kotlin.collections.List<String>>()
                     for (model in dims.map { it.first }.distinct()) {
                         val scanned = scanModelScales(assets, modelPathsByModel[model] ?: emptySet())
-                        result[model] = if (scanned.isNotEmpty()) scanned
-                            else dims.filter { it.first == model }.map { it.second }
-                                .filter { it.isNotEmpty() }.distinct()
+                        val fromLabels = dims.filter { it.first == model }.map { it.second }
+                            .filter { it.isNotEmpty() }.distinct()
+                        result[model] = (scanned + fromLabels).distinct()
+                            .sortedBy { it.removePrefix("x").toIntOrNull() ?: Int.MAX_VALUE }
                     }
                     result
                 }
@@ -453,9 +455,10 @@ internal fun scanModelScales(assets: AssetManager?, modelPaths: Collection<Strin
 
 /**
  * 将标签拆分为 (模型, 放大倍率, 参数) 三维, 供主页下拉独立选择。
- * 划分规则: 以第一个 "x<数字>" 段为倍率锚点, 锚点前的段用 "-" 连接为模型名,
- * 锚点后的段用 "-" 连接为参数名(降噪等级等)。
+ * 划分规则: 以第一个 "x<数字>" 开头的段为倍率锚点(允许段带后缀, 如 x2(downsample)),
+ * 锚点前的段用 "-" 连接为模型名, 锚点段的后缀 + 锚点后的段用 "-" 连接为参数名。
  * 例: real-cugan-x2-noise1 → (real-cugan, x2, noise1)
+ *     real-esrgan-x2(downsample) → (real-esrgan, x2, (downsample))
  *     Anime4k-x2-ACNet-F8B8-HDN → (Anime4k, x2, ACNet-F8B8-HDN)
  * 标签无倍率锚点(如 realsr-general-v3): 模型名保持整段硬编码原样,
  * 倍率从命令参数 -s/-f 兜底解析(命令为 null/空时倍率为空)。
@@ -464,7 +467,7 @@ internal fun scanModelScales(assets: AssetManager?, modelPaths: Collection<Strin
 internal fun parseLabelDims(label: String, cmd: String = ""): Triple<String, String, String> {
     if (label.isBlank()) return Triple("", "", "")
     val parts = label.split("-")
-    val anchor = parts.indexOfFirst { it.matches(Regex("x\\d+")) }
+    val anchor = parts.indexOfFirst { it.matches(Regex("x\\d+.*")) }
     if (anchor < 0) {
         // 无倍率锚点: 模型名保持整段原样, 倍率从命令 -s/-f 兜底并统一为 xN 格式
         val raw = Regex("-s\\s+(\\S+)").find(cmd)?.groupValues?.get(1)
@@ -473,9 +476,12 @@ internal fun parseLabelDims(label: String, cmd: String = ""): Triple<String, Str
             else if (raw.matches(Regex("\\d+"))) "x$raw" else raw
         return Triple(label, scale, "")
     }
-    // 模型名称保持硬编码原样(不清理前缀、不改名), 锚点前段用 "-" 连接
+    // 模型名称保持硬编码原样(不清理前缀、不改名), 锚点前段用 "-" 连接;
+    // 锚点段后缀(如 (downsample))归入参数, 保证同模型不同倍率合并到倍率下拉
+    val m = Regex("(x\\d+)(.*)").matchEntire(parts[anchor])
     val model = parts.take(anchor).joinToString("-")
-    val scale = parts[anchor]
-    val params = parts.drop(anchor + 1).joinToString("-")
+    val scale = m?.groupValues?.get(1) ?: parts[anchor]
+    val suffix = m?.groupValues?.get(2) ?: ""
+    val params = (listOf(suffix) + parts.drop(anchor + 1)).filter { it.isNotEmpty() }.joinToString("-")
     return Triple(model, scale, params)
 }
