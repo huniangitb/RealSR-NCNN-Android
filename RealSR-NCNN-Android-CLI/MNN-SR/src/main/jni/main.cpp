@@ -507,7 +507,7 @@ int main(int argc, char **argv)
     int tuneLevel = 0;  // -u 1: NORMAL 调优档(有界搜索, 调优快; 默认 0=WIDE)
     int autoTile = 0;      // -a[N]: 自动探测最大可用 tile, N 为探测上限(默认 1024)
     int autoTileCap = 1024;
-    int autoTileMargin = 0;   // -A: 探测结果保留余量(64 的倍数档数, 默认 0=不加余量)
+    int autoTileMargin = -1;  // -A: 余量档数, N>=0 固定扣 N 档; 默认 -1=自适应(水位贴近单次分配上限 10% 内才扣 1 档)
     path_t inputpath;
     path_t outputpath;
     int scale = 4;
@@ -663,7 +663,7 @@ int main(int argc, char **argv)
                 break;
             case 'A':
                 autoTileMargin = atoi(optarg);
-                if (autoTileMargin < 0) autoTileMargin = 0;
+                if (autoTileMargin < -1) autoTileMargin = -1;
                 break;
             case 'a':
                 // -a 自动探测最大 tile; -a768 指定探测上限。结果写 <model>.tile<backend>

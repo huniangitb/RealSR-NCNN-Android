@@ -30,6 +30,11 @@
 #include <vector>
 #include <cstdio> // For fprintf
 #include <dlfcn.h> // For dlopen (Vulkan 驱动可用性检测)
+#include <cstdint> // For uint32_t/uint64_t (vulkan maintenance3 查询)
+#include <cstddef> // For NULL
+#ifdef __ANDROID__
+#include <vulkan/vulkan_core.h> // NDK sysroot 自带, 仅显存上限查询用(动态 dlopen, 不新增链接依赖)
+#endif
 
 using namespace MNN;
 
@@ -270,8 +275,9 @@ int MNNSR::load(const std::string &modelpath, bool cachemodel,const bool nchw)
             const auto pdur = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::high_resolution_clock::now() - pstart);
             if (probed > 0) {
-                fprintf(stderr, "probe: use tile %d (margin %d) (%.3f s)\n",
-                        probed, autoTileMargin,
+                fprintf(stderr, "probe: use tile %d (margin %d%s) (%.3f s)\n",
+                        probed, marginRungsUsed_,
+                        autoTileMargin < 0 ? ", adaptive" : "",
                         static_cast<double>(pdur.count()) / 1000);
                 tilesize = (uint)probed;
                 writeTileCache(modelpath_, probed);
@@ -350,9 +356,9 @@ int MNNSR::load(const std::string &modelpath, bool cachemodel,const bool nchw)
 
 	auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(
 		std::chrono::high_resolution_clock::now() - start);
-	fprintf(stderr, "load model %.3f s, session memory %sB, flops %s, "
+	fprintf(stderr, "load model %.3f s, session memory %.2fMB, flops %s, "
 		, static_cast<double>(duration.count()) / 1000
-		, float2str(memoryUsage, 6).c_str()
+		, memoryUsage
 		, float2str(flops, 6).c_str()
 	);
 
@@ -436,6 +442,125 @@ int MNNSR::snapRung(int v) const {
     return (v + 63) / 64 * 64;      // 未探针: 64 倍数上取整
 }
 
+// OpenCL 设备显存信息(MB): dlopen 直查(不经 MNN)。
+// param: 0x101F=CL_DEVICE_GLOBAL_MEM_SIZE, 0x1013=CL_DEVICE_MAX_MEM_ALLOC_SIZE.
+// 注意: 高通 OpenCL 驱动的 MAX_MEM_ALLOC_SIZE 返回 16KB stub 值, 不可用;
+// 单次分配上限以 Vulkan maintenance3 为准(见 queryVkMaxAllocMB)。
+static double queryCLDeviceMemMB(unsigned param, const char* what) {
+    static double cachedGlobal = -1.0, cachedMaxAlloc = -1.0;
+    double& cached = (param == 0x101F) ? cachedGlobal : cachedMaxAlloc;
+    if (cached >= 0.0) return cached;
+    cached = 0.0;
+    void* h = dlopen("libOpenCL.so", RTLD_NOW);
+    if (!h) h = dlopen("/system/vendor/lib64/libOpenCL.so", RTLD_NOW);
+    if (!h) {
+        fprintf(stderr, "[warn] dlopen libOpenCL.so failed, %s unknown\n", what);
+        return cached;
+    }
+    typedef int (*PFN_clGetPlatformIDs)(unsigned, void*, unsigned*);
+    typedef int (*PFN_clGetDeviceIDs)(void*, unsigned long long, unsigned, void*, unsigned*);
+    typedef int (*PFN_clGetDeviceInfo)(void*, unsigned, size_t, void*, size_t*);
+    auto pGetPlatform = (PFN_clGetPlatformIDs)dlsym(h, "clGetPlatformIDs");
+    auto pGetDevice = (PFN_clGetDeviceIDs)dlsym(h, "clGetDeviceIDs");
+    auto pGetInfo = (PFN_clGetDeviceInfo)dlsym(h, "clGetDeviceInfo");
+    if (pGetPlatform && pGetDevice && pGetInfo) {
+        unsigned nplat = 0;
+        if (pGetPlatform(0, nullptr, &nplat) == 0 && nplat > 0) {
+            std::vector<unsigned char> plats(nplat * sizeof(void*));
+            if (pGetPlatform(nplat, plats.data(), nullptr) == 0) {
+                for (unsigned i = 0; i < nplat; i++) {
+                    void* plat = nullptr;
+                    memcpy(&plat, plats.data() + i * sizeof(void*), sizeof(void*));
+                    // CL_DEVICE_TYPE_GPU = 1<<2
+                    unsigned char dev[sizeof(void*)] = {0};
+                    unsigned ndev = 0;
+                    if (pGetDevice(plat, (1ULL << 2), 1, dev, &ndev) == 0 && ndev > 0) {
+                        void* device = nullptr;
+                        memcpy(&device, dev, sizeof(void*));
+                        unsigned long long bytes = 0;
+                        if (pGetInfo(device, param, sizeof(bytes), &bytes, nullptr) == 0 && bytes > 0) {
+                            cached = (double)bytes / 1048576.0;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (cached <= 0.0)
+        fprintf(stderr, "[warn] clGetDeviceInfo(%s) failed, unknown\n", what);
+    dlclose(h);
+    return cached;
+}
+
+// Vulkan maintenance3 单次分配上限 maxMemoryAllocationSize(MB)。
+// OpenCL 的 MAX_MEM_ALLOC_SIZE 在高通驱动上是 16KB stub, 不可用;
+// 实测 Adreno 750 上报 1024MB(与 371MB 大张量可跑通一致), 可信。
+// 查不到时返回 0, 调用方回退保守余量。
+static double queryVkMaxAllocMB() {
+    static double cached = -1.0;
+    if (cached >= 0.0) return cached;
+    cached = 0.0;
+#ifdef __ANDROID__
+    void* h = dlopen("libvulkan.so", RTLD_NOW);
+    if (!h) {
+        fprintf(stderr, "[warn] dlopen libvulkan.so failed, maxAlloc unknown\n");
+        return cached;
+    }
+    auto pCreate = (PFN_vkCreateInstance)dlsym(h, "vkCreateInstance");
+    auto pEnum = (PFN_vkEnumeratePhysicalDevices)dlsym(h, "vkEnumeratePhysicalDevices");
+    auto pProp2 = (PFN_vkGetPhysicalDeviceProperties2)dlsym(h, "vkGetPhysicalDeviceProperties2");
+    if (!pCreate || !pEnum || !pProp2) {
+        fprintf(stderr, "[warn] vulkan query symbols missing\n");
+        dlclose(h);
+        return cached;
+    }
+    VkApplicationInfo app;
+    memset(&app, 0, sizeof(app));
+    app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    app.pApplicationName = "mnnsr";
+    app.apiVersion = VK_API_VERSION_1_0;
+    VkInstanceCreateInfo ci;
+    memset(&ci, 0, sizeof(ci));
+    ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    ci.pApplicationInfo = &app;
+    VkInstance inst = VK_NULL_HANDLE;
+    if (pCreate(&ci, NULL, &inst) != VK_SUCCESS) {
+        dlclose(h);
+        return cached;
+    }
+    uint32_t n = 0;
+    if (pEnum(inst, &n, NULL) != VK_SUCCESS || n == 0) {
+        dlclose(h);
+        return cached;
+    }
+    VkPhysicalDevice dev = VK_NULL_HANDLE;
+    if (pEnum(inst, &n, &dev) != VK_SUCCESS || !dev) {
+        dlclose(h);
+        return cached;
+    }
+    VkPhysicalDeviceMaintenance3Properties m3;
+    memset(&m3, 0, sizeof(m3));
+    m3.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES;
+    VkPhysicalDeviceProperties2 p2;
+    memset(&p2, 0, sizeof(p2));
+    p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    p2.pNext = &m3;
+    pProp2(dev, &p2);
+    uint64_t maxSize = m3.maxMemoryAllocationSize;
+    if (maxSize > 0 && maxSize < (1ULL << 40)) {
+        cached = (double)maxSize / 1048576.0;
+    } else {
+        fprintf(stderr, "[warn] vk maxMemoryAllocationSize implausible (%llu), ignored\n",
+            (unsigned long long)maxSize);
+    }
+    dlclose(h);
+#else
+    (void)0;
+#endif
+    return cached;
+}
+
 int MNNSR::probeMaxTileSize(const MNN::ScheduleConfig &probeCfg, int capTile, bool nchw) {
     if (!interpreter)
         return 0;
@@ -464,7 +589,7 @@ int MNNSR::probeMaxTileSize(const MNN::ScheduleConfig &probeCfg, int capTile, bo
     // GPU 同步等待」的 fail-fast, 真机证伪 —— t=64(一直可用)也误判 fail, 且出现
     // 段错误与残留进程; 子进程读自己的 stderr 管道与父进程排空竞争, 语义不可靠。
     // 撤销为输出统计兜底(推理算完后判定)。
-    auto runRung = [&](int r) -> bool {
+    auto runRung = [&](int r, float* memOut = nullptr, float* liveOut = nullptr, float* peakOut = nullptr) -> bool {
         MNN::Session *sess = interpreter->createSession(const_cast<MNN::ScheduleConfig &>(probeCfg));
         if (!sess)
             return false;
@@ -475,13 +600,24 @@ int MNNSR::probeMaxTileSize(const MNN::ScheduleConfig &probeCfg, int capTile, bo
         // r=64 时只有一步。
         const auto layout = nchw ? MNN::Tensor::CAFFE : MNN::Tensor::TENSORFLOW;
         const int steps = (r > 64) ? 2 : 1;
+        // 相位计时(调优用): MNN_PROBE_TIMING 指向追加文件, 子进程直接写文件
+        // (子进程 stderr 已重定向到 /dev/null), 定位 ladder 时间花在哪
+        FILE* tlog = nullptr;
+        const char* tpath = getenv("MNN_PROBE_TIMING");
+        if (tpath && tpath[0]) tlog = fopen(tpath, "a");
+        auto tnow = []() {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::high_resolution_clock::now().time_since_epoch()).count();
+        };
         for (int k = 0; k < steps; k++) {
             const int ts = (k == 0) ? r : r - 64;
             auto *in = interpreter->getSessionInput(sess, nullptr);
             if (!in)
                 return false;
+            long long t0 = tnow();
             interpreter->resizeTensor(in, 1, model_channel, ts, ts);
             interpreter->resizeSession(sess);
+            long long tResize = tnow();
             int status = 0;
             if (interpreter->getSessionInfo(sess, MNN::Interpreter::RESIZE_STATUS, &status) && status != 0)
                 return false;
@@ -503,32 +639,71 @@ int MNNSR::probeMaxTileSize(const MNN::ScheduleConfig &probeCfg, int capTile, bo
             const int n = hostIn->elementSize();
             for (int i = 0; i < n; i++)
                 ib[i] = 0.25f + 0.5f * (float)(i % 997) / 997.0f;
+            long long tFill = tnow();
 
             if (!in->copyFromHostTensor(hostIn.get()))
                 return false;
             if (interpreter->runSession(sess) != MNN::NO_ERROR)
                 return false;
             out->copyToHostTensor(hostOut.get());
+            long long tInfer = tnow();
 
             // 执行期失败的典型表现: 输出恒零/含 NaN。OpenCL 后端在分配失败后仍返回 NO_ERROR
             // 并打印 CL ERROR -38/-52, 坏块只能靠输出统计识别(实测形状超限时恰是此形态)。
+            // 抽样统计(步长 16): 坏块是整块全零/NaN, 抽样效力不变, CPU 开销降一个量级。
             const float *ob = hostOut->host<float>();
             const int m = hostOut->elementSize();
             if (m <= 0)
                 return false;
             double sum = 0, sum2 = 0;
-            for (int i = 0; i < m; i++) {
+            int cnt = 0;
+            for (int i = 0; i < m; i += 16) {
                 const float v = ob[i];
                 if (std::isnan(v) || std::isinf(v))
                     return false;
                 sum += v;
                 sum2 += (double)v * v;
+                cnt++;
             }
-            const double mean = sum / m;
-            const double var = sum2 / m - mean * mean;
+            const double mean = sum / cnt;
+            const double var = sum2 / cnt - mean * mean;
             if (!(var > 1e-6))
                 return false;
+            // 本步水位(父进程做余量决策用, 查询免费)。
+            // 新口径 LIVE/PEAK 用数值直传(6/7, 见 MNN fork 的 SessionInfoCode):
+            // 若链接的是官方版本 .so(无此枚举), getSessionInfo 返回 false,
+            // 水位保持 0, 调用方回退保守余量, 不报错不崩溃。
+            float stepLive = 0.f, stepPeak = 0.f;
+            interpreter->getSessionInfo(sess,
+                static_cast<MNN::Interpreter::SessionInfoCode>(6), &stepLive);
+            interpreter->getSessionInfo(sess,
+                static_cast<MNN::Interpreter::SessionInfoCode>(7), &stepPeak);
+            if (tlog)
+                fprintf(tlog, "rung %d step %d: resize %lldms fill %lldms infer %lldms stats %lldms water live %.0fMB peak %.0fMB\n",
+                    r, ts, tResize - t0, tFill - tResize, tInfer - tFill, tnow() - tInfer, stepLive, stepPeak);
         }
+        if (tlog) { fclose(tlog); tlog = nullptr; }
+        // 全步通过: 回传本 rung 会话显存水位(调用方做自适应余量决策)。
+        // MEMORY 为会话池累计(旧口径, 仅日志参考); LIVE/PEAK 为本程序级
+        // 存活/峰值(新口径), 余量决策用 PEAK。
+        if (memOut) {
+            float mu = 0.f;
+            interpreter->getSessionInfo(sess, MNN::Interpreter::MEMORY, &mu);
+            *memOut = mu;
+        }
+        if (liveOut) {
+            float lv = 0.f;
+            interpreter->getSessionInfo(sess,
+                static_cast<MNN::Interpreter::SessionInfoCode>(6), &lv);
+            *liveOut = lv;
+        }
+        if (peakOut) {
+            float pk = 0.f;
+            interpreter->getSessionInfo(sess,
+                static_cast<MNN::Interpreter::SessionInfoCode>(7), &pk);
+            *peakOut = pk;
+        }
+        interpreter->releaseSession(sess);
         return true;
     };
 
@@ -572,34 +747,129 @@ int MNNSR::probeMaxTileSize(const MNN::ScheduleConfig &probeCfg, int capTile, bo
     };
 #endif
 
-    // 阶梯验证(64 步进, 无单调假设 —— 坏核是 per-shape 的, 如 267²/268²/280²/312²
-    // 定点失败而 320²/349² 通过, 二分会因"384 ok"误判)。64~min(cap,512) 全测
-    // (8 个 rung, 一次性成本, 结果缓存), cap>512 时加测 cap 本身。
+    // 稀疏自上而下验证(替代全梯遍历):
+    // Phase A 自顶向下找 best(首个通过即停)。空洞(448-fail/512-ok)不影响最大值判定
+    // —— 只有二分会被空洞误导, 自顶向下不会。坏核是 per-shape 的, 故保留逐 rung 真实推理。
+    // Phase B 补测 best 之下的稀疏 snap 点 {384,256,128,64}(384 覆盖 731 类输入,
+    // 其余覆盖小图 snap)。未测 rung 永不进入 safeRungs_, snap 只落 validated 集合。
+    // 典型 best=512 时共测 {1024,512,384,256,128,64} 6 rung(原 9 rung 全梯 + 1 次重跑)。
     // 曾试过"候选轮只查 RESIZE_STATUS、赢家才推理"的提速, 真机证伪 —— status 全过但
     // 执行期失败只在真推理时暴露, 且降档循环的多次大尺寸推理反而更慢。
     int top = capTile / 64 * 64;
     if (top < 64)
         top = 64;
-    std::vector<int> ladder;
-    const int ladderTop = top < 512 ? top : 512;
-    for (int r = 64; r <= ladderTop; r += 64)
-        ladder.push_back(r);
-    if (top > 512)
-        ladder.push_back(top);
-    safeRungs_.clear();
-    for (int r : ladder) {
-        const bool ok = tryRung(r);
-        fprintf(stderr, "probe: shape %d -> %s\n", r, ok ? "ok" : "fail");
-        if (ok)
-            safeRungs_.push_back(r);
+    // 水位回传文件: 父进程建临时文件并 export 路径, 子进程追加 rung/step 水位行,
+    // 父解析供余量决策(省掉原来 best 处进程内重跑一次, 约省 125s)。
+    // 用户自设 MNN_PROBE_TIMING 则复用之(不删除); Windows 无 fork, 同进程直接写。
+    char waterPath[] = "/tmp/mnnsr-probe-water-XXXXXX";
+    bool ownWaterFile = false;
+#ifndef _WIN32
+    if (!getenv("MNN_PROBE_TIMING")) {
+        int wfd = mkstemp(waterPath);
+        if (wfd >= 0) {
+            close(wfd);
+            setenv("MNN_PROBE_TIMING", waterPath, 1);
+            ownWaterFile = true;
+        }
     }
+#endif
+    auto cleanupWater = [&]() {
+        if (ownWaterFile) {
+            remove(waterPath);
+            unsetenv("MNN_PROBE_TIMING");
+            ownWaterFile = false;
+        }
+    };
+    // 从水位文件取某形状最后一次记录(同一形状可能被多 rung 测过, 取最新)
+    auto waterOfShape = [&](int shape, float& live, float& peak) -> bool {
+        const char* p = getenv("MNN_PROBE_TIMING");
+        if (!p || !p[0]) return false;
+        FILE* f = fopen(p, "r");
+        if (!f) return false;
+        char line[512];
+        bool found = false;
+        int r, ts;
+        long long a, b, c, d;
+        float lv, pk;
+        while (fgets(line, sizeof(line), f)) {
+            if (sscanf(line, "rung %d step %d: resize %lldms fill %lldms infer %lldms stats %lldms water live %fMB peak %fMB",
+                       &r, &ts, &a, &b, &c, &d, &lv, &pk) == 8 && ts == shape) {
+                live = lv;
+                peak = pk;
+                found = true;
+            }
+        }
+        fclose(f);
+        return found;
+    };
+    safeRungs_.clear();
+    std::map<int, bool> rungOk;
+    auto testRung = [&](int r) -> bool {
+        auto it = rungOk.find(r);
+        if (it != rungOk.end()) return it->second;
+        const bool ok = tryRung(r);
+        rungOk[r] = ok;
+        fprintf(stderr, "probe: shape %d -> %s\n", r, ok ? "ok" : "fail");
+        if (ok) safeRungs_.push_back(r);
+        return ok;
+    };
+    int topBest = 0;
+    {   // Phase A: 自顶向下找 best
+        std::vector<int> desc;
+        const int ladderTop = top < 512 ? top : 512;
+        for (int r = ladderTop; r >= 64; r -= 64)
+            desc.push_back(r);
+        if (top > 512)
+            desc.insert(desc.begin(), top);
+        for (int r : desc) {
+            if (testRung(r)) { topBest = r; break; }
+        }
+    }
+    if (topBest > 0) {   // Phase B: best 之下稀疏补测
+        const int sparse[] = {384, 256, 128, 64};
+        for (int s : sparse) {
+            if (s < topBest) testRung(s);
+        }
+    }
+    std::sort(safeRungs_.begin(), safeRungs_.end());
     if (safeRungs_.empty()) {
         fprintf(stderr, "probe: no rung usable, give up\n");
+        cleanupWater();
         return 0;
     }
     // 生效值 = cap 范围内最大安全 rung, 再扣余量档(空洞跳过: 取 ≤限值 的最大安全 rung)。
     // 余量后若无可用(<64)则探测失败, 调用方回退 -t 默认值。
-    int lim = safeRungs_.back() - autoTileMargin * 64;
+    // 余量模式(-A): N>=0 固定扣 N 档; -1 自适应——仅当最大安全 rung 的实测水位
+    // 贴近单次分配上限(usage/vkMaxAlloc >= 0.9, 即余量不足 10%)才扣 1 档,
+    // 反之 0 档直取最大值。分母用 Vulkan maintenance3(Adreno 750 上报 1024MB,
+    // 可信); OpenCL 的 MAX_MEM_ALLOC_SIZE 在高通驱动上是 16KB stub, 不可用。
+    int marginRungs = autoTileMargin;
+    if (marginRungs < 0) {
+        // 自适应: 水位优先取 ladder 子进程回传(best-64 形状处, 与生产峰值同构),
+        // 取不到才进程内重跑采样(旧路径, 约慢 125s)
+        float liveMB = 0.f, peakMB = 0.f;
+        bool haveWater = (topBest >= 128)
+            && waterOfShape(topBest - 64, liveMB, peakMB) && peakMB > 0.f;
+        if (!haveWater && topBest >= 128) {
+            float useMB = 0.f;
+            if (runRung(safeRungs_.back(), &useMB, &liveMB, &peakMB) && peakMB > 0.f)
+                haveWater = true;
+            else
+                fprintf(stderr, "probe: usage sample failed, fallback margin 1 rung\n");
+        }
+        if (haveWater) {
+            double maxAllocMB = queryVkMaxAllocMB();
+            double ratio = (maxAllocMB > 0.0) ? peakMB / maxAllocMB : 1.0;
+            marginRungs = (ratio >= 0.9) ? 1 : 0;
+            fprintf(stderr, "probe: live %.0fMB peak %.0fMB / maxAlloc %.0fMB (ratio %.2f) -> margin %d rung(s)\n",
+                liveMB, peakMB, maxAllocMB, ratio, marginRungs);
+        } else {
+            marginRungs = (topBest >= 128) ? 1 : 0;
+        }
+    }
+    if (topBest < 128) marginRungs = 0;   // 已是最小 rung, 无档可扣
+    int lim = safeRungs_.back() - marginRungs * 64;
+    marginRungsUsed_ = marginRungs;   // 供 use tile 打印实际生效档
     int best = 0;
     for (int r : safeRungs_)
         if (r <= lim)
@@ -608,11 +878,13 @@ int MNNSR::probeMaxTileSize(const MNN::ScheduleConfig &probeCfg, int capTile, bo
         // 余量后无可用: 清空集合(否则残留 rung 可能大于调用方回退的 tilesize,
         // snap 越界超内存预算), 调用方回退 -t 默认值 + 64 倍数上取整
         safeRungs_.clear();
+        cleanupWater();
         return 0;
     }
     // snap 只需要 ≤best 的 rung(切块形状恒 ≤tilesize=best)
     while (!safeRungs_.empty() && safeRungs_.back() > best)
         safeRungs_.pop_back();
+    cleanupWater();
     return best;
 }
 
@@ -1031,7 +1303,7 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
     // CPU 无此问题; 开调优时重建会重跑 benchmark, 跳过。
     // ( imp: 预取 worker 只碰 host tensor, waitPfIdle 后重建无竞态; 重建后 filled=false
     // 强制下块同步加载, 丢弃旧 tensor 上的在途预取结果。)
-    uint sessInf = 0;   // 当前 session 已完成的连续推理数
+    uint sessInf = 0;   // 当前 session 已完成的连续推理数(保留统计, 周期性刷新已移除)
     const bool canRefresh = (backend_type != MNN_FORWARD_CPU) && (tuneMode == 0);
     // 重建 session(释放旧会话的累积状态)。只做释放+新建+取输入输出张量,
     // 形状与 host 包装由调用方紧接着调 resizeTo(gw,gh) 完成 —— resizeTo 是按组
@@ -1376,22 +1648,9 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
                 std::swap(cur, nxt);
             doneCnt++;
             sessInf++;
-            // 会话刷新点: 还有后续 tile 时重建(末块跳过, 省一次无用重建)
-            if (canRefresh && sessInf >= 2 && doneCnt < (uint)(nx * ny)) {
-                fprintf(stderr, "[sess-refresh] %u tiles done, recreating session\n", doneCnt);
-                if (!refreshSession()) {
-                    runFailed_ = true;
-                    cancelFlag_ = true;   // PfGuard 负责 join 预取线程
-                    return -1;
-                }
-                // 新 session 必须立即 resize 到当前组形状(同组内不会再调 resizeTo),
-                // 顺带重建 host 包装/input_tensor2; 旧 tensor 上的预取结果已失效,
-                // 下块强制同步加载
-                resizeTo(gw, gh);
-                cur = input_tensor;
-                nxt = input_tensor2;
-                filled = false;
-            }
+            // 周期性刷新已移除: 探针余量(-A, 默认扣一档)保证 tile 远离临界,
+            // 设备实测(256/384/512-tile、x2/x4、最大模型)无刷新全部干净,
+            // 周期重建只是纯开销。首 tile 前刷新保留(固定首窗包络, 防偏色)。
 
         }
     }

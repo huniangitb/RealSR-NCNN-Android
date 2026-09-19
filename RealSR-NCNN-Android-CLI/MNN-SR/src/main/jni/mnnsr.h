@@ -132,11 +132,12 @@ public:
     // safeRungs_ 为空时返回 64 倍数上取整。
     int snapRung(int v) const;
     /**
-     * 探测结果保留余量(64 的倍数档数, CLI -A N)。探测已按最坏情况的两步分配模拟
-     * (load 预分配 + process 换形状的峰值叠加), 默认 0=不加余量, 探测值直接可用。
-     * 真实运行仍有 blend 缓冲/驱动开销等未建模项, 如遇极端场景可设 1~2 档换稳健性。
+     * 探测余量档数(CLI -A N): N>=0 固定扣 N 档; -1 自适应——仅当最大安全 rung
+     * 实测水位贴近单次分配上限(usage/vkMaxAlloc>=0.9, 余量不足 10%)才扣 1 档。
+     * marginRungsUsed_ 记录实际生效档(供日志打印)。
      */
-    int autoTileMargin = 0;
+    int autoTileMargin = -1;
+    int marginRungsUsed_ = 0;
 
     float *input_buffer;
     float *output_buffer;
