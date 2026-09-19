@@ -21,6 +21,7 @@
 #include <memory>
 #include <functional>   // std::function (forkRun 隔离执行的判定闭包参数)
 #include <cstring>      // strstr (探测子进程 CL ERROR 快速扫描)
+#include <ctime>        // clock_gettime (探测 CPU 时间测量)
 #ifndef _WIN32
 #include <unistd.h>
 #include <sys/wait.h>
@@ -106,6 +107,9 @@ static std::string gpuBackendTag(MNNForwardType t) {
     if (t == MNN_FORWARD_VULKAN) return ".vk";
     return "";
 }
+
+// 定义见下方(探测区): dlopen 直查 CL_DEVICE_* 64 位值
+static unsigned long long queryCLDeviceU64(unsigned param);
 
 #if _WIN32
 #include <codecvt>
@@ -197,6 +201,15 @@ int MNNSR::load(const std::string &modelpath, bool cachemodel,const bool nchw)
 
     fprintf(stderr, "set backend: %s, color type: %s, cpu: %d\n", get_backend_name(config.type).c_str(),
             colorTypeToStr(color), num_threads);
+    if (backend_type == MNN_FORWARD_OPENCL) {
+        // IMAGE 模式算子准入上限: imageWidth = w*ceil(c/4) <= IMAGE2D_MAX_WIDTH。
+        // 超限的算子整块回退 CPU —— 这是"tile 越大反而越慢"的根因, 打印出来便于定档。
+        unsigned long long wMax = queryCLDeviceU64(0x1011);   // CL_DEVICE_IMAGE2D_MAX_WIDTH
+        unsigned long long hMax = queryCLDeviceU64(0x1010);   // CL_DEVICE_IMAGE2D_MAX_HEIGHT
+        if (wMax > 0 || hMax > 0)
+            fprintf(stderr, "cl image2d limit: width %llu, height %llu (image mode ops fall back to CPU beyond this)\n",
+                    wMax, hMax);
+    }
 
     const auto start = std::chrono::high_resolution_clock::now();
 
@@ -470,6 +483,45 @@ int MNNSR::snapRung(int v) const {
     return (v + 63) / 64 * 64;      // 未探针: 64 倍数上取整
 }
 
+// 通用 CL 设备查询: 返回 CL_DEVICE_* 的 64 位值(dlopen 直查, 不经 MNN)。
+// 用途: 0x1011=IMAGE2D_MAX_WIDTH / 0x1010=IMAGE2D_MAX_HEIGHT —— IMAGE 内存模式下
+// MNN 按 imageWidth = w*ceil(c/4) 判定算子能否用 OpenCL, 超限即整算子回退 CPU
+// (OpenCLBackend::onCreate 的 "beyond cl_image creat size" 分支), 表现为 GPU 空闲、
+// CPU 单核忙、tile 越大越慢。实测确认该上限是自动切块"越大越慢"的根因。
+static unsigned long long queryCLDeviceU64(unsigned param) {
+    void* h = dlopen("libOpenCL.so", RTLD_NOW);
+    if (!h) h = dlopen("/system/vendor/lib64/libOpenCL.so", RTLD_NOW);
+    if (!h) return 0;
+    typedef int (*PFN_clGetPlatformIDs)(unsigned, void*, unsigned*);
+    typedef int (*PFN_clGetDeviceIDs)(void*, unsigned long long, unsigned, void*, unsigned*);
+    typedef int (*PFN_clGetDeviceInfo)(void*, unsigned, size_t, void*, size_t*);
+    auto pGetPlatform = (PFN_clGetPlatformIDs)dlsym(h, "clGetPlatformIDs");
+    auto pGetDevice = (PFN_clGetDeviceIDs)dlsym(h, "clGetDeviceIDs");
+    auto pGetInfo = (PFN_clGetDeviceInfo)dlsym(h, "clGetDeviceInfo");
+    unsigned long long v = 0;
+    if (pGetPlatform && pGetDevice && pGetInfo) {
+        unsigned nplat = 0;
+        if (pGetPlatform(0, nullptr, &nplat) == 0 && nplat > 0) {
+            std::vector<unsigned char> plats(nplat * sizeof(void*));
+            if (pGetPlatform(nplat, plats.data(), nullptr) == 0) {
+                for (unsigned i = 0; i < nplat && v == 0; i++) {
+                    void* plat = nullptr;
+                    memcpy(&plat, plats.data() + i * sizeof(void*), sizeof(void*));
+                    unsigned char dev[sizeof(void*)] = {0};
+                    unsigned ndev = 0;
+                    if (pGetDevice(plat, (1ULL << 2), 1, dev, &ndev) == 0 && ndev > 0) {
+                        void* device = nullptr;
+                        memcpy(&device, dev, sizeof(void*));
+                        pGetInfo(device, param, sizeof(v), &v, nullptr);
+                    }
+                }
+            }
+        }
+    }
+    dlclose(h);
+    return v;
+}
+
 // OpenCL 设备显存信息(MB): dlopen 直查(不经 MNN)。
 // param: 0x101F=CL_DEVICE_GLOBAL_MEM_SIZE, 0x1013=CL_DEVICE_MAX_MEM_ALLOC_SIZE.
 // 注意: 高通 OpenCL 驱动的 MAX_MEM_ALLOC_SIZE 返回 16KB stub 值, 不可用;
@@ -589,6 +641,17 @@ static double queryVkMaxAllocMB() {
     return cached;
 }
 
+// ---- CPU 回退判定的设备自适应参数(2026-09-20) ----
+// 判据见 probeMaxTileSize 的 ladder 注释: cpu/infer 与"基准档位"比较, 不用固定阈值。
+// 比值 ≈ GPU 固有开销 + 回退算子占比, 固有开销随机型/驱动/设备而变(实测 0.065~0.18),
+// 固定 0.4 在某些设备上必然误判或漏判, 故改为与首个可测档(基准档位)的比值比较。
+// 判定余量 = max(绝对下限, 相对系数 × 基准): 绝对下限保证基准很小时不被测量噪声误触,
+// 相对项保证基准很大(慢设备)时判据跟着抬高, 不会把正常的 GPU 档误判为回退。
+static const long long kRatioMinInferMs = 300;   // 可测档的推理时长下限(排除固定开销污染)
+static const double kFallbackMarginAbs = 0.20;   // 判定余量的绝对下限(基准小时抗噪)
+static const double kFallbackMarginRel = 0.75;   // 判定余量的相对系数(随基准自适应)
+static const double kObviousFallback = 0.5;      // 基准未建立时的明显回退兜底(防基准被污染)
+
 int MNNSR::probeMaxTileSize(const MNN::ScheduleConfig &probeCfg, int capTile, bool nchw) {
     if (!interpreter)
         return 0;
@@ -637,6 +700,18 @@ int MNNSR::probeMaxTileSize(const MNN::ScheduleConfig &probeCfg, int capTile, bo
             return std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::high_resolution_clock::now().time_since_epoch()).count();
         };
+        // 进程 CPU 时间(ms): 与 infer 墙钟一起看即可判定算子跑在哪。
+        // GPU 执行时 CPU 只做提交/拷贝, cpuInfer ≪ infer; 算子回退 CPU 后端时
+        // cpuInfer ≈ infer 甚至更高(线程池并行)。这正是"GPU 空闲、CPU 单核忙"的特征。
+        auto cpuNow = []() -> long long {
+#if _WIN32
+            return 0;   // 诊断用; Windows 探测为同进程路径, 不参与档位决策
+#else
+            struct timespec ts;
+            clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
+            return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+#endif
+        };
         for (int k = 0; k < steps; k++) {
             const int ts = (k == 0) ? r : r - 64;
             auto *in = interpreter->getSessionInput(sess, nullptr);
@@ -669,12 +744,14 @@ int MNNSR::probeMaxTileSize(const MNN::ScheduleConfig &probeCfg, int capTile, bo
                 ib[i] = 0.25f + 0.5f * (float)(i % 997) / 997.0f;
             long long tFill = tnow();
 
+            long long cpu0 = cpuNow();
             if (!in->copyFromHostTensor(hostIn.get()))
                 return false;
             if (interpreter->runSession(sess) != MNN::NO_ERROR)
                 return false;
             out->copyToHostTensor(hostOut.get());
             long long tInfer = tnow();
+            long long cpuInfer = cpuNow() - cpu0;
 
             // 执行期失败的典型表现: 输出恒零/含 NaN。OpenCL 后端在分配失败后仍返回 NO_ERROR
             // 并打印 CL ERROR -38/-52, 坏块只能靠输出统计识别(实测形状超限时恰是此形态)。
@@ -697,6 +774,11 @@ int MNNSR::probeMaxTileSize(const MNN::ScheduleConfig &probeCfg, int capTile, bo
             const double var = sum2 / cnt - mean * mean;
             if (!(var > 1e-6))
                 return false;
+            // 算子回退 CPU 的判定不在这里做 —— 判据需要"基准档位"(见 ladder 里的
+            // baseRatio), 而基准要在更小的、已通过的 rung 上先测出来; 子进程只看得到
+            // 自己这一档, 无从判断本机 GPU 侧的固有 cpu/infer 是多少。因此本函数只负责
+            // "真实推理 + 输出统计", 把每档的 cpu/infer 写进时序文件, 由父进程按基准判据
+            // 决定是否回退(回退随 tile 单调, 一旦命中即可停止升档)。
             // 本步水位(父进程做余量决策用, 查询免费)。
             // 新口径 LIVE/PEAK 用数值直传(6/7, 见 MNN fork 的 SessionInfoCode):
             // 若链接的是官方版本 .so(无此枚举), getSessionInfo 返回 false,
@@ -707,8 +789,8 @@ int MNNSR::probeMaxTileSize(const MNN::ScheduleConfig &probeCfg, int capTile, bo
             interpreter->getSessionInfo(sess,
                 static_cast<MNN::Interpreter::SessionInfoCode>(7), &stepPeak);
             if (tlog)
-                fprintf(tlog, "rung %d step %d: resize %lldms fill %lldms infer %lldms stats %lldms water live %.0fMB peak %.0fMB\n",
-                    r, ts, tResize - t0, tFill - tResize, tInfer - tFill, tnow() - tInfer, stepLive, stepPeak);
+                fprintf(tlog, "rung %d step %d: resize %lldms fill %lldms infer %lldms cpu %lldms stats %lldms water live %.0fMB peak %.0fMB\n",
+                    r, ts, tResize - t0, tFill - tResize, tInfer - tFill, cpuInfer, tnow() - tInfer, stepLive, stepPeak);
         }
         if (tlog) { fclose(tlog); tlog = nullptr; }
         // 全步通过: 回传本 rung 会话显存水位(调用方做自适应余量决策)。
@@ -741,15 +823,17 @@ int MNNSR::probeMaxTileSize(const MNN::ScheduleConfig &probeCfg, int capTile, bo
     // 实跑 73 次 CL ERROR 输出全黑), 唯有真实推理能暴露。不要为了省推理而用廉价判定替代。
 #ifdef _WIN32
     // Windows 无 fork: 退回进程内探测(崩溃风险由调用方承担)
-    auto tryRung = [&](int r) -> bool { return runRung(r); };
+    auto tryRung = [&](int r) -> int {
+        return runRung(r, nullptr, nullptr, nullptr) ? 0 : 1;
+    };
 #else
-    auto tryRung = [&](int r) -> bool {
+    auto tryRung = [&](int r) -> int {
         fflush(stdout);
         fflush(stderr);
         pid_t pid = fork();
         if (pid < 0) {
             fprintf(stderr, "[warn] probe fork failed, fallback to in-process\n");
-            return runRung(r);
+            return runRung(r, nullptr, nullptr, nullptr) ? 0 : 1;
         }
         if (pid == 0) {
             // 子进程: 屏蔽 CL ERROR 噪声(失败 rung 会刷几十行), 判定结果用退出码回传
@@ -759,56 +843,76 @@ int MNNSR::probeMaxTileSize(const MNN::ScheduleConfig &probeCfg, int capTile, bo
                 dup2(devnull, STDOUT_FILENO);
                 close(devnull);
             }
-            bool ok = false;
+            int st = 1;
             try {
-                ok = runRung(r);
+                st = runRung(r, nullptr, nullptr, nullptr) ? 0 : 1;
             } catch (...) {
-                ok = false;
+                st = 1;
             }
             // _exit: 不跑 atexit/不 flush 父进程继承来的缓冲区
-            _exit(ok ? 0 : 1);
+            _exit(st);
         }
         int st = 0;
         if (waitpid(pid, &st, 0) < 0)
-            return false;
-        return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+            return 1;
+        if (!WIFEXITED(st))
+            return 1;
+        return WEXITSTATUS(st);   // 0=可用, 1=失败
     };
 #endif
 
-    // 稀疏自上而下验证(替代全梯遍历):
-    // Phase A 自顶向下找 best(首个通过即停)。空洞(448-fail/512-ok)不影响最大值判定
-    // —— 只有二分会被空洞误导, 自顶向下不会。坏核是 per-shape 的, 故保留逐 rung 真实推理。
-    // Phase B 补测 best 之下的稀疏 snap 点 {384,256,128,64}(384 覆盖 731 类输入,
-    // 其余覆盖小图 snap)。未测 rung 永不进入 safeRungs_, snap 只落 validated 集合。
-    // 典型 best=512 时共测 {1024,512,384,256,128,64} 6 rung(原 9 rung 全梯 + 1 次重跑)。
-    // 曾试过"候选轮只查 RESIZE_STATUS、赢家才推理"的提速, 真机证伪 —— status 全过但
-    // 执行期失败只在真推理时暴露, 且降档循环的多次大尺寸推理反而更慢。
     int top = capTile / 64 * 64;
     if (top < 64)
         top = 64;
-    // 水位回传文件: 父进程建临时文件并 export 路径, 子进程追加 rung/step 水位行,
-    // 父解析供余量决策(省掉原来 best 处进程内重跑一次, 约省 125s)。
+    // 水位/时序回传文件: 父进程建临时文件并 export 路径, 子进程追加 rung/step 行,
+    // 父解析供余量决策与回退判定(省掉原来 best 处进程内重跑一次, 约省 125s)。
     // 用户自设 MNN_PROBE_TIMING 则复用之(不删除); Windows 无 fork, 同进程直接写。
-    char waterPath[] = "/tmp/mnnsr-probe-water-XXXXXX";
+    // 落盘目录(2026-09-20 修复): 依次尝试 模型同目录 -> 工作目录 -> $TMPDIR -> /tmp。
+    // 教训: Android app uid 对 /tmp 只有 x 无 w(实测 Permission denied), 而 GUI 正是以
+    // app uid 运行 CLI —— 硬编码 /tmp 会让回传文件静默创建失败, 于是回退判定与自适应
+    // 余量全部失效(前者本判定依赖该文件, 后者退回昂贵的进程内重跑)。adb shell 下 /tmp
+    // 可写, 故此前真机验收未暴露。模型同目录必然可写: .tile 缓存就写在那里(只读模型
+    // 目录的罕见情形由工作目录兜底 —— GUI 的 cwd 就是可写的 cacheDir/realsr)。
+    std::string waterPath;
     bool ownWaterFile = false;
 #ifndef _WIN32
     if (!getenv("MNN_PROBE_TIMING")) {
-        int wfd = mkstemp(waterPath);
-        if (wfd >= 0) {
-            close(wfd);
-            setenv("MNN_PROBE_TIMING", waterPath, 1);
-            ownWaterFile = true;
+        std::vector<std::string> dirs;
+        auto slash = modelpath_.find_last_of('/');
+        dirs.push_back(slash != std::string::npos ? modelpath_.substr(0, slash + 1) : std::string("./"));
+        dirs.push_back("./");
+        if (const char* td = getenv("TMPDIR"))
+            if (td[0]) dirs.push_back(std::string(td) + "/");
+        dirs.push_back("/tmp/");
+        for (const auto& d : dirs) {
+            std::string tpl = d + "mnnsr-probe-water-XXXXXX";
+            std::vector<char> buf(tpl.begin(), tpl.end());
+            buf.push_back('\0');
+            int wfd = mkstemp(buf.data());
+            if (wfd >= 0) {
+                close(wfd);
+                waterPath.assign(buf.data());
+                setenv("MNN_PROBE_TIMING", waterPath.c_str(), 1);
+                ownWaterFile = true;
+                break;
+            }
         }
+        if (!ownWaterFile)
+            fprintf(stderr, "[warn] probe: cannot create timing temp file; fallback/margin judgement degraded\n");
     }
 #endif
     auto cleanupWater = [&]() {
         if (ownWaterFile) {
-            remove(waterPath);
+            remove(waterPath.c_str());
             unsetenv("MNN_PROBE_TIMING");
             ownWaterFile = false;
         }
     };
-    // 从水位文件取某形状最后一次记录(同一形状可能被多 rung 测过, 取最新)
+    // 从水位文件取某形状最后一次记录(同一形状可能被多 rung 测过, 取最新)。
+    // 锚点宽松解析: 只认 "step <n>" 与 "water live <f>MB peak <f>MB" 两个锚点。
+    // 教训(2026-09-19): 原先用固定 sscanf 格式, 时序行新增一个 cpu 字段就静默失配,
+    // 水位全部取不到 → 自适应余量退回昂贵的进程内重跑兜底(约 +125s)。时序行会继续增删
+    // 诊断字段, 解析必须与字段顺序解耦。
     auto waterOfShape = [&](int shape, float& live, float& peak) -> bool {
         const char* p = getenv("MNN_PROBE_TIMING");
         if (!p || !p[0]) return false;
@@ -816,50 +920,142 @@ int MNNSR::probeMaxTileSize(const MNN::ScheduleConfig &probeCfg, int capTile, bo
         if (!f) return false;
         char line[512];
         bool found = false;
-        int r, ts;
-        long long a, b, c, d;
-        float lv, pk;
         while (fgets(line, sizeof(line), f)) {
-            if (sscanf(line, "rung %d step %d: resize %lldms fill %lldms infer %lldms stats %lldms water live %fMB peak %fMB",
-                       &r, &ts, &a, &b, &c, &d, &lv, &pk) == 8 && ts == shape) {
-                live = lv;
-                peak = pk;
-                found = true;
-            }
+            const char* ps = strstr(line, "step ");
+            const char* pw = strstr(line, "water live ");
+            if (!ps || !pw)
+                continue;
+            if (atoi(ps + 5) != shape)
+                continue;
+            float lv = 0.f, pk = 0.f;
+            if (sscanf(pw, "water live %fMB peak %fMB", &lv, &pk) != 2)
+                continue;
+            live = lv;
+            peak = pk;
+            found = true;
         }
         fclose(f);
         return found;
     };
-    safeRungs_.clear();
-    std::map<int, bool> rungOk;
-    auto testRung = [&](int r) -> bool {
-        auto it = rungOk.find(r);
-        if (it != rungOk.end()) return it->second;
-        const bool ok = tryRung(r);
-        rungOk[r] = ok;
-        fprintf(stderr, "probe: shape %d -> %s\n", r, ok ? "ok" : "fail");
-        if (ok) safeRungs_.push_back(r);
-        return ok;
+    // 从水位文件取某形状最后一次记录的 cpu/infer 比值(判据基准用, 与 waterOfShape 同源)。
+    // 用锚点解析(同 waterOfShape 的教训): 只认 "step <n>" 与 "infer <n>ms" / "cpu <n>ms",
+    // 与字段顺序解耦。返回 false 表示该形状没有可用的比值(如推理过短, 固定开销占比失真)。
+    auto ratioOfShape = [&](int shape, double& ratio) -> bool {
+        const char* p = getenv("MNN_PROBE_TIMING");
+        if (!p || !p[0]) return false;
+        FILE* f = fopen(p, "r");
+        if (!f) return false;
+        char line[512];
+        bool found = false;
+        while (fgets(line, sizeof(line), f)) {
+            const char* ps = strstr(line, "step ");
+            const char* pi = strstr(line, "infer ");
+            const char* pc = strstr(line, " cpu ");
+            if (!ps || !pi || !pc)
+                continue;
+            if (atoi(ps + 5) != shape)
+                continue;
+            long long inferMs = 0, cpuMs = 0;
+            if (sscanf(pi, "infer %lldms", &inferMs) != 1)
+                continue;
+            if (sscanf(pc, " cpu %lldms", &cpuMs) != 1)
+                continue;
+            if (inferMs < kRatioMinInferMs)
+                continue;   // 太短: 固定开销(提交/拷贝/同步)占比失真, 不参与判定
+            ratio = (double)cpuMs / (double)inferMs;
+            found = true;
+        }
+        fclose(f);
+        return found;
     };
+    // 自底向上验证 + 两类停止条件(2026-09-19 重写, 2026-09-20 判据改为设备自适应):
+    //   逐档 64,128,... 升序真推理; 一旦某档失败(显存/执行期错误)或命中算子回退 CPU
+    //   (见下方 baseRatio 判据)即停, 上一档即最大可用档。
+    // 为什么自底向上: 旧的自顶向下必须先测最大的几档, 而最大的几档恰恰最贵 —— 实测大模型
+    //   182s 里只有 45s 花在通过项上, 其余全花在 512(回退)+1024/384(失败)上。升序能在
+    //   越过"GPU 快档"边界的第一步就停, 既避开昂贵的大档失败, 也避开回退档。
+    // 停止条件为何成立: 回退随 tile 单调(特征图只变大 → image2d 宽度只增), 显存峰值同理,
+    //   故某档失败/回退后无需再测更大档。
+    // 代价: 旧设计"自顶向下对空洞免疫"(448-fail/512-ok 仍能选 512)不再成立, 升序会停在
+    //   空洞处选更小档。实测空洞只出现在接近显存上限处, 而那里的档本来就被 CPU 回退或余量
+    //   排除, 实际影响可忽略; 换来探测耗时数量级下降。
+    // 仍保留逐档真实推理: 执行期分配失败/坏核只有真推理能暴露(两次廉价判定的教训见备忘)。
+    safeRungs_.clear();
     int topBest = 0;
-    {   // Phase A: 自顶向下找 best
-        std::vector<int> desc;
-        const int ladderTop = top < 512 ? top : 512;
-        for (int r = ladderTop; r >= 64; r -= 64)
-            desc.push_back(r);
-        if (top > 512)
-            desc.insert(desc.begin(), top);
-        for (int r : desc) {
-            if (testRung(r)) { topBest = r; break; }
+    int stopStatus = 0;   // 0=到 cap, 1=失败, 2=回退 CPU
+    int step = 64;
+    // 基准档位(设备自适应判据的核心): 本机 GPU 侧的固有 cpu/infer —— 取梯子上
+    // "推理足够长因而比值可信"的档里最小的那个。之后每档与之比较: 高出判定余量
+    // (max(0.20, 0.75×基准)) 即认定有算子回退 CPU。判据随设备/驱动/模型自适应。
+    // 为什么需要基准: cpu/infer ≈ GPU 固有开销 + 回退算子占比。固有开销随设备与模型而变
+    //   (实测本机大模型 0.065~0.11、小模型 0.17), 固定阈值(旧的 0.4)必然在某个设备上
+    //   偏松或偏紧; 而同一台设备上未回退档之间的比值高度一致, 与基准的差才是回退的
+    //   可靠信号。实测分离度(本机): 大模型基准 0.083 → 回退档 0.597/0.864;
+    //   小模型基准 0.082 → 最大 GPU 档 0.155, 均被 0.20 的余量正确分开。
+    double baseRatio = -1.0;   // <0 表示基准尚未建立
+    int baseShape = 0;
+    int stopShape = 0;         // 触发停止的档位(日志用; 梯子会跳档, 不能用 topBest+64 推算)
+    for (int r = 64; r <= top; ) {
+        const int st = tryRung(r);
+        if (st != 0) {
+            stopStatus = st;
+            stopShape = r;
+            fprintf(stderr, "probe: shape %d -> %s (stop)\n", r, st == 2 ? "cpu-fallback" : "fail");
+            break;
         }
-    }
-    if (topBest > 0) {   // Phase B: best 之下稀疏补测
-        const int sparse[] = {384, 256, 128, 64};
-        for (int s : sparse) {
-            if (s < topBest) testRung(s);
+        // 判定本档是否发生了算子回退 CPU(必须在 push 之前: 回退档不可用)。
+        // 阈值 = max(绝对下限, 相对系数×基准): 基准小(快设备)时用绝对下限抗噪,
+        // 基准大(慢设备)时按比例抬高, 避免把正常的 GPU 档误判为回退。
+        double ratio = 0.0;
+        const bool haveRatio = ratioOfShape(r, ratio);
+        bool fallback = false;
+        const double margin = std::max(kFallbackMarginAbs, kFallbackMarginRel * std::max(baseRatio, 0.0));
+        if (haveRatio) {
+            if (baseRatio >= 0.0 && ratio >= baseRatio + margin) {
+                fallback = true;
+            } else if (baseRatio < 0.0 && ratio >= kObviousFallback) {
+                // 基准尚未建立而本档已明显回退: 不能把它当作基准(否则判据被抬高,
+                // 后续的部分回退会漏判)。直接用绝对兜底停在此档。
+                fallback = true;
+            } else if (baseRatio < 0.0 || ratio < baseRatio) {
+                // 基准取"迄今见过的最小可信比值": 最接近本机 GPU 侧的固有开销。
+                // 用最小值而非首个采样值, 是为了对"第一档就已轻微回退"的情形自纠正。
+                baseRatio = ratio;
+                baseShape = r;
+            }
         }
+        if (fallback) {
+            stopStatus = 2;
+            stopShape = r;
+            fprintf(stderr, "probe: shape %d -> cpu-fallback (stop) [cpu/infer %.3f vs base %.3f@%d, margin %.3f]\n",
+                    r, ratio, baseRatio, baseShape, margin);
+            break;
+        }
+        safeRungs_.push_back(r);
+        topBest = r;
+        if (haveRatio && baseRatio >= 0.0)
+            fprintf(stderr, "probe: shape %d -> ok [cpu/infer %.3f, base %.3f@%d]\n",
+                    r, ratio, baseRatio, baseShape);
+        else
+            fprintf(stderr, "probe: shape %d -> ok\n", r);
+        // 下一档跨度: 实测水位远低于单次分配上限时跳档(小模型没有回退崖, 逐档走满会白等
+        // 16 档 ~25s), 逼近上限时回到 64 步进以精确定位边界。跳档上限 256, 且 64→128
+        // 恒为 64 步(小图 snap 需要 128)。风险: 跳档可能越过回退边界, 此时停在更小的档,
+        // 只损失一点档位(仍全 GPU), 不会选到回退档。
+        float lv = 0.f, pk = 0.f;
+        const double maxAllocMB = queryVkMaxAllocMB();
+        if (r >= 128 && maxAllocMB > 0.0 && waterOfShape(r, lv, pk) && pk > 0.f
+            && pk <= maxAllocMB * 0.5) {
+            step = std::min(step * 2, 256);
+        } else {
+            step = 64;
+        }
+        r += step;
     }
     std::sort(safeRungs_.begin(), safeRungs_.end());
+    if (stopStatus != 0)
+        fprintf(stderr, "probe: ladder stopped by %s at shape %d\n",
+                stopStatus == 2 ? "cpu-fallback" : "failure", stopShape);
     if (safeRungs_.empty()) {
         fprintf(stderr, "probe: no rung usable, give up\n");
         cleanupWater();
@@ -1203,6 +1399,9 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
         "process tiles: %u infer + %u skipped (grid %ux%u), maxTile: %d, prepadding: %d (outer %d/%d), input shapes: %zu%s\n",
         totalInfer, skiped_tile, nx, ny, tilesize, p, pxe, pye, groups.size(),
         fixedShape ? " [fixed-shape]" : "");
+    // 形状明细: 诊断"同形状不同耗时"必看(实际推理形状 = resizeTensor 的形状)
+    for (auto &kv : groups)
+        fprintf(stderr, "  shape %dx%d x%zu tiles\n", kv.first.first, kv.first.second, kv.second.size());
 #ifdef MNN_LOAD_PROFILE
     const uint shapeCount = (uint)groups.size();
 #endif
