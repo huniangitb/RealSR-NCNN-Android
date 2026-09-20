@@ -53,6 +53,29 @@ object CommandParams {
         return ""
     }
 
+    /**
+     * 多图导出文件名里附加的"算法名称"(纯函数, 见 CommandParamsTest):
+     *  - `-m` 指向模型文件(含 `/` 或 .mnn/.bin/.param/.onnx 后缀)时, 取 `models-<名>/` 约定的
+     *    `<名>`(如 `models-Real-ESRGAN-anime/x4.mnn` → `Real-ESRGAN-anime`); 无该约定时取模型文件名;
+     *  - 其余情况(经典插值的 `-m nearest`、Anime4k 的 `-m ACNet`、无 `-m` 的 magick 等)
+     *    交给 [extractModelName], 拼成 `Classical-nearest` / `Anime4k-ACNet` / `Magick`;
+     *  - 再兜底到命令标签。
+     * 只替换文件名非法字符(路径分隔符、通配符、空白), 保留中文等 Unicode。
+     */
+    fun algorithmNameOf(cmd: String, label: String): String {
+        val arg = Regex("-m\\s+(\\S+)").find(cmd)?.groupValues?.get(1) ?: ""
+        val isModelPath = arg.contains('/') ||
+            Regex("\\.(mnn|bin|param|onnx)$", RegexOption.IGNORE_CASE).containsMatchIn(arg)
+        val raw = if (!isModelPath) {
+            extractModelName(cmd).ifEmpty { label }
+        } else {
+            val dir = arg.trimEnd('/').substringBeforeLast('/', "")
+            if (dir.contains("models-")) dir.substringAfterLast("models-")
+            else arg.substringAfterLast('/').substringBeforeLast('.')
+        }
+        return raw.replace(Regex("[\\\\/:*?\"<>|\\s]+"), "_").trim('_')
+    }
+
     /** 命令中是否已带某单字母 flag(右边界为空白或串尾, 避免 -T 误命中 -Txxx)。自定义参数优先: 已存在一律不覆盖、不剥离。 */
     private fun hasFlag(cmd: CharSequence, flag: String): Boolean =
         Regex("\\s$flag(\\s|$)").containsMatchIn(cmd)

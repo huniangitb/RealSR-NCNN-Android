@@ -1,6 +1,6 @@
 # RealSR-NCNN-Android 项目备忘
 
-## MNNSR 当前状态:自底向上探测(回退即停,判据设备自适应)+ 动态切块(吞吐感知形状选择 + 大小块混排,缓存 v5,自校正只取最优值)+ GUI -A 已验收并提交;缩小插值 -I 与 gpu= 剖面已落地(2026-09-20)
+## MNNSR 当前状态:自底向上探测(回退即停,判据设备自适应)+ 动态切块(吞吐感知形状选择 + 大小块混排,缓存 v5,自校正只取最优值)+ GUI -A 已验收并提交;缩小插值 -I 与 gpu= 剖面已落地;GUI 主页选图统一多选、目录批处理页已移除(2026-09-20)
 
 ### 提交与分支
 - 工作区(feat/mnn-backend):`59b7f93` 稀疏探测/水位回传/Vulkan maxAlloc 余量 → `842767f` v4 切块缓存按当前 -A 现算 → `a26bf46` GUI -A 透传 + 单元测试 → `f2c09d6` 自底向上探测 + OpenCL 回退即停 → 判据设备自适应(基准档位)+ 回传文件落盘目录修复。
@@ -299,6 +299,130 @@
 - 终局实现(已验收):错误直接注册为退出码 —— 子进程分配失败/推理返回错误/输出统计异常(全零、NaN)任一命中即 `_exit(1)`,父进程只看 waitpid 退出状态,无管道无日志解析。probe5:探测 39.8s(vs 基准 50.9s)、probed=384、零 CL 错误、输出 std=75.45 零黑块。
 - 探测耗时结构:~40s 里大尺寸 fail 候选(576/448)的完整推理是必要成本——执行期失败唯有真实推理能暴露。
 - 验收测试图已从 2048² 换为 t1024.png(1024²),大幅缩短验证周期。
+
+### GUI 结构:主页选图统一多选, 目录批处理页已移除(2026-09-20)
+- 起因:用户要求"主页选图支持批量, 替代目录批处理, 应用文本适当裁剪"。
+- 主页"选图"统一走 `ACTION_GET_CONTENT + EXTRA_ALLOW_MULTIPLE`:选 1 张按单图处理
+  (input.png/output.png + 保存按钮存相册), 多张则复制进 `<cache>/input.png/` 目录,
+  由 `run20` 的 exportDir 分支整批导出到 `savePath`(空则回落 `galleryPath` = DCIM)。
+- **关键修复**:多选选择器只选 1 张时系统只回 `data`(无 `clipData`), 旧代码只读 clipData,
+  单选时静默无反应。现在两种形态都收, 统一交给 `handleSelectedImages`(内部按 1 张/多张分流)。
+- 删除:`MainActivityBatch.kt`(目录输入/输出/自动目录名 UI + `startBatch`)、pager 第 2 页
+  (底部导航栏与宽屏 NavigationRail 两处)、`CommandListManager` 的
+  `supportsDirectoryMode`/`getDirectorySupported*`(67 行死代码)、设置页"一次选择多张图片"
+  开关(多选已是唯一路径)与"处理目录使用的目录名"(`name3`)下拉、`SELECT_IMAGE` 请求码。
+- 保留:`dirOutputFormat` + `R.array.dir_output_format`(主页多图导出仍用, 设置标题改名
+  `multi_output_format`)、多图文件名 `name2`、`savePath`。
+- 文案裁剪:中英各删约 30 条(`dir_*` 29 条 + `choose_mult_files`/`save_name3`/`name3` 数组,
+  其中 7 条 `dir_*` 本已是死文案);`mnn_load_opt`/`max_tile_size`/`mnn_backend` 去掉括号说明。
+  **关于页/日志的 `default_log`(约 5KB, 含完整 CLI 说明)未动**, 用户若要精简再动。
+- 验证:`:app:assembleDebug` 与 `:app:testDebugUnitTest` 均通过;APK 内 aapt2 查 label 仍为
+  `RealSR放大图片 (Fork)`;`resources.arsc` 里"目录批处理/处理目录/一次选择多张图片/处理目录
+  使用的目录名"均 0 处, 新标签(切块预加载/最大切块大小/MNN 后端/多图输出格式)各 1 处。
+
+### GUI 交互三改:选择持久化 / 多图附加算法名 / Fork 去括号(2026-09-20)
+- **当前选择自动持久化**:主页模型/倍率/参数三个下拉原先只改内存里的 `selectCommand`,
+  重启即丢(只有设置页写 sp)。新增 `MainActivity.applySelectCommand(index)`(内存 + sp 一起写,
+  命名避开 `internal var selectCommand` 生成的 setter `setSelectCommand$app` 的 JVM 签名冲突),
+  主页三处与设置页"默认命令"统一走它;设置页加 `LaunchedEffect(selectCommand)` 以类级状态
+  同步本地显示(否则主页改完再进设置页会显示旧值)。
+- **多图导出附加算法名**:`name2` 数组末尾追加两项(不动既有下标, 老配置不受影响):
+  `原文件名-算法` / `原文件名-算法-时间`。算法名由新的纯函数
+  `CommandParams.algorithmNameOf(cmd, label)` 给出: `-m` 指向模型文件(含 `/` 或
+  .mnn/.bin/.param/.onnx)时取 `models-<名>/` 约定的 `<名>`(无该约定取模型文件名),
+  否则交给 `extractModelName`(经典插值的 `-m nearest`、Anime4k 的 `-m ACNet` 是**方法名**,
+  不能当路径, 故拼成 `Classical-nearest` / `Anime4k-ACNet`; magick 无 `-m` → `Magick`),
+  再兜底到命令标签;只替换文件名非法字符, 中文保留。取不到算法名时不加后缀(避免尾部 `-`)。
+- **Fork 标识去括号**:`RealSR放大图片 (Fork)` → `RealSR放大图片 Fork`,
+  `RealSR BigImage (Fork)` → `RealSR BigImage Fork`。
+- 单测:`CommandParamsTest` 增 2 例共 8 例全绿(覆盖 models- 约定、绝对路径、无约定取文件名、
+  中文名、方法名回落、标签非法字符替换)。
+- 发布包:`:app:assembleRelease`(R8, 254MB)→ `adb install -r` 覆盖安装(release 用 debug 签名,
+  与已装版本签名一致、数据保留), 设备上 `base.apk` 与本地构建 md5 逐字节一致, 启动无异常。
+
+### GUI 修正:宽屏导航选中标识 + 未选图禁止运行(2026-09-20)
+- **宽屏侧栏选中项没有标识(根因是 miuix 用法, 不是主题)**:设备 2120×3000 @420dpi →
+  横屏宽 1143dp ≥840dp, 实际走的是 `NavigationRail`(竖屏 808dp 才走底部 `NavigationBar`)。
+  miuix 的 `NavigationRailItem` 有两条渲染路径: `state == null`(经典)时 tint 恒为
+  `onSurfaceContainer`、字重恒 Medium, **选中与未选中完全同色** → 看不出当前页;
+  只有给 `NavigationRail` 传 `state`(`rememberNavigationRailState`)进入"可展开"路径后,
+  `NavigationRailItemExpandable` 才会给选中项画 `surfaceContainerHigh` 高亮胶囊。
+  已按 demo 做法补上, 展开阈值也用 demo 的 `shouldExpandNavigationRail`(宽 ≥1200dp;
+  本机 1143dp 故为折叠态, 但胶囊标识已生效)。注: 底部 `NavigationBar` 在 0.9.3 本就有
+  选中态(全 alpha + Bold vs 0.4 alpha), 未改。
+- **未选图仍能点"运行"**:`inputFile` 是普通 `var`(非 Compose 状态), 启动时只删了 input.png、
+  而 `imagePath` 指向内置横幅图, "运行"按钮此前仅按 `!busy` 判断 → 空输入也照跑。
+  新增 `MainActivity.hasInput`(mutableStateOf)+ `refreshHasInput()`(单图看 input.png 文件、
+  多图看 input.png/ 目录非空), 在 `saveInputImage()` 成功处与 `handleSelectedImages()` 批量写入后
+  刷新; 按钮改 `enabled = !busy && hasInput`, 并在 `runSelectedCommand()`(兜住其它调用路径)与
+  `runMenuCommand()`(只拦命令串含 input.png 的; 基准测试自带图/重置缓存/看图不受影响)加同判据
+  + 新增文案 `select_image_first`(请先选择图片 / Select an image first)。
+- 验证:`:app:assembleDebug`、`:app:testDebugUnitTest`(8 例全绿)、`:app:assembleRelease` 均通过,
+  发布包覆盖安装到 64a4bad0。真机 adb 取证(本机虽无 OCR, 但 uiautomator 能读到状态):
+  ① `uiautomator dump` 里出现 `contentDesc="Expand navigation rail"` 节点 —— 该节点只由
+  `state != null` 的展开式 rail 渲染, 证明已进入画胶囊的代码路径; 选中项内层 View 位于
+  x=31px(=11.8dp)、宽 148px(=56.4dp), 与 miuix 折叠态公式 `(80-28)/2-14=12dp`、`28+2×14=56dp` 吻合;
+  ② 像素采样(3000×2120 截图): 选中项胶囊区 rgb(232,232,232) vs 未选中项/侧栏底色 rgb(247,247,247)
+  —— 胶囊确实被绘制且只画在选中项; ③ 未选图时 `运行` 容器 `enabled="false"`(与 `保存` 同为灰),
+  用 `am start -a android.intent.action.SEND --eu android.intent.extra.STREAM file://…` 导入一张
+  144×144 图后, 日志变 `当前显示处理前的图像 144x144` 且 `运行` 转为可用(只剩 `保存` 仍灰);
+  重启(启动即删 input.png)后 `运行` 又回到灰。注: 侧栏项与按钮的点击注入在本机 adb 下不生效
+  (事件被系统手势区截走), 故按钮状态是用 dump/像素取证而非点按。
+- 发布包同步:`gh release upload v1.14.0 RealSR-NCNN-Android-GUI-armv8a-1.14.0.apk --clobber`
+  (原始资产 263,445,933B/`9d7418ab…` → 本次 254,677,773B/`bc353a3f…`, 本地 sha256 与资产 digest 一致)。
+
+### GUI 对齐 miuix demo 的六项(2026-09-20)
+- 起因:用户要求照 miuix demo 改善页面布局(1–6); 并确认底部"小白条"属系统适配问题(应用不改)。
+- **① 返回键**:新增 `BackHandler`(此前全应用 0 个 BackHandler/onBackPressed)——全屏预览优先退出
+  全屏, 否则非首页先 `animateScrollToPage(0)`, 只有首页才真的退出(对应 demo 的
+  `MainScreenBackHandler`)。真机:设置页 BACK → 回主页(进程存活); 首页 BACK → 退出到桌面。
+- **② 宽屏紧凑标题栏**:新增 `AdaptiveTopAppBar`(照 demo 同名函数), 宽屏 `SmallTopAppBar`、
+  窄屏大标题 `TopAppBar`; **保留 `defaultWindowInsetsPadding`**——本应用外层 Scaffold 是
+  `WindowInsets(0,0,0,0)`, 顶部 inset 必须由标题栏自己处理(demo 宽屏传 false 是因为它的 Scaffold
+  已把顶部 inset 通过 padding 交给页面)。真机:宽屏标题由"左对齐 y=221..319"变为"居中 y=118..180",
+  内容整体上移 110px。顺带清掉 `MainActivityUi.kt` 里从未使用的 `SmallTopAppBar` import。
+- **③ 滚动条**:三页都挂 `VerticalScrollBar(rememberScrollBarAdapter(listState))`(miuix 的 ScrollBar
+  是 `@RequiresOptIn(WARNING)`, 用 `@file:OptIn(ExperimentalScrollBarApi::class)`)。真机像素:
+  设置页滚动时右侧 x≈2982..2990 出现 rgb(222) 圆角滑块(y=1199..1702)。
+- **④ LazyColumn**:三页由 `Column+verticalScroll` 换成 `LazyColumn` + `contentPadding`, 每段一个
+  `item(key=...)`(主页 commands/actions/preview/log; 设置页 8 段; 关于页 2 段)。页面状态本来就
+  hoist 在页面级, 故 item 化不影响状态。**条件项写法**:`if (cond) item(key=...) { ... }` —— item
+  自带收尾括号, 不要再补一个 `}`(本次多补了一个, 编译报 `Unresolved reference 'item'` 且
+  `Modifier.align` 收到 ColumnScope 而报类型不匹配)。
+- **⑤ AnimatedVisibility**:联动设置项改淡入淡出(demo 全用这个)。真机双向验证:最大切块模式=
+  自动择优 → "探测余量"出现/"最大切块大小"消失; 切回手动固定 → 反之。
+- **⑥ 图标按钮 tooltip**:标题栏分享/停止/更多 用 `TooltipBox(text=...)` 包住(demo `MainPage` 做法)。
+  注:adb 合成长按(`input swipe x y x y 900`)未弹出 tooltip(截图 diff 只有状态栏时钟与按压态),
+  属注入长按不被 Compose 长按识别, 非代码问题——留待人工目视。
+- 验证:`:app:assembleDebug` + `:app:testDebugUnitTest`(8 例全绿) + `:app:assembleRelease` 通过,
+  发布包覆盖安装 64a4bad0; 另验 LazyColumn 化后 TextField 仍可聚焦输入(`input text "dsh"` 确实插入
+  到光标处, IME `mInputShown=true`)、设置页下拉仍能打开并选中。发布资产已同步为本次构建
+  (254,710,541B / `21550c5e…`)。
+- 底部手势提示线(小白条):实测应用在亮/暗两种模式、横/竖屏下都把整屏(含 42px 导航区)画成自己的
+  背景色, 内容不与提示线重叠; 全屏预览里 `hide(systemBars())` 生效(底部 45px 纯黑, 仅剩对比虚线)。
+  用户确认"跟系统适配有关, 应用本身没有问题", 故不改。
+
+### 小窗/全屏切换后布局不跟随(2026-09-20 真机复现并修复)
+- 现象(用户报告):OPPO Pad 上把应用切到"小窗"再切回全屏后, 布局变成手机布局; 再切小窗又变回 pad
+  布局; 再进全屏仍是手机布局, 只能重启应用恢复。
+- 真机复现取证(坏状态当时还留着):应用窗口 3000×2120、`mGlobalConfig`/`CurrentConfiguration` 都是
+  `w1143dp h776dp ... mWindowingMode=fullscreen` —— **配置是正确的**; 但 uiautomator dump 显示的是
+  窄屏分支(无 NavigationRail、有底部导航栏、大标题左对齐于 x=68)。→ 根因不是配置没更新, 而是
+  Compose 的 `LocalWindowInfo.containerSize` 停在小窗时的值(它只在配置**派发到 Compose 视图**时刷新,
+  这条 OEM 小窗路径没走到), 且此后没有任何事件再刷新它 → 永远错, 只能重启。
+- 修复:宽屏判定不再读 `LocalWindowInfo.containerSize`, 改用 `BoxWithConstraints` 的**真实测量约束**
+  (`maxWidth`/`maxHeight`, 阈值仍与 miuix demo 的 `shouldShowSplitPane` 一致: >=840dp, 或 >=600dp 且
+  纵横比 <1.2)。约束来自每次测量, 窗口一变(哪怕没有配置变更)就跟着变。两个坑:
+  ① `BoxWithConstraintsScope` 的 maxWidth/maxHeight 在嵌套 lambda(Scaffold 的 content/bottomBar)里
+     不能隐式访问(Kotlin 报 "cannot be called in this context with an implicit receiver"), 故在
+     BoxWithConstraints 顶层取出成 `containerWidth`/`containerHeight` 再用; 侧栏展开判定
+     (`expandRail >= 1200dp`)也一并提到顶层。
+  ② 顺带删掉不再使用的 `LocalWindowInfo`/`LocalDensity` import。
+- 验证(真机, 新构建):全屏 3000×2120(1143dp) → PAD(rail + 居中紧凑标题); `wm size` 缩到
+  1000×1400(381dp) → PHONE(底部栏 + 大标题); 1100×1800(419dp) → PHONE; `wm size reset` 回
+  3000×2120 → PAD。两个方向都跟随、无残留。**OEM"小窗"路径本身由用户在设备上手动验证** ——
+  adb 触发不了 OPPO 小窗:`am task resize` 对 fullscreen task 是 no-op(退出码 0 但 bounds 不变)、
+  `am start --windowingMode 5` 被忽略(singleTop 且已在栈顶)、最近任务卡的 ⋮ 坐标点不到。
 
 ### 设备与工具
 - 真机 adb(USB):`64a4bad0`(OPD2404,骁龙 8 Gen3,横屏 3000×2120);测试环境 `/data/local/tmp/mnnsr_test/`(mnnsr-diag=已验收二进制、mnnsr-v4=v4 验证二进制、模型、测试图)。旧记录 192.168.6.106:46115 已不适用。

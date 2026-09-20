@@ -26,19 +26,21 @@ import java.util.Locale
 import kotlinx.coroutines.delay
 
 internal fun MainActivity.openImagePicker() {
-    if (useMultFiles) {
-        val intent = Intent(Intent.ACTION_GET_CONTENT)
-        intent.type = "image/*"
-        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-        startActivityForResult(intent, MainActivity.SELECT_MULTI_IMAGE)
-    } else {
-        val i = Intent(Intent.ACTION_PICK)
-        i.type = "image/*"
-        startActivityForResult(i, MainActivity.SELECT_IMAGE)
-    }
+    // 主页选图统一走多选: 选 1 张按单图处理, 多张则整批导出到相册(替代原"目录批处理"页)。
+    // 用 ACTION_GET_CONTENT + EXTRA_ALLOW_MULTIPLE: 只选 1 张时系统只回 data(无 clipData),
+    // 结果处理里两种形态都接(见 onActivityResult)。
+    val intent = Intent(Intent.ACTION_GET_CONTENT)
+    intent.type = "image/*"
+    intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+    startActivityForResult(intent, MainActivity.SELECT_MULTI_IMAGE)
 }
 
 internal fun MainActivity.runSelectedCommand() {
+    // 未选图时不启动处理(主页"运行"按钮已置灰, 这里兜住其它调用路径)
+    if (!hasInput) {
+        showSnackbar(getString(R.string.select_image_first))
+        return
+    }
     stopCommand()
     log = ""
     val cmds = command
@@ -168,6 +170,11 @@ internal fun MainActivity.handleSelectedImages(uris: ArrayList<Uri>?) {
 
     val f = SimpleDateFormat("MMdd_HHmmss")
     val time = f.format(Date())
+    // 附加算法名称的档位(4/5)用当前所选命令的算法名; 取不到时不加后缀(避免出现尾部 "-")
+    val algoSuffix = CommandParams.algorithmNameOf(
+        command?.getOrNull(selectCommand) ?: "",
+        displayLabels.getOrNull(selectCommand) ?: "",
+    ).let { if (it.isEmpty()) "" else "-$it" }
     for (i in uris.indices) {
         val uri = uris[i]
         inputFileName = UriUntils.getFileName(uri, this)?.replaceFirst("\\.[^.]+$", "") ?: ""
@@ -176,6 +183,8 @@ internal fun MainActivity.handleSelectedImages(uris: ArrayList<Uri>?) {
             1 -> inputFileName = String.format("%s_%d", inputFileName, i)
             2 -> inputFileName = String.format("%s_%d", time, i)
             3 -> inputFileName = time + "_" + inputFileName
+            4 -> inputFileName += algoSuffix
+            5 -> inputFileName += algoSuffix + "-" + time
         }
         var inputFilePath = String.format("%s/input.png/%s.png", dir, inputFileName)
         var j = 0
@@ -186,8 +195,11 @@ internal fun MainActivity.handleSelectedImages(uris: ArrayList<Uri>?) {
         whiteFileFromUri(uri, inputFilePath)
     }
     val inputFileSize = inputFile?.listFiles()?.size ?: 0
+    // 逐张写入后统一刷新: 全部写入失败时也不会残留上一次的"已选图"状态
+    refreshHasInput()
     log = String.format(getString(R.string.input_file_size), inputFileSize)
 }
+
 
 internal fun MainActivity.shareImage(path: String) {
     val shareIntent = Intent()
@@ -468,6 +480,8 @@ internal fun MainActivity.saveInputImage(inputStream: InputStream, path: String)
         e.printStackTrace()
     }
     updateImage(dir + "/input.png", getString(R.string.lr), false, true)
+    // 导入成功(含 GIF 拆帧为 input.png/ 目录): 刷新"已选图"状态, 主页"运行"按钮随之可用
+    refreshHasInput()
     return true
 }
 

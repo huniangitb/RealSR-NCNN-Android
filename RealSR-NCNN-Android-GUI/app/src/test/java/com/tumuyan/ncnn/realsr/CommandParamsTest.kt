@@ -80,4 +80,56 @@ class CommandParamsTest {
         assertFalse("Vulkan must not inject -T: $vulkan", Regex("\\s-T(\\s|$)").containsMatchIn(vulkan))
         assertTrue("probe flags must survive on Vulkan: $vulkan", vulkan.contains(" -a -A 0"))
     }
+
+    /** 多图导出附加算法名: models-<名>/ 约定取 <名>; 无约定取模型文件名; 中文名保留。 */
+    @Test
+    fun algorithmNameFromModelPath() {
+        assertEquals(
+            "Real-ESRGAN-anime",
+            CommandParams.algorithmNameOf(
+                "./mnnsr-ncnn -i input.png -o output.png -m models-Real-ESRGAN-anime/x4.mnn -s 2", "lbl",
+            ),
+        )
+        assertEquals(
+            "Real-ESRGAN",
+            CommandParams.algorithmNameOf(
+                "./mnnsr-ncnn -i input.png -o output.png -m models-Real-ESRGAN/x4.mnn -s 4", "lbl",
+            ),
+        )
+        assertEquals(
+            "upconv_7_photo",
+            CommandParams.algorithmNameOf(
+                "./mnnsr-ncnn -i input.png -o output.png " +
+                    "-m /sdcard/10086/models-upconv_7_photo/upconv_7_anime_style_art_rgb-x2.mnn", "lbl",
+            ),
+        )
+        assertEquals(
+            "foo",
+            CommandParams.algorithmNameOf("./mnnsr-ncnn -i input.png -o output.png -m foo.mnn", "lbl"),
+        )
+        assertEquals(
+            "中文模型",
+            CommandParams.algorithmNameOf("./mnnsr-ncnn -i input.png -o output.png -m models-中文模型/x4.mnn", "lbl"),
+        )
+    }
+
+    /** 非模型路径的 -m(方法名)/无 -m 的命令回落到类名; 标签里的非法字符被替换。 */
+    @Test
+    fun algorithmNameFallsBackAndSanitizes() {
+        // -m nearest 是插值方法名而不是模型路径: 用类名而不是裸的 "nearest"
+        assertEquals(
+            "Classical-nearest",
+            CommandParams.algorithmNameOf("./resize-ncnn -i input.png -o output.png -m nearest -s 4", "lbl"),
+        )
+        assertEquals(
+            "Anime4k-ACNet",
+            CommandParams.algorithmNameOf("./Anime4k -i input.png -o output.png -m ACNet", "lbl"),
+        )
+        assertEquals(
+            "Magick",
+            CommandParams.algorithmNameOf("./magick input.png -resize 50% output.png", "lbl"),
+        )
+        // 自定义命令: 类名与模型都取不到 -> 用标签, 空格与斜杠替换为下划线
+        assertEquals("my_model_v2", CommandParams.algorithmNameOf("./custom-tool -i input.png", "my model/v2"))
+    }
 }

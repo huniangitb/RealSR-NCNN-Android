@@ -58,6 +58,22 @@ class MainActivity : ComponentActivity() {
     internal var previewFullscreen by mutableStateOf(false)
     internal var imagePath by mutableStateOf<String?>(null)
     internal var showImagePreview by mutableStateOf(false)
+    /**
+     * 是否已选输入图片(单图 = input.png 文件, 多图 = input.png/ 目录内有图)。
+     * inputFile 是普通 var(非 Compose 状态), 故用这个显式状态驱动"运行"按钮的可用性;
+     * 由 [refreshHasInput] 在选图/共享导入成功后刷新。
+     */
+    internal var hasInput by mutableStateOf(false)
+
+    /** 按 inputFile 的实际形态(文件/目录)刷新 [hasInput] */
+    internal fun refreshHasInput() {
+        val f = inputFile
+        hasInput = when {
+            f == null -> false
+            f.isDirectory -> (f.listFiles()?.size ?: 0) > 0
+            else -> f.isFile
+        }
+    }
 
     internal val galleryPath = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM)
         .toString() + File.separator + "RealSR"
@@ -97,7 +113,6 @@ class MainActivity : ComponentActivity() {
     // 自动择优的显存余量档(透传 -A): -1=自适应(默认)/0=不扣/1=扣1档/2=扣2档
     internal var mnnAutoTileMargin = -1
     internal var keepScreen = false
-    internal var useMultFiles = false
     internal var prePng = true
     internal var preFrame = true
     internal var autoSave = false
@@ -181,7 +196,6 @@ class MainActivity : ComponentActivity() {
         maxTileSize = sp.getInt("maxTileSize", 256)
         decensor = sp.getBoolean("decensor", false)
         keepScreen = sp.getBoolean("keepScreen", false)
-        useMultFiles = sp.getBoolean("useMultFiles", false)
         prePng = sp.getBoolean("PrePng", true)
         preFrame = sp.getBoolean("PreFrame", true)
         useCPU = sp.getBoolean("useCPU", false)
@@ -245,6 +259,12 @@ class MainActivity : ComponentActivity() {
 
     /** 执行 More 菜单中的命令(兼容 runFakeCommand 伪命令) */
     internal fun runMenuCommand(q: String) {
+        // 命令串里带 input.png 的都是"需要输入图片"的处理命令, 未选图时直接拒绝;
+        // 基准测试(自带 img/PM5544.jpeg)/重置缓存/查看图片不受影响
+        if (!hasInput && q.contains("input.png")) {
+            showSnackbar(getString(R.string.select_image_first))
+            return
+        }
         if (!runFakeCommand(q)) {
             stopCommand()
             // 重置缓存是独立命令, 不拼接保存输出命令(saveOutputCmd 按输出格式生成
@@ -303,6 +323,16 @@ class MainActivity : ComponentActivity() {
 
     internal fun extractModelName(cmd: String): String = CommandParams.extractModelName(cmd)
 
+    /**
+     * 切换当前命令(模型/倍率/参数三维组合的索引): 内存状态与 SharedPreferences 一起更新,
+     * 下次启动自动保持上次选择。主页三个下拉与设置页"默认命令"都走这里, 避免两处状态漂移
+     * (设置页改完切回主页时主页下拉能立即同步)。
+     */
+    internal fun applySelectCommand(index: Int) {
+        selectCommand = index
+        getSharedPreferences("config", MODE_PRIVATE).edit().putInt("selectCommand", index).apply()
+    }
+
     /** 当前界面状态对应的 mnnsr 注入参数(后端/切块/加载优化/去马赛克/调优档位) */
     internal fun mnnsrOptions() = CommandParams.MnnsrOptions(
         mnnBackend = mnnBackend,
@@ -348,38 +378,20 @@ class MainActivity : ComponentActivity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (resultCode == RESULT_OK && data != null) {
             val url = data.data
-            if (requestCode == SELECT_IMAGE && url != null) {
-                // 选择新图片时清理旧预览/处理状态, 避免上一张的结果残留
-                shareEnabled = false
-                showImagePreview = false
-                imagePath = null
-                previewFullscreen = false
-                deleteFile(inputFile)
-                inputFileName = UriUntils.getFileName(url, this)?.replaceFirst("\\.[^.]+$", "") ?: ""
-                Log.i("input file name", inputFileName)
-                try {
-                    val inputStream = contentResolver.openInputStream(url)
-                    if (inputStream != null) {
-                        saveInputImage(inputStream, "")
-                    } else {
-                        showSnackbar("input == null")
-                    }
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                    return
+            if (requestCode == SELECT_MULTI_IMAGE) {
+                // 多选选择器只选 1 张时系统只回 data(无 clipData): 两种形态都收,
+                // 统一交给 handleSelectedImages(内部按 1 张/多张分流)
+                val imageUris = ArrayList<Uri>()
+                data.clipData?.let { clip ->
+                    for (i in 0 until clip.itemCount) imageUris.add(clip.getItemAt(i).uri)
                 }
-            } else if (requestCode == SELECT_MULTI_IMAGE) {
-                val clipData = data.clipData
-                if (clipData != null) {
+                if (imageUris.isEmpty() && url != null) imageUris.add(url)
+                if (imageUris.isNotEmpty()) {
                     // 选择新图片时清理旧预览/处理状态
                     shareEnabled = false
                     showImagePreview = false
                     imagePath = null
                     previewFullscreen = false
-                    val imageUris = ArrayList<Uri>()
-                    for (i in 0 until clipData.itemCount) {
-                        imageUris.add(clipData.getItemAt(i).uri)
-                    }
                     handleSelectedImages(imageUris)
                 }
             }
@@ -732,7 +744,6 @@ class MainActivity : ComponentActivity() {
     }
 
     companion object {
-        internal const val SELECT_IMAGE = 1
         internal const val SELECT_MULTI_IMAGE = 2
         private const val MY_PERMISSIONS_REQUEST = 100
         private val BENCH_MARK_COMMANDS = arrayOf(

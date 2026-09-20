@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">RealSR放大图片</string>
+    <string name="app_name">RealSR放大图片 Fork</string>
     <string name="default_log">
         \n这是一个兼具人工智能和传统插值算法的图片放大的应用。
         \n\n最初使用了Real ESRGAN和RealSR NCNN的成果实现安卓本地超分，后来又添加了SRMD NCNN和Real CUGAN NCNN，再往后又加入了传统插值缩放算法nearest/bilinear/bicubic和sinc类型插值算法avir/avir-lancir，最后更是直接加入了强大的图标处理工具ImageMagick以及Anime4kCPP，逐步成为一个算法完善的图片放大的工具。
@@ -66,6 +66,7 @@
         </string>
     <string name="input_command">输入shell命令,如 ./mnnsr-ncnn -i input.png -o output.png -m models-Real-ESRGAN/x4.mnn</string>
     <string name="open">选图</string>
+    <string name="select_image_first">请先选择图片</string>
     <string name="save">保存</string>
     <string name="run">运行</string>
     <string name="setting">设置</string>
@@ -76,7 +77,7 @@
     <string name="decensor">去马赛克</string>
     <string name="off">关闭</string>
     <string name="mnn_settings">MNN</string>
-    <string name="max_tile_size">最大切块大小(128-512)</string>
+    <string name="max_tile_size">最大切块大小</string>
     <string name="default_command">输入框中的预设命令</string>
     <string name="save_setting">保存设置</string>
 
@@ -97,7 +98,6 @@
     <string name="custom_command">自定义命令</string>
     <string name="use_cpu">优先CPU推理(更慢但更稳定)</string>
     <string name="save_format">导出时使用的格式</string>
-    <string name="dir_output_format">多图输出格式</string>
     <string name="general">通用</string>
     <string name="output_not_exits">错误：没有待导出的文件</string>
     <string name="image_not_exists">图片不存在</string>
@@ -120,7 +120,6 @@
     <string name="auto_save">处理结束后自动导出到相册</string>
     <string name="save_name">导出单图使用的文件名</string>
     <string name="save_name2">导出多图使用的文件名</string>
-    <string name="save_name3">处理目录使用的目录名</string>
     <string name="save_path">导出图片的路径</string>
     <string name="download_models">下载模型</string>
     <string name="start">开始</string>
@@ -142,9 +141,8 @@
     <string name="menu_reset_cache">重置缓存</string>
     <string name="preprocess_frames">预处理动图（只支持处理单个gif）</string>
     <string name="not_support_animation">不支持动画</string>
-    <string name="choose_mult_files">一次选择多张图片(自动保存到相册)</string>
-    <string name="mnn_backend">MNN后端(CPU=0,CL=3,VK=7)</string>
-    <string name="mnn_load_opt">切块预加载(减少预处理耗时)</string>
+    <string name="mnn_backend">MNN 后端</string>
+    <string name="mnn_load_opt">切块预加载</string>
     <string name="show_final_command">使用列表中的模型时，在命令输入框内显示最终调用的命令</string>
     <string name="label_editor_title">模型备注</string>
     <string name="label_editor_desc">自定义命令列表的显示名称</string>
@@ -192,12 +190,8 @@
         <item>原文件名-序号</item>
         <item>选择文件时间-序号</item>
         <item>选择文件时间-原文件名</item>
-    </string-array>
-    <string-array name="name3">
-        <item>原目录名</item>
-        <item>原目录名-算法</item>
-        <item>原目录名-算法-时间</item>
-        <item>原目录名-时间</item>
+        <item>原文件名-算法</item>
+        <item>原文件名-算法-时间</item>
     </string-array>
     <string-array name="oriental_item">
         <item>默认</item>
@@ -220,33 +214,6 @@
         <item>tiff</item>
     </string-array>
 
-    <!-- 目录批处理页面 -->
-    <string name="dir_process_title">处理目录</string>
-    <string name="dir_input_label">输入目录：</string>
-    <string name="dir_output_label">输出目录：</string>
-    <string name="dir_model_label">选择模型：</string>
-    <string name="dir_select_btn">浏览</string>
-    <string name="dir_start_btn">开始批量处理</string>
-    <string name="dir_stop_btn">停止</string>
-    <string name="dir_no_selected">未选择目录</string>
-    <string name="dir_file_count">发现 %d 张图片</string>
-    <string name="dir_select_input_prompt">选择包含图片的输入目录</string>
-    <string name="dir_select_output_prompt">选择处理后图片的输出目录</string>
-    <string name="dir_service_error">服务未连接，请重试</string>
-    <string name="dir_model_error">无效的模型选择</string>
-    <string name="dir_log_hint">日志将显示在这里…</string>
-    <string name="dir_log_starting">正在处理目录：%s</string>
-    <string name="dir_log_output_to">输出目录：%s</string>
-    <string name="dir_log_complete">批量处理完成！</string>
-    <string name="dir_no_supported_commands">没有支持目录批量处理的命令，请使用主界面的单图或多图处理功能。</string>
-    <string name="dir_input_path_error">无法获取输入目录路径，请选择有效目录</string>
-    <string name="dir_input_invalid">输入路径不是有效的目录</string>
-    <string name="dir_output_path_error">请指定输出目录</string>
-    <string name="dir_input_hint">输入目录路径或使用浏览按钮选择</string>
-    <string name="dir_output_hint">输出目录路径或使用浏览按钮选择</string>
-    <string name="dir_auto_output_label">自动</string>
-    <string name="dir_auto_output_format">自动（%1$s）</string>
-    <string name="dir_menu_entry">目录批处理</string>
     <string name="notification_processing">正在处理...</string>
     <string name="notification_fail">失败</string>
     <string name="notification_channel_progress">处理进度</string>
@@ -265,7 +232,7 @@
     <string name="hide_anime4k">隐藏 Anime4K</string>
     <string name="command_warn">⚠️在此处输入的命令将直接以 shell 权限执行，请确保您了解命令的含义。您需要为自己的操作承担全部责任。</string>
     <string name="thread_count">线程数</string>
-    <string name="dir_output_format_title">目录输出格式</string>
+    <string name="multi_output_format">多图输出格式</string>
     <string name="notify">通知方式</string>
     <string name="about_add_model_title">如何添加新模型</string>
     <string name="about_add_model_body">1. 在手机上创建文件夹, 如 /sdcard/models/, 把模型文件夹放入其中。\n2. 模型文件夹以 "models-" 开头命名, 文件名中需包含倍率, 如 models-Real-4x-UltraSharp、models-MNN/xxx-x4.mnn(倍率形式 x2/x3/x4 或 up2x/up3x 均可)。\n3. 进入设置 → 在"自定义模型路径"中填入该文件夹路径并保存。\n4. 返回主页, 新模型会自动出现在模型列表中。</string>

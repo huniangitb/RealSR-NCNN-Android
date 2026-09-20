@@ -1,6 +1,9 @@
+@file:OptIn(ExperimentalScrollBarApi::class)
+
 package com.tumuyan.ncnn.realsr
 
 import android.app.Activity
+import androidx.activity.compose.BackHandler
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.PointF
@@ -8,6 +11,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -22,9 +26,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.ClickableText
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -69,7 +71,6 @@ import top.yukonga.miuix.kmp.basic.SnackbarHost
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.extended.Close
-import top.yukonga.miuix.kmp.icon.extended.Folder
 import top.yukonga.miuix.kmp.icon.extended.Home
 import top.yukonga.miuix.kmp.icon.extended.Info
 import top.yukonga.miuix.kmp.icon.extended.Settings
@@ -79,29 +80,39 @@ import top.yukonga.miuix.kmp.basic.TopAppBar
 import top.yukonga.miuix.kmp.utils.overScrollVertical
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalWindowInfo
 import top.yukonga.miuix.kmp.basic.NavigationRail
 import top.yukonga.miuix.kmp.basic.NavigationRailItem
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.runtime.rememberCoroutineScope
 import kotlinx.coroutines.launch
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
+import top.yukonga.miuix.kmp.basic.NavigationRailValue
+import top.yukonga.miuix.kmp.basic.rememberNavigationRailState
+import top.yukonga.miuix.kmp.basic.ScrollBehavior
+import top.yukonga.miuix.kmp.basic.VerticalScrollBar
+import top.yukonga.miuix.kmp.basic.rememberScrollBarAdapter
+import top.yukonga.miuix.kmp.interfaces.ExperimentalScrollBarApi
 import java.io.File
 
 @Composable
 internal fun MainActivity.MainScreen() {
-    val pagerState = rememberPagerState(pageCount = { 4 })
+    val pagerState = rememberPagerState(pageCount = { 3 })
     val coroutineScope = rememberCoroutineScope()
-    val view = LocalView.current
-    // 宽屏(pad/折叠屏展开/大屏横屏): 侧边 NavigationRail + 内容限宽居中; 窄屏: 底部导航栏。
-    // 阈值与 miuix demo 一致(>=840dp, 或 >=600dp 且纵横比 <1.2)
-    val windowInfo = LocalWindowInfo.current
-    val isWideScreen = with(LocalDensity.current) {
-        val widthDp = windowInfo.containerSize.width.toDp()
-        widthDp >= 840.dp || (widthDp >= 600.dp &&
-            windowInfo.containerSize.height.toFloat() / windowInfo.containerSize.width.toFloat() < 1.2f)
+    // 返回键: 全屏预览优先退出全屏; 否则停在非首页时先回主页(对应 miuix demo 的 MainScreenBackHandler),
+    // 避免在"设置/关于"页按返回直接退出应用。
+    BackHandler(enabled = previewFullscreen || pagerState.currentPage != 0) {
+        if (previewFullscreen) {
+            previewFullscreen = false
+        } else {
+            coroutineScope.launch { pagerState.animateScrollToPage(0) }
+        }
     }
+    val view = LocalView.current
     // 全屏时隐藏系统栏(类似视频全屏), 退出时恢复
     DisposableEffect(previewFullscreen) {
         val window = (view.context as Activity).window
@@ -117,74 +128,90 @@ internal fun MainActivity.MainScreen() {
         }
     }
     Box(modifier = Modifier.fillMaxSize()) {
-        Scaffold(
-        snackbarHost = { SnackbarHost(snackbarHostState) },
-        // 外层不再叠加系统栏 padding,由各页面内的 SmallTopAppBar 自行处理状态栏
-        contentWindowInsets = WindowInsets(0, 0, 0, 0),
-        bottomBar = {
-            if (!isWideScreen) NavigationBar {
-                NavigationBarItem(
-                    selected = pagerState.targetPage == 0,
-                    onClick = { coroutineScope.launch { pagerState.animateScrollToPage(0) } },
-                    icon = MiuixIcons.Home,
-                    label = getString(R.string.nav_home),
-                )
-                NavigationBarItem(
-                    selected = pagerState.targetPage == 1,
-                    onClick = { coroutineScope.launch { pagerState.animateScrollToPage(1) } },
-                    icon = MiuixIcons.Folder,
-                    label = getString(R.string.dir_menu_entry),
-                )
-                NavigationBarItem(
-                    selected = pagerState.targetPage == 2,
-                    onClick = { coroutineScope.launch { pagerState.animateScrollToPage(2) } },
-                    icon = MiuixIcons.Settings,
-                    label = getString(R.string.setting),
-                )
-                NavigationBarItem(
-                    selected = pagerState.targetPage == 3,
-                    onClick = { coroutineScope.launch { pagerState.animateScrollToPage(3) } },
-                    icon = MiuixIcons.Info,
-                    label = getString(R.string.nav_about),
-                )
-            }
-        },
-    ) { padding ->
-        Row(
-            modifier = Modifier
-                .fillMaxSize()
-                .imePadding(),
-        ) {
-            if (isWideScreen) {
-                NavigationRail {
-                    NavigationRailItem(selected = pagerState.targetPage == 0, onClick = { coroutineScope.launch { pagerState.animateScrollToPage(0) } }, icon = MiuixIcons.Home, label = getString(R.string.nav_home))
-                    NavigationRailItem(selected = pagerState.targetPage == 1, onClick = { coroutineScope.launch { pagerState.animateScrollToPage(1) } }, icon = MiuixIcons.Folder, label = getString(R.string.dir_menu_entry))
-                    NavigationRailItem(selected = pagerState.targetPage == 2, onClick = { coroutineScope.launch { pagerState.animateScrollToPage(2) } }, icon = MiuixIcons.Settings, label = getString(R.string.setting))
-                    NavigationRailItem(selected = pagerState.targetPage == 3, onClick = { coroutineScope.launch { pagerState.animateScrollToPage(3) } }, icon = MiuixIcons.Info, label = getString(R.string.nav_about))
+        // 宽屏(pad/折叠屏展开/大屏横屏)判定: 侧边 NavigationRail; 窄屏: 底部导航栏。
+        // **用 BoxWithConstraints 的真实测量约束, 而不是 LocalWindowInfo.containerSize**:
+        // 实测 OPPO Pad 的"小窗"会 resize 窗口却不派发 configuration 变更, 而 WindowInfo 只在
+        // 配置变更时更新, 于是它永远停在旧尺寸 —— 小窗→全屏后仍按手机布局, 只能重启应用恢复。
+        // 约束来自每次测量, 窗口一变(哪怕没有配置变更)就跟着变。
+        // 阈值与 miuix demo 一致(>=840dp, 或 >=600dp 且纵横比 <1.2)
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            // 容器尺寸只在这里读一次: BoxWithConstraintsScope 的 maxWidth/maxHeight 在嵌套
+            // lambda(Scaffold 的 content/bottomBar)里不能隐式访问, 故取出成普通局部变量
+            val containerWidth = maxWidth
+            val containerHeight = maxHeight
+            val isWideScreen = containerWidth >= 840.dp ||
+                (containerWidth >= 600.dp && containerHeight / containerWidth < 1.2f)
+            // 侧栏展开阈值与 demo 的 shouldExpandNavigationRail 一致(宽度 >= 1200dp)
+            val expandRail = containerWidth >= 1200.dp
+            Scaffold(
+            snackbarHost = { SnackbarHost(snackbarHostState) },
+            // 外层不再叠加系统栏 padding,由各页面内的 SmallTopAppBar 自行处理状态栏
+            contentWindowInsets = WindowInsets(0, 0, 0, 0),
+            bottomBar = {
+                if (!isWideScreen) NavigationBar {
+                    NavigationBarItem(
+                        selected = pagerState.targetPage == 0,
+                        onClick = { coroutineScope.launch { pagerState.animateScrollToPage(0) } },
+                        icon = MiuixIcons.Home,
+                        label = getString(R.string.nav_home),
+                    )
+                    NavigationBarItem(
+                        selected = pagerState.targetPage == 1,
+                        onClick = { coroutineScope.launch { pagerState.animateScrollToPage(1) } },
+                        icon = MiuixIcons.Settings,
+                        label = getString(R.string.setting),
+                    )
+                    NavigationBarItem(
+                        selected = pagerState.targetPage == 2,
+                        onClick = { coroutineScope.launch { pagerState.animateScrollToPage(2) } },
+                        icon = MiuixIcons.Info,
+                        label = getString(R.string.nav_about),
+                    )
                 }
-            }
-            // Tab 容器: HorizontalPager(与 miuix demo 一致) — 连续滑动过渡,
-            // 且 pager 按页裁剪, 修复切换时页面大标题横穿 NavigationRail 的问题
-            Box(
+            },
+        ) { padding ->
+            Row(
                 modifier = Modifier
-                    .weight(1f)
-                    .then(if (isWideScreen) Modifier.navigationBarsPadding() else Modifier)
-                    .padding(padding),
+                    .fillMaxSize()
+                    .imePadding(),
             ) {
-                HorizontalPager(
-                    state = pagerState,
-                    verticalAlignment = Alignment.Top,
-                    modifier = Modifier.fillMaxSize(),
-                ) { page ->
-                    when (page) {
-                        0 -> HomeContent()
-                        1 -> DirProcessContent()
-                        2 -> SettingsContent()
-                        else -> AboutContent()
+                if (isWideScreen) {
+                    // miuix 的经典 rail(state=null)选中与未选中样式完全一致(同色同字重), 看不出当前页;
+                    // 传入 state 进入可展开模式后, 选中项才绘制高亮胶囊(miuix demo 的做法)。
+                    val railState = rememberNavigationRailState(
+                        initialValue = if (expandRail) NavigationRailValue.Expanded else NavigationRailValue.Collapsed,
+                    )
+                    LaunchedEffect(expandRail) {
+                        if (expandRail) railState.expand() else railState.collapse()
+                    }
+                    NavigationRail(state = railState) {
+                        NavigationRailItem(selected = pagerState.targetPage == 0, onClick = { coroutineScope.launch { pagerState.animateScrollToPage(0) } }, icon = MiuixIcons.Home, label = getString(R.string.nav_home))
+                        NavigationRailItem(selected = pagerState.targetPage == 1, onClick = { coroutineScope.launch { pagerState.animateScrollToPage(1) } }, icon = MiuixIcons.Settings, label = getString(R.string.setting))
+                        NavigationRailItem(selected = pagerState.targetPage == 2, onClick = { coroutineScope.launch { pagerState.animateScrollToPage(2) } }, icon = MiuixIcons.Info, label = getString(R.string.nav_about))
+                    }
+                }
+                // Tab 容器: HorizontalPager(与 miuix demo 一致) — 连续滑动过渡,
+                // 且 pager 按页裁剪, 修复切换时页面大标题横穿 NavigationRail 的问题
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .then(if (isWideScreen) Modifier.navigationBarsPadding() else Modifier)
+                        .padding(padding),
+                ) {
+                    HorizontalPager(
+                        state = pagerState,
+                        verticalAlignment = Alignment.Top,
+                        modifier = Modifier.fillMaxSize(),
+                    ) { page ->
+                        when (page) {
+                            0 -> HomeContent(isWideScreen)
+                            1 -> SettingsContent(isWideScreen)
+                            else -> AboutContent(isWideScreen)
+                        }
                     }
                 }
             }
-        }
+            }
         }
         // 全屏预览覆盖层(类似视频全屏:覆盖整个窗口)
         if (previewFullscreen) {
@@ -405,90 +432,139 @@ private fun MainActivity.FullscreenPreviewOverlay() {
     }
 }
 
+/**
+ * 标题栏按屏宽自适应(取自 miuix demo 的 AdaptiveTopAppBar): 宽屏用紧凑的 SmallTopAppBar,
+ * 省掉大标题栏那约 40dp; 窄屏保留大标题 TopAppBar。
+ * 注: 本应用外层 Scaffold 不消费系统栏 inset(见 MainScreen 的 contentWindowInsets),
+ * 故这里保留 defaultWindowInsetsPadding(默认 true) 由标题栏自己处理状态栏;
+ * demo 宽屏传 false 是因为它的 Scaffold 已经把顶部 inset 通过 padding 交给页面了。
+ */
 @Composable
-private fun MainActivity.AboutContent() {
+internal fun AdaptiveTopAppBar(
+    title: String,
+    isWideScreen: Boolean,
+    scrollBehavior: ScrollBehavior,
+    subtitle: String = "",
+    actions: @Composable RowScope.() -> Unit = {},
+) {
+    if (isWideScreen) {
+        SmallTopAppBar(
+            title = title,
+            subtitle = subtitle,
+            scrollBehavior = scrollBehavior,
+            actions = actions,
+        )
+    } else {
+        TopAppBar(
+            title = title,
+            subtitle = subtitle,
+            scrollBehavior = scrollBehavior,
+            actions = actions,
+        )
+    }
+}
+
+@Composable
+private fun MainActivity.AboutContent(isWideScreen: Boolean) {
+    val topAppBarScrollBehavior = MiuixScrollBehavior()
+    val listState = rememberLazyListState()
     Column(
         modifier = Modifier
             .fillMaxSize(),
     ) {
-        val topAppBarScrollBehavior = MiuixScrollBehavior()
-        TopAppBar(
+        AdaptiveTopAppBar(
             title = getString(R.string.app_name),
             subtitle = "v" + BuildConfig.VERSION_NAME,
+            isWideScreen = isWideScreen,
             scrollBehavior = topAppBarScrollBehavior,
         )
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(1f)
-                .overScrollVertical()
-                .nestedScroll(topAppBarScrollBehavior.nestedScrollConnection)
-                .verticalScroll(rememberScrollState()),
+                .weight(1f),
         ) {
-            Card(
+            LazyColumn(
+                state = listState,
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                    .fillMaxSize()
+                    .overScrollVertical()
+                    .nestedScroll(topAppBarScrollBehavior.nestedScrollConnection),
+                contentPadding = PaddingValues(bottom = 16.dp),
             ) {
-                val linkColor = MiuixTheme.colorScheme.primary
-                val uriHandler = LocalUriHandler.current
-                val annotated = buildAnnotatedString {
-                    val text = getString(R.string.default_log)
-                    val urlRegex = Regex("""https?://[^\s<>"']+""")
-                    var last = 0
-                    for (m in urlRegex.findAll(text)) {
-                        append(text.substring(last, m.range.first))
-                        val url = m.value
-                        pushStringAnnotation("URL", url)
-                        withStyle(
-                            SpanStyle(
-                                color = linkColor,
-                                textDecoration = TextDecoration.Underline,
+                item(key = "log") {
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        val linkColor = MiuixTheme.colorScheme.primary
+                        val uriHandler = LocalUriHandler.current
+                        val annotated = buildAnnotatedString {
+                            val text = getString(R.string.default_log)
+                            val urlRegex = Regex("""https?://[^\s<>"']+""")
+                            var last = 0
+                            for (m in urlRegex.findAll(text)) {
+                                append(text.substring(last, m.range.first))
+                                val url = m.value
+                                pushStringAnnotation("URL", url)
+                                withStyle(
+                                    SpanStyle(
+                                        color = linkColor,
+                                        textDecoration = TextDecoration.Underline,
+                                    ),
+                                ) { append(url) }
+                                pop()
+                                last = m.range.last + 1
+                            }
+                            append(text.substring(last))
+                        }
+                        ClickableText(
+                            text = annotated,
+                            onClick = { offset ->
+                                annotated.getStringAnnotations("URL", offset, offset)
+                                    .firstOrNull()
+                                    ?.let { uriHandler.openUri(it.item) }
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            style = MiuixTheme.textStyles.button.copy(
+                                color = MiuixTheme.colorScheme.onSurfaceVariantActions,
                             ),
-                        ) { append(url) }
-                        pop()
-                        last = m.range.last + 1
+                        )
                     }
-                    append(text.substring(last))
                 }
-                ClickableText(
-                    text = annotated,
-                    onClick = { offset ->
-                        annotated.getStringAnnotations("URL", offset, offset)
-                            .firstOrNull()
-                            ?.let { uriHandler.openUri(it.item) }
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(12.dp),
-                    style = MiuixTheme.textStyles.button.copy(
-                        color = MiuixTheme.colorScheme.onSurfaceVariantActions,
-                    ),
-                )
+                // 添加新模型方法说明
+                item(key = "addModel") {
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                        ) {
+                            Text(
+                                text = getString(R.string.about_add_model_title),
+                                style = MiuixTheme.textStyles.title3,
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = getString(R.string.about_add_model_body),
+                                style = MiuixTheme.textStyles.body2.copy(
+                                    color = MiuixTheme.colorScheme.onSurfaceVariantActions,
+                                ),
+                            )
+                        }
+                    }
+                }
             }
-            Spacer(modifier = Modifier.height(16.dp))
-            // 添加新模型方法说明
-            Card(
+            VerticalScrollBar(
+                adapter = rememberScrollBarAdapter(listState),
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-            ) {
-                Column(
-                    modifier = Modifier.padding(12.dp),
-                ) {
-                    Text(
-                        text = getString(R.string.about_add_model_title),
-                        style = MiuixTheme.textStyles.title3,
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        text = getString(R.string.about_add_model_body),
-                        style = MiuixTheme.textStyles.body2.copy(
-                            color = MiuixTheme.colorScheme.onSurfaceVariantActions,
-                        ),
-                    )
-                }
-            }
+                    .align(Alignment.CenterEnd)
+                    .fillMaxHeight(),
+            )
         }
     }
 }
