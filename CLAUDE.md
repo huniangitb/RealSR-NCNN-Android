@@ -1,6 +1,6 @@
 # RealSR-NCNN-Android 项目备忘
 
-## MNNSR 当前状态:自底向上探测(回退即停,判据设备自适应)+ 动态切块(吞吐感知形状选择 + 大小块混排,缓存 v5,自校正只取最优值)+ GUI -A 已验收并提交;缩小插值 -I 与 gpu= 剖面已落地;GUI 主页选图统一多选、目录批处理页已移除(2026-09-20)
+## MNNSR 当前状态:自底向上探测(回退即停,判据设备自适应)+ 动态切块(吞吐感知形状选择 + 大小块混排,缓存 v5,自校正只取最优值)+ GUI -A 已验收并提交;缩小插值 -I 与 gpu= 剖面已落地;GUI 主页选图统一多选、目录批处理页已移除;原生 x2 Real-ESRGAN 已入库并端到端验收(2026-09-20)
 
 ### 提交与分支
 - 工作区(feat/mnn-backend):`59b7f93` 稀疏探测/水位回传/Vulkan maxAlloc 余量 → `842767f` v4 切块缓存按当前 -A 现算 → `a26bf46` GUI -A 透传 + 单元测试 → `f2c09d6` 自底向上探测 + OpenCL 回退即停 → 判据设备自适应(基准档位)+ 回传文件落盘目录修复。
@@ -424,10 +424,63 @@
   adb 触发不了 OPPO 小窗:`am task resize` 对 fullscreen task 是 no-op(退出码 0 但 bounds 不变)、
   `am start --windowingMode 5` 被忽略(singleTop 且已在栈顶)、最近任务卡的 ⋮ 坐标点不到。
 
+### 原生 x2 Real-ESRGAN 入库 + 其他倍率档位盘点(2026-09-20)
+- 起因:用户指出"esrgan 没有 x2 放大倍率",并要求同时搜索其他模型有没有其他倍率档位。
+- 现状盘点:入库的 ESRGAN 系里只有 v2-anime(x2+x4)与 SourceBook(x2)有原生小倍率;
+  `models-Real-ESRGAN`(RealESRGAN_x4plus)只有 x4 —— 它的 x2 此前是 `-s 2` 由 x4 模型
+  **降采样**得到(`real-esrgan-x2(downsample)`),并不是原生 x2 模型。官方也只有 x2plus 一个
+  非 x4 权重,故 Nomos8kSC / MoeSR / animevideov3 的 x2 仍只能靠降采样,无法补原生。
+- 修复:补入官方 `RealESRGAN_x2plus.pth`(67,061,725B,sha256 `49fafd45…`,与 OpenModelDB
+  `2x-realesrgan-x2plus` 记录逐字节一致)→ `models-Real-ESRGAN/x2.mnn`(33,583,912B);
+  COMMAND_0 第 2 条 `x4.mnn -s 2` → `x2.mnn -s 2`,style_array 第 2 条
+  `real-esrgan-x2(downsample)` → `real-esrgan-x2`。x3 无原生模型,继续由 x4 降采样(不变)。
+  默认 `selectCommand=2` 因此从"x4 降采样到 x2"变成"原生 x2":名义倍率不变、画质更好。
+- 转换:本地工具链 `/home/bdy/mnn-convert/convert.py` + `/home/bdy/mnn-venv`(mnnconvert 3.6.1),
+  参数与 Space 一致:**ONNX dynamic axes + MNN convert `--fp16`**(fp16 只减体积)。产物
+  `RRDBNet scale=x2 channel=3`,opset 18。
+- 正确性验证:
+  - 数值(本机 Python MNN 3.6.1 vs PyTorch/spandrel 原模型,同一 256² 随机输入):输出
+    1×3×512×512(恰好 2×),**PSNR 59.84 dB、maxdiff 0.0023**(fp16 量化量级)→ 转换忠实。
+  - 真机(64a4bad0,mnnsr-min):`in512.png -s 2` → 1024×1024、零 8×8 黑块、std 70.6
+    (输入 71.5);与"x4 降采样到 2"的输出 mean|diff| = 17.6 → 确是另一个模型。
+  - 往返保真(256→512 与原 512 比):x2plus PSNR 17.4dB/锐度 601,x4 降采样 18.2dB/锐度 1725。
+    x2plus 偏"软"是模型性格(保真向、少锐化),非转换问题——数值一致性已单独证实。
+- 端到端真机验收(64a4bad0,`assembleRelease` → `install -r` 覆盖安装,设备 base.apk md5 与本地一致):
+  - 资源/dex:APK 内 `style_array` size=54 且 [2]=`real-esrgan-x2`;dex 内出现
+    `... -m models-Real-ESRGAN/x2.mnn -s 2 -P 10`。
+  - 资产释放:`AssetsCopyer` 对**不存在**的文件无条件拷贝(`writeFile` 只在 `file.exists()`
+    且 skipExistFile 时跳过),故升级也能拿到新模型——实测 app cache 下
+    `models-Real-ESRGAN/x2.mnn` 已生成且 md5 与构建内资产一致(`57784c13…`),x4.mnn 因已存在被跳过。
+  - UI(`uiautomator dump`,本次文本可见):主页显示 `当前选择模型 real-esrgan` / `放大倍率 x2`,
+    **没有"其他参数"下拉** → x2 是原生档而非 `(downsample)`;导入 512² 图后"运行"转为可用。
+  - 真跑(点"运行",见下 tap 技巧):日志
+    `search model: models-Real-ESRGAN/x2.mnn` → `scale=2, w/h/c 512/512/3 -> 1024/1024/3` →
+    `process tiles: 25 infer ... maxTile: 128` → `finish, use 16.687 second, MNNSR-Real-ESRGAN-x2`,
+    标题栏变"完成"、出现"全屏预览"。**原生 x2 在应用内完整可用**。
+    注:该 x2 模型内部特征图宽只有 2×tile,故自适应探测在 shape 192 就判 CPU 回退(选 128);
+    与 x4 模型停在 320/选 256 的结论不冲突,是同一判据在不同倍率下的正确表现。
+- **修正一条旧结论(adb 点击)**:此前记录"侧栏项与按钮的点击注入在本机 adb 下不生效"——
+  实测 `input tap` 确实无效,但 **`input swipe X Y X Y 60`(同点按下/抬起)能正常触发 Compose 点击**
+  (本次"运行"就是这样点到的:按钮立刻变 disabled、`mnnsr-ncnn` 子进程出现)。今后 GUI 真机验收
+  一律用这个手法,不必再退回纯静态取证。
+- 回归测试:`StyleArrayConsistencyTest`(4 例)直接读源码文件并**用真实 COMMAND_0+style_array
+  构造 CommandListManager**,校验 ① 两数组等长;② `-m` 文件名内嵌倍率 == `-s` 时标签不得带
+  `(downsample)`;③ real-esrgan 的 x2/x3/x4 各指向正确模型;④ 走完
+  `expandMnnsrDownsampleVariants` 后 real-esrgan 的倍率集合恰为 {x2,x3,x4} 且 x2 无参数维度。
+  已反向验证:把标签改回 `(downsample)` 后 4 例中 2 例失败 → 测试非空。
+- 其他倍率档位搜索结论(OpenModelDB 671 个: x1 158 / x2 166 / x3 8 / x4 324 / x8 13 / x16 2;
+  配套仓库 `tumuyan2/realsr-models`):本应用目前**完全没有 x1 与 x8 档**。候选(均原生、需自行转换):
+  x8 = 仓库的 `models-ESRGAN-8x_NMKD-Typescale_175k`、`models-ESRGAN-TGHQFace`,或 OpenModelDB 的
+  `8x-ESRGAN`/`8x-NMKD-Typescale`/`8x-TGHQFace` 等 11 个 ESRGAN 系;x1 = 仓库的
+  `models-ESRGAN-MangaJPEGHQ-fp16`(去 JPEG 伪影)与 3 个 1x 去噪/修补模型,OpenModelDB 有
+  107 个 ESRGAN 系 1x。**每个 mnn ≈ 33MB,全量入库会让 APK 明显变大**,故本次只补 x2,其余按需再加。
+
 ### 设备与工具
 - 真机 adb(USB):`64a4bad0`(OPD2404,骁龙 8 Gen3,横屏 3000×2120);测试环境 `/data/local/tmp/mnnsr_test/`(mnnsr-diag=已验收二进制、mnnsr-v4=v4 验证二进制、模型、测试图)。旧记录 192.168.6.106:46115 已不适用。
 - 本地构建:CLI `cmake --build /tmp/opencode/mnnsr-build`(源目录=MNN-SR/src/main/jni,Release;产物 mnnsr-ncnn);GUI `./gradlew :app:assembleRelease`;单元测试 `./gradlew :app:testDebugUnitTest`。二进制需手动拷入 `RealSR-NCNN-Android-GUI/app/src/main/assets/realsr/`(该目录 gitignore)。
 - 探测缓存 `.tile<tag>` 现为 **v5**(`v5 <maxSafe> <adaptiveMargin> <rung:单块ms,...>`,未知记 -1),
   改 `-A` 立即生效、零重探;v4 仍可读(无耗时 → 退回"最大安全档",一次真实运行后自动升级为 v5);
   v1/v2/v3 一律重探。
-- 本机为 Linux:无 OCR(Vision 需 macOS),Compose 界面不暴露 accessibility 语义——GUI 只能靠单元测试 + 真机人工目视,不能靠 adb 自动化点按。
+- 本机为 Linux:无 OCR(Vision 需 macOS)。**但 uiautomator dump 在本机能读到 Compose 的文本/状态**
+  (模型名、倍率、按钮 enabled 等),配合 `input swipe X Y X Y 60`(同点按下/抬起,能触发 Compose 点击;
+  `input tap` 不行)即可做 GUI 真机自动化验收;截图只用于像素取证(如选中胶囊底色)。

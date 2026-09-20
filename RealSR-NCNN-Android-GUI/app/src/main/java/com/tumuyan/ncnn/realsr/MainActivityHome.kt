@@ -490,7 +490,7 @@ internal fun scanModelScales(assets: AssetManager?, modelPaths: Collection<Strin
  * 划分规则: 以第一个 "x<数字>" 开头的段为倍率锚点(允许段带后缀, 如 x2(downsample)),
  * 锚点前的段用 "-" 连接为模型名, 锚点段的后缀 + 锚点后的段用 "-" 连接为参数名。
  * 例: real-cugan-x2-noise1 → (real-cugan, x2, noise1)
- *     real-esrgan-x2(downsample) → (real-esrgan, x2, (downsample))
+ *     real-esrgan-Nomos8kSC-x2(downsample) → (real-esrgan-Nomos8kSC, x2, (downsample))
  *     Anime4k-x2-ACNet-F8B8-HDN → (Anime4k, x2, ACNet-F8B8-HDN)
  * 标签无倍率锚点(如 realsr-general-v3): 模型名保持整段硬编码原样,
  * 倍率从命令参数 -s/-f 兜底解析(命令为 null/空时倍率为空)。

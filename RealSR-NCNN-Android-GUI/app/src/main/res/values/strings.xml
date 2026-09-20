@@ -176,7 +176,7 @@ https://upscale.wiki/wiki/Model_Database There are many models here. Download th
     <string-array name="style_array">
         <item>real-esrgan-anime-x4</item>
         <item>real-esrgan-x4</item>
-        <item>real-esrgan-x2(downsample)</item>
+        <item>real-esrgan-x2</item>
         <item>real-esrgan-x3(downsample)</item>
         <item>realsr-general-v3</item>
         <item>realsr-general-v3-x2(downsample)</item>

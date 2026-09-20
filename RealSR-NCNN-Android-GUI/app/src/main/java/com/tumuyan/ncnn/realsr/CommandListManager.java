@@ -39,7 +39,7 @@ public class CommandListManager {
     public static final String[] COMMAND_0 = new String[] {
             "./mnnsr-ncnn -i input.png -o output.png  -m models-Real-ESRGAN-anime/x4.mnn -s 4 -P 10",
             "./mnnsr-ncnn -i input.png -o output.png  -m models-Real-ESRGAN/x4.mnn -s 4 -P 10",
-            "./mnnsr-ncnn -i input.png -o output.png  -m models-Real-ESRGAN/x4.mnn -s 2 -P 10",
+            "./mnnsr-ncnn -i input.png -o output.png  -m models-Real-ESRGAN/x2.mnn -s 2 -P 10",
             "./mnnsr-ncnn -i input.png -o output.png  -m models-Real-ESRGAN/x4.mnn -s 3 -P 10",
             "./mnnsr-ncnn -i input.png -o output.png  -m models-RealeSR-general-v3/x4.mnn -s 4 -P 10",
             "./mnnsr-ncnn -i input.png -o output.png  -m models-RealeSR-general-v3/x4.mnn -s 2 -P 10",
