@@ -164,6 +164,7 @@ static void print_usage() {
     fprintf(stderr, "  -l load-opt          tile load pipeline (0=sync load+infer, 1=prefetch next tile during inference, default=0)\n");
     fprintf(stderr, "  -B blend             cross-tile stitching (0=hard crop paste, 1=cross-dissolve at seams, default=1)\n");
     fprintf(stderr, "  -R / -r              reflect pre-padding of whole image, ON by default (-r disables: fall back to zero-padding edge tiles)\n");
+    fprintf(stderr, "  -I downscale-interp  resample kernel when model scale > target scale (0=AREA default, 1=LANCZOS4 sharper, 2=CUBIC old behaviour)\n");
 }
 
 class Task {
@@ -531,6 +532,9 @@ int main(int argc, char **argv)
     int blendMode = 1;           // -B: 拼接方式(0=硬拼, 1=交叉溶解, 默认1)
                                  // 注: halo+core(-B 2/-H)经真机 PSNR/SSIM 实测质量性能均劣于交叉溶解, 已移除
     bool reflectPad = true;      // -R 镜像预扩边(默认开启, -r 关闭回退零填充旧语义)
+    // -I: 缩小插值(仅 model 输出倍率 > 目标倍率时生效)。0=AREA(面积平均, 默认, 无振铃),
+    // 1=LANCZOS4(更锐, 高对比边缘可能振铃), 2=CUBIC(保留旧行为)。放大恒用 CUBIC。
+    int downscaleFilter = cv::INTER_AREA;
 
 #if _WIN32
     setlocale(LC_ALL, "");
@@ -599,7 +603,7 @@ int main(int argc, char **argv)
     }
 #else // _WIN32
     int opt;
-    while ((opt = getopt(argc, argv, "b:i:o:s:c:d:t:m:g:j:f:vxhk:e:p:TP:l:B:Rra::A:u:")) != -1) {
+    while ((opt = getopt(argc, argv, "b:i:o:s:c:d:t:m:g:j:f:vxhk:e:p:TP:l:B:RrI:a::A:u:")) != -1) {
         switch (opt) {
             case 'i':
                 inputpath = optarg;
@@ -683,6 +687,12 @@ int main(int argc, char **argv)
                 break;
             case 'B':
                 blendMode = atoi(optarg);    // 拼接方式(0=硬拼, 1=交叉溶解)
+                break;
+            case 'I':
+                // 缩小插值: 0=AREA(默认) 1=LANCZOS4 2=CUBIC
+                downscaleFilter = (atoi(optarg) == 1) ? cv::INTER_LANCZOS4
+                                : (atoi(optarg) == 2) ? cv::INTER_CUBIC
+                                                      : cv::INTER_AREA;
                 break;
             case 'R':
                 reflectPad = true;           // 镜像预扩边(默认已开, 显式传入兼容旧脚本)
@@ -950,6 +960,7 @@ int main(int argc, char **argv)
         mnnsr.load_opt = loadOpt;   // -l 切块加载优化(0=同步, 1=预取流水线)
         mnnsr.doBlend = (blendMode == 1);       // -B 1 交叉溶解, -B 0 硬拼
         mnnsr.reflectPad = reflectPad;          // -R 镜像预扩边
+        mnnsr.downscaleFilter = downscaleFilter; // -I 缩小插值核(0=AREA 1=LANCZOS4 2=CUBIC)
         if (backend_type >= 0 && backend_type <= 14)
             mnnsr.backend_type = static_cast<MNNForwardType>(backend_type);
         mnnsr.tuneMode = tuneMode;   // -T 开启 GPU 调优

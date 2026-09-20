@@ -5,6 +5,7 @@
 
 #include <string>
 #include <vector>
+#include <map>
 #include <functional>
 #include <atomic>
 
@@ -96,6 +97,14 @@ public:
     bool reflectPad = true;
 
     /**
+     * 缩小插值核(CLI -I, 仅在 模型输出倍率 > 目标倍率 即 interp_scale < 1 时生效):
+     *  cv::INTER_AREA(默认, 面积平均, 无振铃) / cv::INTER_LANCZOS4(更锐, 高对比边缘可能振铃) /
+     *  cv::INTER_CUBIC(旧行为)。放大(interp_scale > 1)恒用 INTER_CUBIC, 不受此项影响。
+     * 各 tile 独立重采样, 但切块有 prepadding 上下文, 内容区无接缝。
+     */
+    int downscaleFilter = cv::INTER_AREA;
+
+    /**
      * GPU 后端调优开关 (OpenCL/Vulkan):
      *  0 = 跳过调优(mode=IMAGE|TUNING_NONE), 首跑只编译 kernel 快速可用, 推理用默认 LWS 参数;
      *  1 = 开启调优(mode=IMAGE|TUNING_WIDE), 首次运行逐算子 GPU benchmark 选最优 LWS(大模型可能极慢),
@@ -131,6 +140,10 @@ public:
     // 切块边长 snap: 返回 safeRungs_ 中最小的 ≥v 者(必存在调用, v≤tilesize=最大安全值);
     // safeRungs_ 为空时返回 64 倍数上取整。
     int snapRung(int v) const;
+    // 形状下限 snap: 返回 safeRungs_ 中最大的 ≤v 者(safeRungs_ 为空时 64 倍数下取整)。
+    // 与 snapRung 相对: snapRung 保证"内容装得下", floorRung 保证"形状不超过调用方上限"
+    // (tilesize 语义是 max tile size)。形状选择见 process() 的吞吐感知逻辑。
+    int floorRung(int v) const;
     /**
      * 探测余量档数(CLI -A N): N>=0 固定扣 N 档; -1 自适应——仅当最大安全 rung
      * 实测水位贴近单次分配上限(usage/vkMaxAlloc>=0.9, 余量不足 10%)才扣 1 档。
@@ -139,7 +152,7 @@ public:
     int autoTileMargin = -1;
     int marginRungsUsed_ = 0;
     /**
-     * v4 探测缓存内容(读取端按调用方当前 -A 现算生效 tile, 改余量无需重探):
+     * v5 探测缓存内容(读取端按调用方当前 -A 现算生效 tile, 改余量无需重探):
      *  probedMaxRung_  探测到的原始最大安全 rung(未扣余量)
      *  adaptiveMargin_ 水位自适应余量档(-1 = 本次探测未能算出: 固定档不做昂贵兜底)
      *  probedRungs_    完整已验证 rung 表(升序, 未按余量裁剪)
@@ -149,6 +162,16 @@ public:
     int probedMaxRung_ = 0;
     int adaptiveMargin_ = -1;
     std::vector<int> probedRungs_;
+    /**
+     * 每档实测"单块墙钟"(ms, 含 GPU 等待): probe 逐档真推理时免费测得(infer 字段),
+     * 随设备状态(热/GPU 频率)漂移最高 ~1.7 倍。供 process() 按
+     * `argmin 块数(shape) × 单块耗时(shape)` 选形状 —— "最大安全档"在慢状态下会明显劣于
+     * 更小的档(实测 1024²: 快状态 256=18.2s 最优, 慢状态 128=26.0s 优于 256=30.4s)。
+     * 缺失(无 -a / v4 旧缓存 / 探针未走到该档)时退回"≤上限的最大已验证 rung"。
+     * 语义 = **历来实测的最优值(单调取小, 永不上调)**: 探测与生产自校正都只在测得**更小**
+     * 的值时才改写它。理由见 process() 末尾刷新块的注释(慢状态测量不得把形状选择下调)。
+     */
+    std::map<int, double> rungInferMs_;
 
     float *input_buffer;
     float *output_buffer;

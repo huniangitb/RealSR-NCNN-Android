@@ -512,8 +512,11 @@ private fun MainActivity.estimateMemorySuffix(file: File): String {
             }
             try {
                 val txt = File(modelFile.absolutePath + ".tile" + tag).readText().trim()
-                // v3 "v3 <tile> <rung,...>" / v2 "v2 <tile>" / v1 裸数字, 依次兼容
-                val cached = Regex("^v[23]\\s+(\\d+)").find(txt)?.groupValues?.get(1)?.toIntOrNull()
+                // v5 "v5 <maxSafe> <margin> <rung:ms,...>" / v4 "v4 <maxSafe> <margin> <rung,...>"
+                // / v3 "v3 <tile> <rung,...>" / v2 "v2 <tile>" / v1 裸数字, 依次兼容。
+                // 注: 引擎现在会按每档实测单块耗时动态选形状(可能小于 maxSafe), 这里仍用 maxSafe
+                // 作内存估算 —— 偏保守(上界), 不会低估。
+                val cached = Regex("^v[2-5]\\s+(\\d+)").find(txt)?.groupValues?.get(1)?.toIntOrNull()
                     ?: txt.toIntOrNull()
                 if (cached != null && cached in 64..8192) {
                     tile = cached

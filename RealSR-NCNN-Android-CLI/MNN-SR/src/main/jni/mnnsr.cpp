@@ -394,6 +394,7 @@ int MNNSR::load(const std::string &modelpath, bool cachemodel,const bool nchw)
 // readTileCache 同时恢复 safeRungs_(按余量裁剪, 供 snap)与 marginRungsUsed_, 故取消 const。
 int MNNSR::readTileCache(const std::string &modelpath) {
     safeRungs_.clear();
+    rungInferMs_.clear();
     std::string f = modelpath + ".tile" + gpuBackendTag(backend_type);
     FILE *fp = fopen(f.c_str(), "r");
     if (!fp)
@@ -404,8 +405,11 @@ int MNNSR::readTileCache(const std::string &modelpath) {
         return 0;
     }
     fclose(fp);
-    // 头: "v4 <maxSafe> <adaptiveMargin>"
-    if (line[0] != 'v' || line[1] != '4' || line[2] != ' ')
+    // 头: "v5 <maxSafe> <adaptiveMargin>"(rung 项带实测单块耗时)
+    //     "v4 <maxSafe> <adaptiveMargin>"(旧格式, 无耗时 → 形状选择退回最大安全档)
+    const bool v5 = (line[0] == 'v' && line[1] == '5' && line[2] == ' ');
+    const bool v4 = (line[0] == 'v' && line[1] == '4' && line[2] == ' ');
+    if (!v5 && !v4)
         return 0;
     char *p = line + 3;
     char *end = nullptr;
@@ -421,7 +425,8 @@ int MNNSR::readTileCache(const std::string &modelpath) {
         return 0;
     if (adaptive < -1 || adaptive > 16)
         return 0;
-    // rung 表: 严格升序、64 倍数、≤maxSafe、非空、最大值 == maxSafe
+    // rung 表: 严格升序、64 倍数、≤maxSafe、非空、最大值 == maxSafe。
+    // v5 每项形如 "<rung>:<inferMs>"(耗时未知记 -1 或缺省), v4 为裸 "<rung>"。
     std::vector<int> rungs;
     while (*p) {
         while (*p == ' ' || *p == ',')
@@ -437,6 +442,15 @@ int MNNSR::readTileCache(const std::string &modelpath) {
             return 0;
         rungs.push_back((int)r);
         p = end;
+        if (*p == ':') {
+            char *e2 = nullptr;
+            double ms = strtod(p + 1, &e2);
+            if (e2 == p + 1)
+                return 0;
+            if (ms > 0.0)
+                rungInferMs_[(int)r] = ms;
+            p = e2;
+        }
     }
     if (rungs.empty() || rungs.back() != (int)maxSafe)
         return 0;
@@ -456,6 +470,12 @@ int MNNSR::readTileCache(const std::string &modelpath) {
         if (r <= best)
             safeRungs_.push_back(r);
     marginRungsUsed_ = eff;
+    // 缓存命中也要恢复"完整探测结果": process() 末尾会用真实负载刷新每档单块耗时并重写缓存
+    // (见 writeTileCache 的 v5 说明), 重写必须包含完整的 rung 表与探测期的自适应余量,
+    // 而不是调用方本次的 -A 取值。
+    probedMaxRung_ = (int)maxSafe;
+    probedRungs_ = rungs;
+    adaptiveMargin_ = (int)adaptive;
     return best;
 }
 
@@ -466,9 +486,17 @@ void MNNSR::writeTileCache(const std::string &modelpath) const {
         fprintf(stderr, "[warn] write tile cache failed: %s\n", f.c_str());
         return;
     }
-    fprintf(fp, "v4 %d %d ", probedMaxRung_, adaptiveMargin_);
-    for (size_t i = 0; i < probedRungs_.size(); i++)
-        fprintf(fp, "%s%d", i ? "," : "", probedRungs_[i]);
+    // v5: rung 表带实测单块墙钟(ms), 供 process() 做吞吐感知形状选择。
+    // 未知耗时记 -1(读取端视为缺失, 退回"最大安全档"选择)。
+    fprintf(fp, "v5 %d %d ", probedMaxRung_, adaptiveMargin_);
+    for (size_t i = 0; i < probedRungs_.size(); i++) {
+        const int r = probedRungs_[i];
+        auto it = rungInferMs_.find(r);
+        if (it != rungInferMs_.end() && it->second > 0.0)
+            fprintf(fp, "%s%d:%.0f", i ? "," : "", r, it->second);
+        else
+            fprintf(fp, "%s%d:-1", i ? "," : "", r);
+    }
     fprintf(fp, "\n");
     fclose(fp);
 }
@@ -481,6 +509,19 @@ int MNNSR::snapRung(int v) const {
     if (!safeRungs_.empty())
         return safeRungs_.back();   // 防御: v 超出集合(理论上不发生, v≤tilesize)
     return (v + 63) / 64 * 64;      // 未探针: 64 倍数上取整
+}
+
+// 形状下限 snap: safeRungs_ 中最大的 ≤v 者; 未探针时 64 倍数下取整。
+// tilesize 的语义是"最大切块边长", 故形状选择不得越界(与 snapRung 的上取整相对)。
+int MNNSR::floorRung(int v) const {
+    int best = 0;
+    for (int r : safeRungs_)
+        if (r <= v)
+            best = r;
+    if (best > 0)
+        return best;
+    const int f = v / 64 * 64;
+    return f < 64 ? 64 : f;
 }
 
 // 通用 CL 设备查询: 返回 CL_DEVICE_* 的 64 位值(dlopen 直查, 不经 MNN)。
@@ -968,6 +1009,34 @@ int MNNSR::probeMaxTileSize(const MNN::ScheduleConfig &probeCfg, int capTile, bo
         fclose(f);
         return found;
     };
+    // 从时序文件取某形状最后一次记录的"单块墙钟"(ms, 含 GPU 等待): 吞吐感知形状选择的代价输入。
+    // 与 ratioOfShape 同源同解析, 但**不做 300ms 下限过滤** —— 小形状本来就只有几十毫秒,
+    // 而那正是要拿来比较的对象。调用时机: 该档刚通过时(此刻文件里只有它自己的 step 行)。
+    auto inferOfShape = [&](int shape, double& ms) -> bool {
+        const char* p = getenv("MNN_PROBE_TIMING");
+        if (!p || !p[0]) return false;
+        FILE* f = fopen(p, "r");
+        if (!f) return false;
+        char line[512];
+        bool found = false;
+        while (fgets(line, sizeof(line), f)) {
+            const char* ps = strstr(line, "step ");
+            const char* pi = strstr(line, " infer ");
+            if (!ps || !pi)
+                continue;
+            if (atoi(ps + 5) != shape)
+                continue;
+            long long inferMs = 0;
+            if (sscanf(pi, " infer %lldms", &inferMs) != 1)
+                continue;
+            if (inferMs <= 0)
+                continue;
+            ms = (double)inferMs;
+            found = true;
+        }
+        fclose(f);
+        return found;
+    };
     // 自底向上验证 + 两类停止条件(2026-09-19 重写, 2026-09-20 判据改为设备自适应):
     //   逐档 64,128,... 升序真推理; 一旦某档失败(显存/执行期错误)或命中算子回退 CPU
     //   (见下方 baseRatio 判据)即停, 上一档即最大可用档。
@@ -1033,11 +1102,27 @@ int MNNSR::probeMaxTileSize(const MNN::ScheduleConfig &probeCfg, int capTile, bo
         }
         safeRungs_.push_back(r);
         topBest = r;
+        // 记录本档实测单块墙钟: 形状选择的代价输入, 探测本身免费附带(见 mnnsr.h rungInferMs_)。
+        // 此刻时序文件里只有本档自己的 step 行(更小的档写的是更小的 step, 更大的档还没跑),
+        // 故取到的正是"本档冷启一次真推理"的耗时, 与生产首块同构。
+        // 只取最优值: 缓存被拒(如 adaptiveMargin 缺失)但已解析出的旧 v5 代价仍留在
+        // rungInferMs_ 里, 若它比本次探测值更小则保留 —— 探测同样受设备状态影响, 一次慢状态
+        // 探测不得把已记录的最优值抬高(否则形状选择会被下调, 见 process 末尾刷新块)。
+        double rungMs = 0.0, keptMs = 0.0;
+        if (inferOfShape(r, rungMs)) {
+            keptMs = rungMs;
+            auto old = rungInferMs_.find(r);
+            if (old != rungInferMs_.end() && old->second > 0.0 && old->second < keptMs)
+                keptMs = old->second;
+            rungInferMs_[r] = keptMs;
+        }
         if (haveRatio && baseRatio >= 0.0)
-            fprintf(stderr, "probe: shape %d -> ok [cpu/infer %.3f, base %.3f@%d]\n",
-                    r, ratio, baseRatio, baseShape);
+            fprintf(stderr, "probe: shape %d -> ok [cpu/infer %.3f, base %.3f@%d, tile %.0fms%s]\n",
+                    r, ratio, baseRatio, baseShape, rungMs,
+                    keptMs > 0.0 && keptMs < rungMs ? " (keep cached best)" : "");
         else
-            fprintf(stderr, "probe: shape %d -> ok\n", r);
+            fprintf(stderr, "probe: shape %d -> ok [tile %.0fms%s]\n", r, rungMs,
+                    keptMs > 0.0 && keptMs < rungMs ? " (keep cached best)" : "");
         // 下一档跨度: 实测水位远低于单次分配上限时跳档(小模型没有回退崖, 逐档走满会白等
         // 16 档 ~25s), 逼近上限时回到 64 步进以精确定位边界。跳档上限 256, 且 64→128
         // 恒为 64 步(小图 snap 需要 128)。风险: 跳档可能越过回退边界, 此时停在更小的档,
@@ -1243,62 +1328,166 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
     int outWidth = inWidth * scale;
     int outHeight = inHeight * scale;
 
-    // 变长切块(最少块数):
-    // 1) 单 tile 最大有效区 maxValid = tilesize - 2*prepadding;
-    // 2) nx = ceil(inWidth/maxValid), ny = ceil(inHeight/maxValid) —— 块数理论下限;
-    // 3) 各 tile 有效宽高按 inWidth/nx 均匀分配(±1 吸收余数), 输入 = 有效区 + prepadding 上下文,
-    //    图像外侧缺上下文的边用 0 填充(与旧 copyMakeBorder(BORDER_CONSTANT) 语义一致),
-    //    无固定 tilesize 的黑边浪费, 也不再需要 prepadding 重分配公式;
-    // 4) 输入形状 = (有效宽+2p, 有效高+2p), 均匀分配下宽/高各最多 2 种取值 → 最多 4 种形状,
-    //    按形状分桶连续推理, 仅形状切换时 resizeTensor/resizeSession(GPU 后端 resize 有重编译开销)。
+    // 变长切块: 方案枚举决定矩形表(见下), 每个矩形的输入 = 有效区 + prepadding 上下文,
+    // 图像外侧缺上下文的边用 0 填充(reflect 扩边开启时无零填充带)。按输入形状分桶连续推理,
+    // 仅形状切换时 resizeTensor/resizeSession(GPU 后端 resize 有重编译开销)。
     int p = prepadding;
-    int maxValidW = tilesize - 2 * p;
-    int maxValidH = tilesize - 2 * p;
-    if (maxValidW < 32) maxValidW = 32;   // 防御: prepadding 过大时保底有效区
-    if (maxValidH < 32) maxValidH = 32;
 
-    // 图像外侧上下文(pxe/pye)可降级, 接缝上下文(p)不可减:
-    //   接缝处的 p 是拼接正确性的硬需求(相邻 tile 靠它重建重叠带);
-    //   图像最外侧的 p 只影响边缘画质(reflect 扩边消除发暗带), 内存吃紧时可以退让。
-    // 修复: 512 图 + t=512 旧式算 ceil(512/(512-2p)) = 2 块 —— 为凑外侧上下文多切一刀,
-    // 反而引入一条本不存在的接缝(还多一倍推理量)。此时把外侧降到 (tilesize-W)/2 即可单块放下。
+    // ---- 切块方案选择: 均匀网格 vs "满容量主区 + 小块补边带" 混排 ----
+    // 上限: tilesize 的语义是"最大切块边长", 形状恒 ≤ 它(尊重 -t/-A 的内存约束)。
+    int shapeTile = floorRung((int)tilesize);
+    // 形状必须是 64 倍数(坏核规避), 每块计算量由 shape² 决定, 而内容区最多 (shape-2p)²。
+    // 均匀网格把图等分成 nx 份时 colW = W/nx 常明显小于 shape-2p, 容量被浪费; 混排方案用
+    // floor(W/(s1-2p)) 个满容量大块铺主区, 余下的窄带改用小块 s2 铺 —— 块数更少、计算量更低。
+    // 例(1024², 大模型, 实测单块 256=680ms / 128=230ms): 均匀 5×5@256 = 17.0s;
+    // 混排 4×4@256 + 补边带 21 块@128 = 16×680 + 21×230 = 15.7s。代价是块数上升(接缝变多,
+    // 交叉溶解会抹平接缝, 但接缝区始终是"重建上下文"而非原始像素)。
+    // 代价模型用 probe 逐档真推理时免费测得的单块墙钟(见 rungInferMs_), 随设备状态漂移,
+    // 故"最大安全档"并不总是最快(实测慢状态 1024²: 128=26.0s 优于 256=30.4s)。
+    struct TileRect { int x0, y0, w, h; int cl, cr, ct, cb; };
+    auto capOf = [&](int s) { const int c = s - 2 * p; return c < 32 ? 32 : c; };
+    auto splitEven = [&](int extent, int n, std::vector<int> &out) {
+        out.assign(n, 0);
+        for (int i = 0; i < n; i++)
+            out[i] = extent / n + (i < (extent % n) ? 1 : 0);
+    };
+    // 四侧上下文: 图像外侧可降级(pxe/pye), 接缝侧恒为 p(拼接正确性)
+    auto addContext = [&](std::vector<TileRect> &out, int px, int py) {
+        for (auto &r : out) {
+            r.cl = (r.x0 == 0) ? px : p;
+            r.cr = (r.x0 + r.w == inWidth) ? px : p;
+            r.ct = (r.y0 == 0) ? py : p;
+            r.cb = (r.y0 + r.h == inHeight) ? py : p;
+        }
+    };
+    // 方案 A: 均匀网格(旧行为)。单块放得下时把外侧上下文降到 (s-尺寸)/2 换取无接缝
+    // (修复: 512 图 + t=512 旧式算 ceil(512/(512-2p)) = 2 块, 为凑外侧上下文多切一刀)。
+    auto planUniform = [&](int s, std::vector<TileRect> &out, int &px, int &py) {
+        px = p; py = p;
+        int nx, ny;
+        if (inWidth + 2 * p <= s) nx = 1;
+        else if (inWidth <= s) { nx = 1; px = (s - inWidth) / 2; }
+        else nx = (inWidth + capOf(s) - 1) / capOf(s);
+        if (inHeight + 2 * p <= s) ny = 1;
+        else if (inHeight <= s) { ny = 1; py = (s - inHeight) / 2; }
+        else ny = (inHeight + capOf(s) - 1) / capOf(s);
+        std::vector<int> cw, rh, co(nx + 1, 0), ro(ny + 1, 0);
+        splitEven(inWidth, nx, cw);
+        splitEven(inHeight, ny, rh);
+        for (int i = 0; i < nx; i++) co[i + 1] = co[i] + cw[i];
+        for (int j = 0; j < ny; j++) ro[j + 1] = ro[j] + rh[j];
+        out.clear();
+        out.reserve((size_t)nx * (size_t)ny);
+        for (int j = 0; j < ny; j++)
+            for (int i = 0; i < nx; i++)
+                out.push_back({co[i], ro[j], cw[i], rh[j], 0, 0, 0, 0});
+        addContext(out, px, py);
+    };
+    // 方案 B: 满容量主区(s1) + 右/下补边带(s2)。返回 false = 该组合不适用
+    auto planMixed = [&](int s1, int s2, std::vector<TileRect> &out, int &px, int &py) {
+        px = p; py = p;
+        const int c1 = capOf(s1), c2 = capOf(s2);
+        const int k = inWidth / c1, m = inHeight / c1;
+        if (k < 1 || m < 1) return false;
+        const int mainW = k * c1, mainH = m * c1;
+        const int rw = inWidth - mainW, rh = inHeight - mainH;
+        if (rw == 0 && rh == 0) return false;   // 退化为满容量均匀方案, 由 A 覆盖
+        out.clear();
+        for (int j = 0; j < m; j++)
+            for (int i = 0; i < k; i++)
+                out.push_back({i * c1, j * c1, c1, c1, 0, 0, 0, 0});
+        if (rw > 0) {   // 右侧带: [mainW, inWidth) x [0, mainH)
+            const int nc = (rw + c2 - 1) / c2, nr = (mainH + c2 - 1) / c2;
+            std::vector<int> cw, rrh, co(nc + 1, 0), ro(nr + 1, 0);
+            splitEven(rw, nc, cw);
+            splitEven(mainH, nr, rrh);
+            for (int i = 0; i < nc; i++) co[i + 1] = co[i] + cw[i];
+            for (int j = 0; j < nr; j++) ro[j + 1] = ro[j] + rrh[j];
+            for (int j = 0; j < nr; j++)
+                for (int i = 0; i < nc; i++)
+                    out.push_back({mainW + co[i], ro[j], cw[i], rrh[j], 0, 0, 0, 0});
+        }
+        if (rh > 0) {   // 下侧带: [0, inWidth) x [mainH, inHeight)
+            const int nc = (inWidth + c2 - 1) / c2, nr = (rh + c2 - 1) / c2;
+            std::vector<int> cw, rrh, co(nc + 1, 0), ro(nr + 1, 0);
+            splitEven(inWidth, nc, cw);
+            splitEven(rh, nr, rrh);
+            for (int i = 0; i < nc; i++) co[i + 1] = co[i] + cw[i];
+            for (int j = 0; j < nr; j++) ro[j + 1] = ro[j] + rrh[j];
+            for (int j = 0; j < nr; j++)
+                for (int i = 0; i < nc; i++)
+                    out.push_back({co[i], mainH + ro[j], cw[i], rrh[j], 0, 0, 0, 0});
+        }
+        addContext(out, px, py);
+        return true;
+    };
+    // 估价: 每块真跑形状 = snap(max(inW,inH)), 代价取该档实测单块耗时; 该形状无实测值时
+    // 用方案名义形状的耗时作保守上界, 仍无则放弃该方案(不猜代价)。bestCost 用于提前剪枝。
+    double bestCost = -1.0;
+    auto costOf = [&](const std::vector<TileRect> &rs, int nominal, double &cost) -> bool {
+        double sum = 0.0;
+        for (const auto &r : rs) {
+            int sn = snapRung(std::max(r.w + r.cl + r.cr, r.h + r.ct + r.cb));
+            if (sn > shapeTile) sn = shapeTile;
+            auto it = rungInferMs_.find(sn);
+            if (it != rungInferMs_.end() && it->second > 0.0) {
+                sum += it->second;
+            } else {
+                auto it2 = rungInferMs_.find(nominal);
+                if (it2 == rungInferMs_.end() || it2->second <= 0.0) return false;
+                sum += it2->second;
+            }
+            if (bestCost >= 0.0 && sum > bestCost) return false;   // 剪枝
+        }
+        cost = sum;
+        return true;
+    };
+    std::vector<TileRect> rects, bestRects;
     int pxe = p, pye = p;
-    uint nx, ny;
-    if (inWidth + 2 * p <= (int)tilesize) {
-        nx = 1;                                    // 完整外侧上下文也放得下
-    } else if (inWidth <= (int)tilesize) {
-        nx = 1;
-        pxe = ((int)tilesize - inWidth) / 2;       // 降级外侧上下文, 换单块无接缝
+    std::string planName;
+    if (rungInferMs_.empty()) {
+        // 无实测代价(无 -a / v4 旧缓存): 退回均匀网格 + ≤上限的最大已验证 rung(= 旧行为)
+        planUniform(shapeTile, bestRects, pxe, pye);
+        planName = "uniform(nocost)";
     } else {
-        nx = (uint)((inWidth + maxValidW - 1) / maxValidW);
+        std::vector<TileRect> cand;
+        int cpx = p, cpy = p;
+        double cost = 0.0;
+        for (int s : safeRungs_) {
+            if (s > (int)tilesize || rungInferMs_.find(s) == rungInferMs_.end()) continue;
+            planUniform(s, cand, cpx, cpy);
+            if (!costOf(cand, s, cost)) continue;
+            if (bestCost < 0.0 || cost < bestCost) {
+                bestCost = cost; bestRects = cand; pxe = cpx; pye = cpy;
+                planName = "uniform";
+            }
+        }
+        for (int s1 : safeRungs_) {
+            if (s1 > (int)tilesize || rungInferMs_.find(s1) == rungInferMs_.end()) continue;
+            for (int s2 : safeRungs_) {
+                if (s2 > s1 || s2 > (int)tilesize) continue;
+                if (rungInferMs_.find(s2) == rungInferMs_.end()) continue;
+                if (!planMixed(s1, s2, cand, cpx, cpy)) continue;
+                if (!costOf(cand, s1, cost)) continue;
+                if (bestCost < 0.0 || cost < bestCost) {
+                    bestCost = cost; bestRects = cand; pxe = cpx; pye = cpy;
+                    char nm[32];
+                    snprintf(nm, sizeof(nm), "mixed(%d+%d)", s1, s2);
+                    planName = nm;
+                }
+            }
+        }
+        if (bestCost < 0.0) {   // 兜底: 估价全部失败
+            planUniform(shapeTile, bestRects, pxe, pye);
+            planName = "uniform(fallback)";
+        }
     }
-    if (inHeight + 2 * p <= (int)tilesize) {
-        ny = 1;
-    } else if (inHeight <= (int)tilesize) {
-        ny = 1;
-        pye = ((int)tilesize - inHeight) / 2;
-    } else {
-        ny = (uint)((inHeight + maxValidH - 1) / maxValidH);
-    }
-
-    std::vector<int> colW(nx), rowH(ny);
-    for (;;) {   // 均匀分配; 守卫: 单块超 maxValid 则加块重排(理论上不触发)
-        bool tooBig = false;
-        colW.assign(nx, 0); rowH.assign(ny, 0);
-        for (uint i = 0; i < nx; i++)
-            colW[i] = inWidth / (int)nx + (i < (uint)(inWidth % (int)nx) ? 1 : 0);
-        for (uint j = 0; j < ny; j++)
-            rowH[j] = inHeight / (int)ny + (j < (uint)(inHeight % (int)ny) ? 1 : 0);
-        // nx==1 时有效区就是整幅宽, 必然 > maxValidW, 但它是合法的(外侧上下文已降级),
-        // 不能被这条守卫再加块 —— 否则又回到 2 块。
-        if (nx > 1 && *std::max_element(colW.begin(), colW.end()) > maxValidW) { nx++; tooBig = true; }
-        if (ny > 1 && *std::max_element(rowH.begin(), rowH.end()) > maxValidH) { ny++; tooBig = true; }
-        if (!tooBig) break;
-    }
-
-    std::vector<int> colOffs(nx + 1, 0), rowOffs(ny + 1, 0);
-    for (uint i = 0; i < nx; i++) colOffs[i + 1] = colOffs[i] + colW[i];
-    for (uint j = 0; j < ny; j++) rowOffs[j + 1] = rowOffs[j] + rowH[j];
+    if (bestCost >= 0.0)
+        fprintf(stderr, "shape pick: %s, %zu tiles, est %.2fs (limit %d, outer %d/%d)\n",
+                planName.c_str(), bestRects.size(), bestCost / 1000.0, (int)tilesize, pxe, pye);
+    else
+        fprintf(stderr, "shape pick: %s, %zu tiles (limit %d, no measured cost)\n",
+                planName.c_str(), bestRects.size(), (int)tilesize);
 
     // 单形状钳制模式(MNN_SR_FIXED_SHAPE=1 环境变量): GPU resizeSession 开销过大的回退开关,
     // 全部 tile 统一 tilesize×tilesize 输入(右侧/下侧多出部分补 0), 块数不变, 输入形状仅 1 种。
@@ -1333,12 +1522,13 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
     // 其余按输入形状分桶(std::map 同形状连续), 最小化 resizeSession 次数。
     std::map<std::pair<int, int>, std::vector<TileJob>> groups;
     uint totalInfer = 0;
-    for (uint yi = 0; yi < ny; yi++) {
-        for (uint xi = 0; xi < nx; xi++) {
+    for (size_t ridx = 0; ridx < bestRects.size(); ridx++) {
+        {
+            const TileRect &rc = bestRects[ridx];
             TileJob tj;
-            tj.xi = xi; tj.yi = yi;
-            tj.x0 = colOffs[xi]; tj.y0 = rowOffs[yi];
-            tj.w = colW[xi]; tj.h = rowH[yi];
+            tj.xi = (uint)ridx; tj.yi = 0;
+            tj.x0 = rc.x0; tj.y0 = rc.y0;
+            tj.w = rc.w; tj.h = rc.h;
             if (!inMask.empty()) {
                 cv::Mat maskTile = inMask(cv::Rect(tj.x0, tj.y0, tj.w, tj.h));
                 if (cv::countNonZero(maskTile) == 0) {
@@ -1353,20 +1543,18 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
                     continue;
                 }
             }
-            // 每侧上下文: 图像外侧边用(可降级的) pxe/pye, 接缝侧恒用 p
-            const int cl = (xi == 0) ? pxe : p;          // 左侧
-            const int cr = (xi + 1 == nx) ? pxe : p;     // 右侧
-            const int ct = (yi == 0) ? pye : p;          // 上侧
-            const int cb = (yi + 1 == ny) ? pye : p;     // 下侧
+            // 每侧上下文由方案给定: 图像外侧边用(可降级的) pxe/pye, 接缝侧恒用 p
+            const int cl = rc.cl, cr = rc.cr, ct = rc.ct, cb = rc.cb;
             tj.inW = fixedShape ? (int)tilesize : tj.w + cl + cr;
             tj.inH = fixedShape ? (int)tilesize : tj.h + ct + cb;
             if (!fixedShape) {
                 // 正方形 snap: 真跑形状必须出自探针验证过的集合。MNN OpenCL 存在
                 // 形状相关坏核(267²/268²/280²/312² 定点 -38/-52, 64 倍数方块全过),
                 // 任意未验证形状都可能中招, 与尺寸大小无关(312 炸而 349 过)。
-                // inW/inH 取 max 后统一 snap 到安全 rung(≤tilesize, 内存不超预算);
+                // inW/inH 取 max 后统一 snap 到安全 rung(≤shapeTile, 内存不超预算);
                 // 多出部分进 rpad/bpad 零填充(已有机制), 有效区与接缝位置不变。
-                const int sn = snapRung(std::max(tj.inW, tj.inH));
+                int sn = snapRung(std::max(tj.inW, tj.inH));
+                if (sn > shapeTile) sn = shapeTile;   // 防御: 方案枚举已保证不越界
                 tj.inW = sn;
                 tj.inH = sn;
             }
@@ -1396,9 +1584,9 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
     }
 
     fprintf(stderr,
-        "process tiles: %u infer + %u skipped (grid %ux%u), maxTile: %d, prepadding: %d (outer %d/%d), input shapes: %zu%s\n",
-        totalInfer, skiped_tile, nx, ny, tilesize, p, pxe, pye, groups.size(),
-        fixedShape ? " [fixed-shape]" : "");
+        "process tiles: %u infer + %u skipped (plan %s, %zu rects), maxTile: %d, prepadding: %d (outer %d/%d), input shapes: %zu%s\n",
+        totalInfer, skiped_tile, planName.c_str(), bestRects.size(), tilesize, p, pxe, pye,
+        groups.size(), fixedShape ? " [fixed-shape]" : "");
     // 形状明细: 诊断"同形状不同耗时"必看(实际推理形状 = resizeTensor 的形状)
     for (auto &kv : groups)
         fprintf(stderr, "  shape %dx%d x%zu tiles\n", kv.first.first, kv.first.second, kv.second.size());
@@ -1494,6 +1682,9 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
     int curW = 0, curH = 0;
 #ifdef MNN_LOAD_PROFILE
     double prof_resize = 0;
+    // 真实 GPU 执行时间: runSession 只提交(异步), 完成等待发生在读回输出张量时。
+    // 故 gpu(含 D2H 拷贝+通道合并) 才是"推理耗时", 而 post 是纯 CPU 后处理。
+    double prof_gpu = 0;
 #endif
     auto resizeTo = [&](int w, int h) {
         if (w == curW && h == curH)
@@ -1616,6 +1807,17 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
     };
 
     uint doneCnt = skiped_tile;   // 已完成 tile 数(含 mask 跳过)
+    // 形状分桶处理顺序: 默认**大形状优先**。理由: 大形状占绝大部分耗时, 先跑可避开
+    // "小形状先跑 → 大形状单块耗时近乎翻倍"的现象(实测 256: 674ms → 778ms 甚至 1509ms)。
+    // 机制已定位: 首 tile 前的 refreshSession 之后必须只做**一次** resize; 若预 resize 的
+    // 形状与实际首组不一致, 首组就要多吃一次 resize, 会话随之进入"慢窗"
+    // (旧注释早已记录"真跑首窗=2 次 resize 已证实偏色", 这里补充其性能后果)。
+    // 故预 resize 必须指向**实际先处理**的那一组(见下方 preResize)。
+    // MNN_SR_ASC=1 回到升序(诊断对照用)。
+    static const bool ascShapeOrder = [] {
+        const char *e = getenv("MNN_SR_ASC");
+        return e && e[0] == '1';
+    }();
     // 首 tile 前刷新: load 会话自带 load 形状(真跑首窗=2 次 resize, 已证实偏色),
     // 刷新后每窗恒为 1 resize + ≤2 推理(已验证干净的包络)。调优/CPU 路径跳过。
     if (canRefresh && !groups.empty()) {
@@ -1625,10 +1827,15 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
             cancelFlag_ = true;
             return -1;
         }
-        // 首组形状立即 resize(同触发点逻辑, 避免新会话停留默认形状)
-        resizeTo(groups.begin()->first.first, groups.begin()->first.second);
+        // 首组形状立即 resize(同触发点逻辑, 避免新会话停留默认形状)。
+        // 必须与下面的处理顺序一致, 否则首组多吃一次 resize(见上)。
+        const std::pair<int, int> &firstKey =
+            ascShapeOrder ? groups.begin()->first : groups.rbegin()->first;
+        resizeTo(firstKey.first, firstKey.second);
     }
-    for (auto &kv : groups) {
+    // 本次运行按形状累计的 {块数, 墙钟秒}: 处理结束后刷新缓存里的单块耗时(设备状态自校正)
+    std::map<int, std::pair<long long, double>> shapeCost;
+    auto runGroup = [&](std::pair<const std::pair<int, int>, std::vector<TileJob>> &kv) -> int {
         const int gw = kv.first.first, gh = kv.first.second;
         std::vector<TileJob> &jobs = kv.second;
         resizeTo(gw, gh);
@@ -1654,9 +1861,12 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
 
             // 输入拷贝失败(host/device 布局不符等): 继续推理会把上一 tile 的残留数据当成输入,
             // 输出是"看起来正常"的错块, 必须中止。
+            // 计时(功能用, 非诊断, 不受 MNN_LOAD_PROFILE 影响): 与 probe 的 infer 字段同窗口
+            // (copyFromHostTensor + runSession + 读回输出), 处理结束后用它刷新缓存里的单块耗时。
+            const high_resolution_clock::time_point tp_tile0 = high_resolution_clock::now();
             if (!interpreter_input->copyFromHostTensor(cur)) {
-                fprintf(stderr, "\n[err] copyFromHostTensor failed at tile (%u,%u) shape %dx%d\n",
-                        tj.xi, tj.yi, tj.inW, tj.inH);
+                fprintf(stderr, "\n[err] copyFromHostTensor failed at tile #%u (%d,%d)+%dx%d shape %dx%d\n",
+                        tj.xi, tj.x0, tj.y0, tj.w, tj.h, tj.inW, tj.inH);
                 runFailed_ = true;
                 cancelFlag_ = true;   // PfGuard 负责 join 预取线程
                 return -1;
@@ -1667,8 +1877,8 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
             // 且 process 末尾会把半成品调优结果写进 cache。这里中止, 让失败可见。
             MNN::ErrorCode runRet = interpreter->runSession(session);
             if (runRet != MNN::NO_ERROR) {
-                fprintf(stderr, "\n[err] runSession failed: %s, tile (%u,%u) shape %dx%d\n",
-                        mnn_error_name(runRet), tj.xi, tj.yi, tj.inW, tj.inH);
+                fprintf(stderr, "\n[err] runSession failed: %s, tile #%u (%d,%d)+%dx%d shape %dx%d\n",
+                        mnn_error_name(runRet), tj.xi, tj.x0, tj.y0, tj.w, tj.h, tj.inW, tj.inH);
                 runFailed_ = true;
                 cancelFlag_ = true;
                 return -1;
@@ -1678,6 +1888,18 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
             tp_stage = high_resolution_clock::now();
 #endif
             cv::Mat outputTile = TensorToCvMat();
+            {
+                // 按形状累计"块数 + 墙钟": 缓存自校正的输入(见 process 末尾的刷新)
+                const double dt = duration_cast<duration<double>>(
+                    high_resolution_clock::now() - tp_tile0).count();
+                auto &st = shapeCost[tj.inW];
+                st.first++;
+                st.second += dt;
+            }
+#ifdef MNN_LOAD_PROFILE
+            prof_gpu += duration_cast<duration<double>>(high_resolution_clock::now() - tp_stage).count();
+            tp_stage = high_resolution_clock::now();
+#endif
 
 
             if (!scale_checked) {
@@ -1693,8 +1915,10 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
                         this->interp_scale = static_cast<float>(scale) / actual_model_scale;
                         if (this->interp_scale < 1.0f)
                             fprintf(stderr,
-                                "\n[downscale] model x%.2f -> target x%d (interp x%.2f, INTER_AREA)\n",
-                                actual_model_scale, scale, this->interp_scale);
+                                "\n[downscale] model x%.2f -> target x%d (interp x%.2f, %s)\n",
+                                actual_model_scale, scale, this->interp_scale,
+                                this->downscaleFilter == cv::INTER_LANCZOS4 ? "LANCZOS4" :
+                                this->downscaleFilter == cv::INTER_CUBIC    ? "CUBIC" : "AREA");
                         else
                             fprintf(stderr,
                                 "\n[upscale] model x%.2f -> target x%d (interp x%.2f, INTER_CUBIC)\n",
@@ -1705,11 +1929,11 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
             }
 
             // Apply interpolation if a scale mismatch was found:
-            // 缩小用 AREA(质量最优), 放大用 CUBIC(保持旧行为)
+            // 缩小用 -I 指定的核(默认 AREA 面积平均, 无振铃), 放大恒用 CUBIC(保持旧行为)
             if (std::abs(this->interp_scale - 1.0f) > 1e-5) {
                 cv::Mat tempTile;
                 // Resize the model's output to match the target scale
-                int interp_flag = (this->interp_scale < 1.0f) ? cv::INTER_AREA : cv::INTER_CUBIC;
+                int interp_flag = (this->interp_scale < 1.0f) ? this->downscaleFilter : cv::INTER_CUBIC;
                 cv::resize(outputTile, tempTile, cv::Size(), this->interp_scale, this->interp_scale, interp_flag);
                 outputTile = tempTile;
             }
@@ -1729,8 +1953,8 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
             // 坏图不落盘、进程非零退出。真机照片输入经模型不可能产出全零 tile。
             if (cv::countNonZero(outputTile.reshape(1)) == 0) {
                 fprintf(stderr,
-                    "\n[err] corrupt zero tile (%u,%u) shape %dx%d, likely GPU alloc failure; aborting without output\n",
-                    tj.xi, tj.yi, tj.inW, tj.inH);
+                    "\n[err] corrupt zero tile #%u (%d,%d)+%dx%d shape %dx%d, likely GPU alloc failure; aborting without output\n",
+                    tj.xi, tj.x0, tj.y0, tj.w, tj.h, tj.inW, tj.inH);
                 runFailed_ = true;
                 cancelFlag_ = true;   // PfGuard 负责 join 预取线程
                 return -1;
@@ -1767,10 +1991,10 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
                 // 注意: 不能把权重在有效区内衰减到 0(旧实现) —— 接缝两侧同时趋 0 造成零覆盖,
                 // 归一化守卫(w>0.5)跳过后暴露未初始化输出, 表现为每条 tile 边界的黑边。
                 const int Ov = p * scale;
-                int dstX = out_x0 - ((tj.xi > 0) ? Ov : 0);
-                int dstY = out_y0 - ((tj.yi > 0) ? Ov : 0);
-                int dstX2 = out_x0 + out_tile_w + ((tj.xi + 1 < nx) ? Ov : 0);
-                int dstY2 = out_y0 + out_tile_h + ((tj.yi + 1 < ny) ? Ov : 0);
+                int dstX = out_x0 - ((tj.x0 > 0) ? Ov : 0);
+                int dstY = out_y0 - ((tj.y0 > 0) ? Ov : 0);
+                int dstX2 = out_x0 + out_tile_w + ((tj.x0 + tj.w < inWidth) ? Ov : 0);
+                int dstY2 = out_y0 + out_tile_h + ((tj.y0 + tj.h < inHeight) ? Ov : 0);
                 if (dstX < 0) dstX = 0;
                 if (dstY < 0) dstY = 0;
                 if (dstX2 > outWidth) dstX2 = outWidth;
@@ -1805,9 +2029,9 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
                     for (int xx = 0; xx < wW; xx++) {
                         float wx = 1.0f;
                         if (ramp > 0) {
-                            if (tj.xi > 0)
+                            if (tj.x0 > 0)
                                 wx = std::min(wx, ((covDstX + xx) - (v0x - Ov)) / ramp);
-                            if (tj.xi + 1 < nx)
+                            if (tj.x0 + tj.w < inWidth)
                                 wx = std::min(wx, ((v1x + Ov) - (covDstX + xx)) / ramp);
                             if (wx < 0) wx = 0; else if (wx > 1) wx = 1;
                         }
@@ -1824,9 +2048,9 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
                     {
                         float wy = 1.0f;
                         if (ramp > 0) {
-                            if (tj.yi > 0)
+                            if (tj.y0 > 0)
                                 wy = std::min(wy, ((covDstY + yy) - (v0y - Ov)) / ramp);
-                            if (tj.yi + 1 < ny)
+                            if (tj.y0 + tj.h < inHeight)
                                 wy = std::min(wy, ((v1y + Ov) - (covDstY + yy)) / ramp);
                             if (wy < 0) wy = 0; else if (wy > 1) wy = 1;
                         }
@@ -1854,16 +2078,16 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
                 end - time_print_progress).count();
             // 进度回调（JNI 桥接使用）：每个 tile 完成后上报 (已完成含跳过, 总数, 当前tile有效宽, 当前tile有效高)；
             // 返回 false 表示请求取消，提前退出整个处理
-            if (progressCallback_ && !progressCallback_(static_cast<int>(doneCnt), static_cast<int>(nx * ny), tj.w, tj.h))
+            if (progressCallback_ && !progressCallback_(static_cast<int>(doneCnt), static_cast<int>(bestRects.size()), tj.w, tj.h))
             {
                 fprintf(stderr, "progress callback cancel requested\n");
                 cancelFlag_ = true;   // worker 感知后丢弃在途任务, PfGuard 负责 join
                 return -1;
             }
-            if (time_span_print_progress > 0.5 || doneCnt == (uint)nx * ny) {
-                double progress = (double)doneCnt / ((double)nx * ny);
+            if (time_span_print_progress > 0.5 || doneCnt == (uint)bestRects.size()) {
+                double progress = (double)doneCnt / ((double)bestRects.size());
                 // progress2 用于计算剩余时间，由于跳过的tile不会运行这段函数，因此不会出现分母为0或者分子为0的情况
-                double progress2 = (doneCnt - skiped_tile) / (double)(nx * ny - skiped_tile);
+                double progress2 = (doneCnt - skiped_tile) / (double)(bestRects.size() - skiped_tile);
                 double time_span = duration_cast<duration<double>>(end - begin).count();
 #ifdef __ANDROID__
                 fprintf(stderr, "%5.2f%%\t[%5.2fs /%5.2f ETA]\n", progress * 100, time_span,
@@ -1891,6 +2115,14 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
             // 周期重建只是纯开销。首 tile 前刷新保留(固定首窗包络, 防偏色)。
 
         }
+        return 0;   // 返回值仅用于提前中止的语义(调用方忽略); 显式给全路径返回值, 避免 -Wreturn-type
+    };
+    if (ascShapeOrder) {
+        for (auto &kv : groups)
+            runGroup(kv);
+    } else {
+        for (auto it = groups.rbegin(); it != groups.rend(); ++it)
+            runGroup(*it);
     }
 
 #ifndef __ANDROID__
@@ -1947,8 +2179,20 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
 
 
 #ifdef MNN_LOAD_PROFILE
-    fprintf(stderr, "[profile] load=%.3fs infer=%.3fs post=%.3fs resize=%.3fs (infer tiles=%u, shapes=%zu)\n",
-            prof_load, prof_infer, prof_post, prof_resize, totalInfer, shapeCount);
+    fprintf(stderr, "[profile] load=%.3fs infer=%.3fs gpu=%.3fs post=%.3fs resize=%.3fs (infer tiles=%u, shapes=%u)\n",
+            prof_load, prof_infer, prof_gpu, prof_post, prof_resize, totalInfer, shapeCount);
+    // 每形状单块墙钟: 代价模型的自变量, 也是"同形状不同耗时"的唯一可见证据。
+    // 括号里是代价模型本次实际用的值(缓存里的历史最优); 两者差距 = 设备状态偏离最优的快照。
+    for (const auto &kv : shapeCost) {
+        const double measuredMs = kv.second.second * 1000.0 / (double)kv.second.first;
+        auto mi = rungInferMs_.find(kv.first);
+        if (mi != rungInferMs_.end() && mi->second > 0.0)
+            fprintf(stderr, "[shapecost] %d: %lld tiles, %.0fms/tile (model %.0fms)\n",
+                    kv.first, kv.second.first, measuredMs, mi->second);
+        else
+            fprintf(stderr, "[shapecost] %d: %lld tiles, %.0fms/tile (no model cost)\n",
+                    kv.first, kv.second.first, measuredMs);
+    }
 #endif
 
     // 把 GPU 调优结果写回 cache 文件: WIDE 调优在首次 resizeSession/推理时才真正执行,
@@ -1981,6 +2225,55 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
                 fprintf(stderr, "write tuned marker failed: %s\n", tunedPath.c_str());
             }
         }
+    }
+
+    // ---- 用真实负载刷新缓存里的每档"单块耗时"(配合缓存的动态切块) ----
+    // 形状选择依赖每档单块墙钟, 而它随设备状态(热/GPU 频率)漂移最高 ~1.7 倍, 缓存的旧值可能
+    // 已经误导选择。生产运行本身就是一次高质量测量(同一形状、真实负载、块数远多于探测的
+    // 单块), 故把它回写缓存: 下次运行的选择自动贴近当前设备状态, 无需重探。
+    // 只采纳"单一形状且块数足够"的测量: 块数少时首块 JIT 占比过大, 多形状时无法归因。
+    //
+    // 更新规则 = **只取最优值(单调取小, 永不上调)**:
+    //   单块耗时在设备状态之间跳变(实测同一配置两次运行相差 47%: 26.0s vs 38.1s; 同一 shape
+    //   的单块墙钟在 674ms / 1155ms 两态之间跳)。若允许上调, 一次慢状态测量就会抬高代价模型,
+    //   把形状选择**下调**到更小的档 —— 实测发生过: 一次坏测量写入 256:1306 后, 后续所有运行
+    //   都改选 128, 而且要连续多次快状态运行才爬得回来。取 min 则选择只会向更优档移动, 单次
+    //   坏测量只能被忽略(旧的 ±25% 限幅只是把这条中毒路径放慢, 并未消除)。
+    //   附带好处: 首跑 JIT 造成的偏大值自然被丢弃, 收敛到暖机稳态代价(探针 infer 含一次性
+    //   初始化, 对小形状可高估一倍, 实测小模型 shape128 探针 66ms vs 生产 31ms)。
+    // 已知代价: 缓存记录的是"历来最快"而非"当下"。设备若**长期**变慢, 选择会偏向大档
+    //   (实测慢状态 1024²: 256=30.4s vs 128=26.0s, 约 17% 损失), 此时删掉 <model>.tile<tag>
+    //   重新探测才会刷新。取舍: 宁可少赚, 也不要被一次坏测量锁死在错档。
+    // 死区 2%: 改进幅度小于此值不更新(同状态逐档重复性实测 ±0.5%), 避免缓存文件被噪声反复改写。
+    if (autoTile && !runFailed_ && !modelpath_.empty() && !shapeCost.empty()) {
+        bool refreshed = false;
+        for (const auto &kv : shapeCost) {
+            const int shape = kv.first;
+            const long long tiles = kv.second.first;
+            if (tiles < 8) continue;                    // 块数太少: JIT/启动噪声占比过大
+            if (shape < 64 || shape % 64 != 0) continue; // 只认 rung 形状
+            double perTileMs = kv.second.second * 1000.0 / (double)tiles;
+            if (!(perTileMs > 0.0)) continue;
+            auto it = rungInferMs_.find(shape);
+            const double oldMs = (it != rungInferMs_.end()) ? it->second : -1.0;
+            if (oldMs > 0.0 && perTileMs >= oldMs * 0.98) {
+                // 未优于已记录的最优值 2% 以上: 保留最优值, 本次测量仅作诊断(慢状态证据)
+                if (perTileMs > oldMs * 1.05)
+                    fprintf(stderr, "shape cost: %d %.0fms/tile measured, keep %.0fms best (%.2fx, slower)\n",
+                            shape, perTileMs, oldMs, perTileMs / oldMs);
+                continue;
+            }
+            rungInferMs_[shape] = perTileMs;
+            refreshed = true;
+            if (oldMs > 0.0)
+                fprintf(stderr, "shape cost: %d %.0fms -> %.0fms/tile (%lld tiles, new best)\n",
+                        shape, oldMs, perTileMs, tiles);
+            else
+                fprintf(stderr, "shape cost: %d %.0fms/tile (%lld tiles, new)\n",
+                        shape, perTileMs, tiles);
+        }
+        if (refreshed)
+            writeTileCache(modelpath_);
     }
 
     return 0;
