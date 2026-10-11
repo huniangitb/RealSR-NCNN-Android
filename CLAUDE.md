@@ -4,8 +4,44 @@
 
 ### 提交与分支
 - 工作区(feat/mnn-backend):`59b7f93` 稀疏探测/水位回传/Vulkan maxAlloc 余量 → `842767f` v4 切块缓存按当前 -A 现算 → `a26bf46` GUI -A 透传 + 单元测试 → `f2c09d6` 自底向上探测 + OpenCL 回退即停 → 判据设备自适应(基准档位)+ 回传文件落盘目录修复。
-- MNN fork(`~/MNN-3.6.1-tune`,分支 `mnnsr-accounting`,基于 alibaba/MNN 3.6.1 `d407447`):`6096114` 进程级显存统计(MEMORY_LIVE=6/PEAK=7)+ 全局调优进度回调 + Vulkan maxAlloc 暴露 + GeometryCrop 负 pad 修复。
+- MNN 运行时(2026-10-11 起):**主线** `alibaba/MNN master` @ `9c17887` + MNNSR 补丁,见下「MNN 运行时迁移到主线」。旧 fork(`~/MNN-3.6.1-tune`,分支 `mnnsr-accounting`,`6096114`,基于 3.6.1 `d407447`)仅作历史备份:进程级显存统计(MEMORY_LIVE=6/PEAK=7)+ 全局调优进度回调 + Vulkan maxAlloc 暴露 + GeometryCrop 负 pad 修复。
 - GUI 资源 `app/src/main/assets/` 被 .gitignore:二进制(mnnsr-ncnn / libMNN*.so)不入库,构建需自行产出并拷入。
+
+### MNN 运行时迁移到主线(2026-10-11)
+- **来源变更**:MNNSR 的 MNN 从 3.6.1 fork(`~/MNN-3.6.1-tune` / `mnnsr-accounting`)改为
+  **主线** `alibaba/MNN master` @ `9c17887`(2026-10-09)。补丁、构建脚本与说明在
+  `RealSR-NCNN-Android-CLI/MNN-SR/mnn/`(`mnnsr-mainline.patch` + `build-mnn-android.sh` + README)。
+- **不碰用户的主线克隆**:迁移时 `~/MNN-master` 工作树带有另一项 Hexagon 调试改动(51 文件未提交)、
+  且比远程落后 14 个提交,故脚本一律"复制到 `.dl-tmp/mnn-build-src` 再打补丁";`--rev <sha>` 模式
+  直接下载该修订的 pristine tarball(本机 git 协议被拦,**HTTPS codeload 可用**)。
+- **仍需的 fork 补丁(4 项)**:① `setGpuTuneProgressCallback/Total` 全局调优进度(OpenCL+Vulkan 触发,
+  **唯一编译期依赖**);② `SessionInfoCode::MEMORY_LIVE=6/PEAK=7` 进程级显存
+  (`source/core/ProcessMemory.*` + OpenCL 各池注册,池活存复用上游 `residentSize()`);
+  ③ `GeometryCrop` 负 pad 裁剪不得走 `makeFullRef`;④ 桌面 Linux 构建去掉 `-D__STRICT_ANSI__`。
+- **上游已吸收、不再需要的 fork 补丁**:动态池显存计入 `getSessionInfo(MEMORY)`(#4784)、
+  OpenCL int32 Reduction / 不支持形状回退(#4695、cda4a6f44)、Winograd 缓冲上限(#4783)、
+  调优容错与有符号代价(#fe15068b6)、9 处算子内存安全(#4384)。
+- **产物与验证(2026-10-11)**:`3rdparty/mnn_android/arm64-v8a/` 三个 .so 已换为主线构建
+  (strip 后 libMNN.so 2659976B `ac72c540…`、libMNN_CL.so 2323856B `7066bb6a…`、
+  libMNN_Vulkan.so 785776B `2b36cc00…`;旧 fork 版存 `*.bak-fork-20261011`),`include/MNN/` 同步刷新;
+  `mnnsr-ncnn`(6528104B,`e67dee37…`)用新库重链并已由 POST_BUILD 复制进 GUI assets(与 3rdparty 三件套 md5 一致)。
+  上述产物由 `build-mnn-android.sh --rev 9c17887… --install` **端到端复现**(补丁干净应用、体积逐字节相同)。
+  - 符号面:`libMNN.so` 导出 `MNNRegisterPool/MNNProcessLiveSize/MNNProcessPeakSize/fireGpuTuneProgress/
+    setGpuTuneProgressCallback`,CL/Vulkan 以未定义符号引用它们(跨 .so 解析成立);
+    libc++ `std::__ndk1` 未定义符号 29/29 由随包 `libc++_shared.so` 提供。
+  - 主机侧(桌面 CPU 构建):大/小模型推理校验和与 3.6.1 fork 桌面库**逐位一致**;
+    `MEMORY_LIVE/PEAK` 在 CPU 后端返回 0.0(仅 OpenCL 池注册,语义正确,不报错)。
+  - `GeometryCrop` 修复**正负对照**(主机侧):打补丁的主线库 `PAD_TEST: PASS`;**把该 hunk 回退后同一用例
+    段错误退出(rc=139)** → 用例非空、修复有效。另:未打补丁的主线在本机 GCC16 上桌面构建
+    **直接编译失败**(`__int128`/std::numeric_limits 重定义)→ 第 ④ 项补丁是桌面构建的必需项。
+- **同步到远程最新是否有收益:对 SR 推理≈0**。本地 `~/MNN-master`(024a946)落后远程 HEAD(9c17887)
+  14 个提交,其中只有 2 个 Vulkan 修复可能相关(`12442442d` 大图描述符池崩溃、`7dd3266fd` 多图 softmax
+  走 buffer),其余为 Metal/Converter/LLM/RISC-V/文档;**OpenCL 与 geometry 零改动**,CPU 侧仅
+  `CPUDynamicQuant`(LLM 量化算子)。故默认 OpenCL 后端同步与否无差别;Vulkan 后端可顺带拿到那 2 个修复。
+  真正收益来自"3.6.1 → 主线"这一步(见上"上游已吸收")。
+- **待真机**:上游 OpenCL 调优内部改动较大(`abb40b850` 运行时调优、`fe15068b6` 调优容错/有符号代价),
+  自动切块与探测的形状代价是否漂移需在 Adreno 上 A/B。本次**无设备**(adb 无设备、无 AVD),
+  故只做到交叉编译 + 链接 + 主机侧功能/数值验证。
 
 ### 余量缓存 v4 → v5(2026-09-19 v4 验收;2026-09-20 升 v5 加每档单块耗时)
 - 背景:v3 缓存存的是**已扣余量的最终 tile**,缓存命中时新 `-A` 被静默忽略(实测 `-A 2` 仍用 256)——GUI 余量开关形同虚设。
@@ -477,7 +513,7 @@
 
 ### 设备与工具
 - 真机 adb(USB):`64a4bad0`(OPD2404,骁龙 8 Gen3,横屏 3000×2120);测试环境 `/data/local/tmp/mnnsr_test/`(mnnsr-diag=已验收二进制、mnnsr-v4=v4 验证二进制、模型、测试图)。旧记录 192.168.6.106:46115 已不适用。
-- 本地构建:CLI `cmake --build /tmp/opencode/mnnsr-build`(源目录=MNN-SR/src/main/jni,Release;产物 mnnsr-ncnn);GUI `./gradlew :app:assembleRelease`;单元测试 `./gradlew :app:testDebugUnitTest`。二进制需手动拷入 `RealSR-NCNN-Android-GUI/app/src/main/assets/realsr/`(该目录 gitignore)。
+- 本地构建:CLI 交叉编译(NDK 29)`cmake -G "Unix Makefiles" -DCMAKE_TOOLCHAIN_FILE=<ndk>/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DCMAKE_BUILD_TYPE=Release -S RealSR-NCNN-Android-CLI/MNN-SR/src/main/jni -B .dl-tmp/mnnsr-build-mainline && make -j4`(产物 mnnsr-ncnn;POST_BUILD 自动把 mnnsr-ncnn + libMNN*.so 拷进 GUI assets,无需手动);MNN 运行时重建见 `MNN-SR/mnn/build-mnn-android.sh`;GUI `./gradlew :app:assembleRelease`;单元测试 `./gradlew :app:testDebugUnitTest`。GUI 资源目录 `app/src/main/assets/` 仍为 gitignore。
 - 探测缓存 `.tile<tag>` 现为 **v5**(`v5 <maxSafe> <adaptiveMargin> <rung:单块ms,...>`,未知记 -1),
   改 `-A` 立即生效、零重探;v4 仍可读(无耗时 → 退回"最大安全档",一次真实运行后自动升级为 v5);
   v1/v2/v3 一律重探。

@@ -1,0 +1,819 @@
+diff -ruN '--exclude=*.orig' '--exclude=*.rej' mnn-pristine/CMakeLists.txt mnn-master-src/CMakeLists.txt
+--- mnn-pristine/CMakeLists.txt	2026-10-09 17:46:14.000000000 +0800
++++ mnn-master-src/CMakeLists.txt	2026-10-11 11:20:52.415336633 +0800
+@@ -389,7 +389,10 @@
+ endif()
+ 
+ if(CMAKE_SYSTEM_NAME MATCHES "^Linux")
+-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -D__STRICT_ANSI__")
++    # NOTE: -D__STRICT_ANSI__ was removed here: with GCC/Clang >= 14 libstdc++
++    # headers it triggers a redefinition of __int128 helpers when both C and C++
++    # std headers (<stdlib.h> + <cstdlib>) are included. Desktop-only; the
++    # Android (NDK) build is unaffected (CMAKE_SYSTEM_NAME=Android).
+     if(CMAKE_SYSTEM_PROCESSOR MATCHES "^armv7")
+         add_definitions(-mfpu=neon)    #please define in project/cross-compile/arm.toolchain.cmake
+     endif()
+diff -ruN '--exclude=*.orig' '--exclude=*.rej' mnn-pristine/include/MNN/Interpreter.hpp mnn-master-src/include/MNN/Interpreter.hpp
+--- mnn-pristine/include/MNN/Interpreter.hpp	2026-10-09 17:46:14.000000000 +0800
++++ mnn-master-src/include/MNN/Interpreter.hpp	2026-10-11 11:18:59.066374501 +0800
+@@ -460,7 +460,11 @@
+         /** Mode / NumberThread, int* */
+         THREAD_NUMBER = 4,
+ 
+-        ALL
++        ALL,
++        /** Live GPU memory held by this process (MB, all sessions), float* */
++        MEMORY_LIVE = 6,
++        /** Peak live GPU memory observed by any query (MB, all sessions), float* */
++        MEMORY_PEAK = 7
+     };
+ 
+     /**
+@@ -537,6 +541,28 @@
+     void logForRunSession(const Session* session, float time, const char* api) const;
+ #endif
+ };
++
++/**
++ * @brief Set a global callback for GPU autotuning progress (OpenCL/Vulkan).
++ *
++ * The GPU backends perform per-operator LWS/parameter autotuning on first
++ * inference (benchmarking many candidate configurations on the GPU), which can
++ * take a long time for large models. This callback lets the host observe that
++ * progress without touching any backend internal class.
++ *
++ * @param cb callback(done, total): done is the number of tuning sessions
++ * completed so far (monotonic); total is an estimate or -1 if unknown.
++ * The callback is invoked from whichever MNN internal thread performs the
++ * tuning, so the host must marshal it onto its UI thread if needed.
++ */
++MNN_PUBLIC void setGpuTuneProgressCallback(const std::function<void(int done, int total)>& cb);
++/**
++ * @brief Optional: supply an estimated total tuning-session count so the host
++ * can render a percentage (done/total). If not set, the backend
++ * auto-estimates total from the number of executions created at schedule time.
++ * Should be called after loading the model and before the first inference.
++ */
++MNN_PUBLIC void setGpuTuneProgressTotal(int total);
+ } // namespace MNN
+ 
+ #endif /* Interpreter_hpp */
+diff -ruN '--exclude=*.orig' '--exclude=*.rej' mnn-pristine/source/backend/opencl/core/BufferPool.hpp mnn-master-src/source/backend/opencl/core/BufferPool.hpp
+--- mnn-pristine/source/backend/opencl/core/BufferPool.hpp	2026-10-09 17:46:14.000000000 +0800
++++ mnn-master-src/source/backend/opencl/core/BufferPool.hpp	2026-10-11 11:20:00.361680149 +0800
+@@ -14,6 +14,7 @@
+ #include <memory>
+ #include <vector>
+ #include "core/NonCopyable.hpp"
++#include "core/ProcessMemory.hpp"
+ #include "backend/opencl/core/runtime/OpenCLWrapper.hpp"
+ 
+ namespace MNN {
+@@ -24,10 +25,14 @@
+     std::shared_ptr<cl::Buffer> buffer;
+ };
+ 
+-class BufferPool : public NonCopyable {
++class BufferPool : public NonCopyable, public PoolLiveCounter {
+ public:
+     BufferPool(cl::Context& context, cl_mem_flags flags) : mContext(context) {
+         mFlag = flags;
++        MNNRegisterPool(this);
++    }
++    ~BufferPool() {
++        MNNUnregisterPool(this);
+     }
+ 
+     cl::Buffer* alloc(size_t size, bool separate = false);
+@@ -39,6 +44,10 @@
+     // releaseFreeList or clear. Unlike mTotalSize this shrinks when memory is handed back,
+     // so it is what getSessionInfo(MEMORY) should report.
+     size_t residentSize() const;
++    // Process-level accounting hook (see core/ProcessMemory.hpp).
++    size_t poolLiveSize() const override {
++        return residentSize();
++    }
+ 
+ private:
+     std::map<cl::Buffer*, std::shared_ptr<OpenCLBufferNode>> mAllBuffer;
+@@ -49,10 +58,14 @@
+     size_t mTotalSize = 0;
+ };
+ 
+-class BufferExecutionPool : public NonCopyable {
++class BufferExecutionPool : public NonCopyable, public PoolLiveCounter {
+ public:
+     BufferExecutionPool(cl::Context& context, cl::CommandQueue& command, cl_mem_flags flags) : mContext(context), mCommand(command) {
+         mFlag = flags;
++        MNNRegisterPool(this);
++    }
++    ~BufferExecutionPool() {
++        MNNUnregisterPool(this);
+     }
+ 
+     std::shared_ptr<OpenCLBufferNode> alloc(size_t size, bool separate = false);
+@@ -61,6 +74,10 @@
+     void releaseFreeList();
+     size_t totalSize() { return mTotalSize; }
+     size_t residentSize() const;
++    // Process-level accounting hook (see core/ProcessMemory.hpp).
++    size_t poolLiveSize() const override {
++        return residentSize();
++    }
+ private:
+     std::set<std::shared_ptr<OpenCLBufferNode>> mAllBuffer;
+     std::multimap<size_t, std::shared_ptr<OpenCLBufferNode>> mFreeList;
+diff -ruN '--exclude=*.orig' '--exclude=*.rej' mnn-pristine/source/backend/opencl/core/ImagePool.hpp mnn-master-src/source/backend/opencl/core/ImagePool.hpp
+--- mnn-pristine/source/backend/opencl/core/ImagePool.hpp	2026-10-09 17:46:14.000000000 +0800
++++ mnn-master-src/source/backend/opencl/core/ImagePool.hpp	2026-10-11 11:19:59.919657023 +0800
+@@ -12,13 +12,18 @@
+ #include <list>
+ #include <map>
+ #include "core/NonCopyable.hpp"
++#include "core/ProcessMemory.hpp"
+ #include "backend/opencl/core/runtime/OpenCLWrapper.hpp"
+ namespace MNN {
+ namespace OpenCL {
+ 
+-class ImagePool : public NonCopyable {
++class ImagePool : public NonCopyable, public PoolLiveCounter {
+ public:
+     ImagePool(cl::Context& context) : mContext(context) {
++        MNNRegisterPool(this);
++    }
++    ~ImagePool() {
++        MNNUnregisterPool(this);
+     }
+ 
+     cl::Image* alloc(int w, int h, cl_channel_type type, bool separate = false);
+@@ -28,6 +33,10 @@
+     // Bytes still held by the driver, recycled images included: they stay alive until
+     // releaseFreeList or clear. Used to report GPU memory through getSessionInfo(MEMORY).
+     size_t residentSize() const;
++    // Process-level accounting hook (see core/ProcessMemory.hpp).
++    size_t poolLiveSize() const override {
++        return residentSize();
++    }
+ 
+     struct Node {
+         int w;
+diff -ruN '--exclude=*.orig' '--exclude=*.rej' mnn-pristine/source/backend/opencl/core/MmapPool.hpp mnn-master-src/source/backend/opencl/core/MmapPool.hpp
+--- mnn-pristine/source/backend/opencl/core/MmapPool.hpp	2026-10-09 17:46:14.000000000 +0800
++++ mnn-master-src/source/backend/opencl/core/MmapPool.hpp	2026-10-11 11:20:00.650695265 +0800
+@@ -15,6 +15,7 @@
+ #include <memory>
+ #include <vector>
+ #include "core/NonCopyable.hpp"
++#include "core/ProcessMemory.hpp"
+ #include "backend/opencl/core/runtime/OpenCLWrapper.hpp"
+ #include "core/BufferAllocator.hpp"
+ #include "core/MNNFileUtils.h"
+@@ -72,9 +73,14 @@
+     }
+ };
+ 
+-class MmapPool : public NonCopyable {
++class MmapPool : public NonCopyable, public PoolLiveCounter {
+ public:
+-    MmapPool(std::shared_ptr<OpenCLMmapAllocator> origin, cl::Context& context, cl::CommandQueue& command, cl_mem_flags flags, int useCacheMmap, size_t fileSize) : mOrigin(origin), mContext(context), mCommand(command), mFlag(flags), mUseCachedMmap(useCacheMmap), mFileSize(fileSize) {}
++    MmapPool(std::shared_ptr<OpenCLMmapAllocator> origin, cl::Context& context, cl::CommandQueue& command, cl_mem_flags flags, int useCacheMmap, size_t fileSize) : mOrigin(origin), mContext(context), mCommand(command), mFlag(flags), mUseCachedMmap(useCacheMmap), mFileSize(fileSize) {
++        MNNRegisterPool(this);
++    }
++    ~MmapPool() {
++        MNNUnregisterPool(this);
++    }
+     
+     std::shared_ptr<cl::Buffer> allocBuffer(size_t size, bool separate = false);
+     std::shared_ptr<cl::Image> allocImage(size_t w, size_t h, cl_channel_type type, bool separate = false);
+@@ -84,6 +90,17 @@
+     void releaseFreeList();
+     void sync();
+     size_t totalSize() { return mTotalSize; }
++    // Process-level accounting hook: bytes still mapped (free lists included).
++    size_t poolLiveSize() const override {
++        size_t total = 0;
++        for (auto& kv : mAllBuffer) {
++            if (kv.second) total += kv.second->size;
++        }
++        for (auto& kv : mAllImage) {
++            if (kv.second) total += kv.second->size;
++        }
++        return total;
++    }
+     void setRemove(bool remove){
+         mOrigin->setRemove(remove);
+     }
+diff -ruN '--exclude=*.orig' '--exclude=*.rej' mnn-pristine/source/backend/opencl/core/OpenCLBackend.cpp mnn-master-src/source/backend/opencl/core/OpenCLBackend.cpp
+--- mnn-pristine/source/backend/opencl/core/OpenCLBackend.cpp	2026-10-09 17:46:14.000000000 +0800
++++ mnn-master-src/source/backend/opencl/core/OpenCLBackend.cpp	2026-10-11 11:19:42.392731894 +0800
+@@ -778,6 +778,7 @@
+ #ifdef LOG_VERBOSE
+     MNN_PRINT("End OpenCLBackend::onCreate \n");
+ #endif
++    mTuneExecCount++;
+     return exe;
+ }
+ 
+@@ -786,6 +787,12 @@
+ #ifndef ENABLE_OPENCL_TIME_PROFILER
+     mOpenCLRuntime->setCommandQueueProfileEnable();
+ #endif
++    // Auto-estimate autotuning progress total from the number of executions
++    // created at schedule time. Done here (and again in onExecuteBegin) because
++    // some executions perform LWS tuning already during onResize.
++    if (mOpenCLRuntime->getTuneProgressTotal() < 0) {
++        mOpenCLRuntime->setTuneProgressTotal(mTuneExecCount);
++    }
+     // update mUseRecordableQueueSize if hint has changed
+     const int commitNum = mCLRuntime->hint().encorderNumForCommit;
+     uint32_t hintSize = commitNum >= 0 ? commitNum : 10;
+@@ -810,6 +817,11 @@
+     mOpenCLRuntime->mQueueCount = 0;
+     clearRecord();
+     mOpenCLRuntime->clearEvent();
++    // Auto-estimate autotuning progress total from the number of executions
++    // created at schedule time, unless the host already supplied one.
++    if (mOpenCLRuntime->getTuneProgressTotal() < 0) {
++        mOpenCLRuntime->setTuneProgressTotal(mTuneExecCount);
++    }
+ }
+ 
+ void OpenCLBackend::onExecuteEnd() const {
+diff -ruN '--exclude=*.orig' '--exclude=*.rej' mnn-pristine/source/backend/opencl/core/OpenCLBackend.hpp mnn-master-src/source/backend/opencl/core/OpenCLBackend.hpp
+--- mnn-pristine/source/backend/opencl/core/OpenCLBackend.hpp	2026-10-09 17:46:14.000000000 +0800
++++ mnn-master-src/source/backend/opencl/core/OpenCLBackend.hpp	2026-10-11 11:19:42.132718053 +0800
+@@ -199,6 +199,11 @@
+     
+     std::shared_ptr<OpenCLRuntime> mOpenCLRuntime;
+ 
++    // Number of OpenCL executions created at schedule time; used to
++    // auto-estimate the autotuning progress total (set into the runtime
++    // before the first inference run).
++    int mTuneExecCount = 0;
++
+     mutable std::pair<int, std::shared_ptr<cl::Buffer>> mHostBuffer;
+     BackendConfig::PrecisionMode mPrecision;
+     BackendConfig::MemoryMode mMemory;
+diff -ruN '--exclude=*.orig' '--exclude=*.rej' mnn-pristine/source/backend/opencl/core/OpenCLRunningUtils.cpp mnn-master-src/source/backend/opencl/core/OpenCLRunningUtils.cpp
+--- mnn-pristine/source/backend/opencl/core/OpenCLRunningUtils.cpp	2026-10-09 17:46:14.000000000 +0800
++++ mnn-master-src/source/backend/opencl/core/OpenCLRunningUtils.cpp	2026-10-11 11:19:59.729647077 +0800
+@@ -416,6 +416,7 @@
+         tuneInfo.localSize = lws_prefer;
+         tuneInfo.timeCost = min_cost;
+         tunedLws[info] = tuneInfo;
++        runtime->reportTuneProgress();
+     }
+ 
+     return std::make_pair(lws_prefer, min_cost);
+@@ -695,6 +696,7 @@
+         tuneInfo.localSize = lws_prefer;
+         tuneInfo.timeCost = min_cost;
+         tunedLws[info] = tuneInfo;
++        runtime->reportTuneProgress();
+     }
+ 
+     return std::make_pair(lws_prefer, min_cost);
+@@ -736,6 +738,7 @@
+         tuneInfo.localSize = lws;
+         tuneInfo.timeCost = cost_time;
+         tunedLws[info] = tuneInfo;
++        runtime->reportTuneProgress();
+     }
+     return cost_time;
+ }
+@@ -920,6 +923,7 @@
+     tuneInfoStruct.localSize = tuneInfo.first;
+     tuneInfoStruct.timeCost = tuneInfo.second;
+     tunedLws[info] = tuneInfoStruct;
++    runtime->reportTuneProgress();
+ }
+ 
+ } // namespace OpenCL
+diff -ruN '--exclude=*.orig' '--exclude=*.rej' mnn-pristine/source/backend/opencl/core/runtime/OpenCLRuntime.cpp mnn-master-src/source/backend/opencl/core/runtime/OpenCLRuntime.cpp
+--- mnn-pristine/source/backend/opencl/core/runtime/OpenCLRuntime.cpp	2026-10-09 17:46:14.000000000 +0800
++++ mnn-master-src/source/backend/opencl/core/runtime/OpenCLRuntime.cpp	2026-10-11 11:19:42.041713210 +0800
+@@ -24,6 +24,10 @@
+ using namespace CLCache;
+ namespace MNN {
+ 
++// Forward declaration of the global OpenCL autotuning progress callback
++// implemented in libMNN.so (source/core/Interpreter.cpp).
++MNN_PUBLIC void fireGpuTuneProgress(int done, int total);
++
+ extern const std::map<std::string, const char*> OpenCLProgramMap;
+ static std::mutex gCLMutex;
+ static std::weak_ptr<::cl::Context> globalContext;
+@@ -1425,6 +1429,32 @@
+     return (unsigned int)((StopNanos - StartNanos) / 1000.0);
+ }
+ 
++void OpenCLRuntime::setTuneProgressCallback(TuneProgressCallback cb) {
++    std::lock_guard<std::mutex> lock(mTuneProgressMutex);
++    mTuneProgressCallback = std::move(cb);
++    mTuneProgressDone.store(0, std::memory_order_relaxed);
++    mTuneProgressTotal.store(-1, std::memory_order_relaxed);
++}
++
++void OpenCLRuntime::setTuneProgressTotal(int total) {
++    mTuneProgressTotal.store(total, std::memory_order_relaxed);
++}
++
++void OpenCLRuntime::reportTuneProgress() {
++    int done = mTuneProgressDone.fetch_add(1, std::memory_order_relaxed) + 1;
++    int total = mTuneProgressTotal.load(std::memory_order_relaxed);
++    TuneProgressCallback cb;
++    {
++        std::lock_guard<std::mutex> lock(mTuneProgressMutex);
++        cb = mTuneProgressCallback;
++    }
++    if (cb) {
++        cb(done, total);
++    }
++    // Also notify the host-registered global callback (libMNN.so).
++    fireGpuTuneProgress(done, total);
++}
++
+ void OpenCLRuntime::printEventTime() {
+ #ifdef ENABLE_OPENCL_TIME_PROFILER
+     if (mEvents.empty()) {
+diff -ruN '--exclude=*.orig' '--exclude=*.rej' mnn-pristine/source/backend/opencl/core/runtime/OpenCLRuntime.hpp mnn-master-src/source/backend/opencl/core/runtime/OpenCLRuntime.hpp
+--- mnn-pristine/source/backend/opencl/core/runtime/OpenCLRuntime.hpp	2026-10-09 17:46:14.000000000 +0800
++++ mnn-master-src/source/backend/opencl/core/runtime/OpenCLRuntime.hpp	2026-10-11 11:19:41.896705484 +0800
+@@ -9,8 +9,10 @@
+ #ifndef OpenCLRuntime_hpp
+ #define OpenCLRuntime_hpp
+ 
++#include <atomic>
+ #include <condition_variable>
+ #include <deque>
++#include <functional>
+ #include <map>
+ #include <memory>
+ #include <mutex>
+@@ -137,6 +139,23 @@
+     void setCommandQueueProfileEnable();
+     void setCommandQueueProfileDisable();
+ 
++    // Callback for OpenCL autotuning progress. Invoked from whichever MNN
++    // internal thread performs the tuning, each time one kernel/operator
++    // tuning session finishes benchmarking all its LWS/parameter candidates.
++    //   done  - number of tuning sessions completed so far (monotonic).
++    //   total - estimated total sessions, or -1 if unknown.
++    using TuneProgressCallback = std::function<void(int done, int total)>;
++    void setTuneProgressCallback(TuneProgressCallback cb);
++    // Optional: provide an estimated total for progress display (default -1).
++    void setTuneProgressTotal(int total);
++    // Current estimated total (default -1).
++    int getTuneProgressTotal() const {
++        return mTuneProgressTotal.load(std::memory_order_relaxed);
++    }
++    // Internal: advance the progress counter by one tuning session and invoke
++    // the registered callback (no-op when no callback is registered).
++    void reportTuneProgress();
++
+     unsigned int mQueueCount = 0;
+     unsigned int getQueueNum();
+ 
+@@ -262,6 +281,12 @@
+     std::vector<uint8_t> mBuffer;
+     RuntimeInitInfo mInitInfo;
+ 
++    // Autotuning progress callback state.
++    std::function<void(int, int)> mTuneProgressCallback;
++    std::mutex mTuneProgressMutex;
++    std::atomic<int> mTuneProgressDone{0};
++    std::atomic<int> mTuneProgressTotal{-1};
++
+     struct GemmTuneJob {
+         std::vector<uint32_t> gemmSize;
+         int precision;
+diff -ruN '--exclude=*.orig' '--exclude=*.rej' mnn-pristine/source/backend/vulkan/buffer/backend/VulkanBackend.cpp mnn-master-src/source/backend/vulkan/buffer/backend/VulkanBackend.cpp
+--- mnn-pristine/source/backend/vulkan/buffer/backend/VulkanBackend.cpp	2026-10-09 17:46:14.000000000 +0800
++++ mnn-master-src/source/backend/vulkan/buffer/backend/VulkanBackend.cpp	2026-10-11 11:20:35.292477136 +0800
+@@ -8,6 +8,7 @@
+ 
+ #include "VulkanBackend.hpp"
+ #include <algorithm>
++#include <sstream>
+ #include "core/Execution.hpp"
+ #include "core/Macro.h"
+ #include <MNN/Tensor.hpp>
+@@ -160,6 +161,11 @@
+ }
+ 
+ void VulkanBackend::onResizeBegin() {
++    // Some executions perform LWS tuning already during onResize, so also
++    // estimate the progress total here (same as OpenCLBackend).
++    if (mRuntime->getTuneProgressTotal() < 0) {
++        mRuntime->setTuneProgressTotal(mTuneExecCount);
++    }
+ #ifdef ENABLE_VULKAN_TIME_PROFILE
+     if (mTimeProfiler) {
+         mTimeProfiler->reset();
+@@ -296,6 +302,13 @@
+     originExecution->setName(EnumNameOpType(op->type()));
+ #endif
+ 
++    // Only the fused-conv execution (VulkanFuse, registered for OpType_Extra)
++    // performs LWS autotuning in this backend, so it is the one counted
++    // for the tuning-progress total estimate.
++    if (op->type() == OpType_Extra) {
++        mTuneExecCount++;
++    }
++
+     if (mDirect) {
+         return new VulkanBasicExecutionDirect(originExecution);
+     }
+@@ -303,6 +316,11 @@
+ }
+ 
+ void VulkanBackend::onExecuteBegin() const {
++    // Auto-estimate autotuning progress total from the number of executions
++    // created at schedule time, unless the host already supplied one.
++    if (mRuntime->getTuneProgressTotal() < 0) {
++        mRuntime->setTuneProgressTotal(mTuneExecCount);
++    }
+ }
+ 
+ void VulkanBackend::onExecuteEnd() const {
+@@ -624,6 +642,14 @@
+     }
+     
+     pipeline->changePipeline(lws_prefer);
++    // One tuning session (LWS enumeration for this pipeline) finished; report
++    // progress once per (pipeline, gws) pair -- this backend has no tuneMap
++    // cache, so repeated resizes with the same gws would otherwise re-report.
++    std::ostringstream tuneId;
++    tuneId << pipeline->mName << ':' << gws[0] << ',' << gws[1] << ',' << gws[2];
++    if (mTuneReportedKeys.insert(tuneId.str()).second) {
++        mRuntime->reportTuneProgress();
++    }
+     return lws_prefer;
+ }
+ 
+diff -ruN '--exclude=*.orig' '--exclude=*.rej' mnn-pristine/source/backend/vulkan/buffer/backend/VulkanBackend.hpp mnn-master-src/source/backend/vulkan/buffer/backend/VulkanBackend.hpp
+--- mnn-pristine/source/backend/vulkan/buffer/backend/VulkanBackend.hpp	2026-10-09 17:46:14.000000000 +0800
++++ mnn-master-src/source/backend/vulkan/buffer/backend/VulkanBackend.hpp	2026-10-11 11:20:34.851454819 +0800
+@@ -19,6 +19,7 @@
+ #endif
+ 
+ #include <map>
++#include <unordered_set>
+ #include <vector>
+ #include <MNN/ErrorCode.hpp>
+ #include "MNN_generated.h"
+@@ -168,6 +169,11 @@
+     bool mDirect;
+     const VulkanRuntime* mRuntime;
+     bool mUseAutoTune = true;
++    // Number of executions created at schedule time, used to auto-estimate
++    // the autotuning progress total (same approach as OpenCLBackend).
++    int mTuneExecCount = 0;
++    // (pipeline, gws) pairs whose autotuning progress has already been reported.
++    std::unordered_set<std::string> mTuneReportedKeys;
+     static constexpr int kIndirectSegmentOpLimit = 10;
+ 
+     bool mUseFP16{false};
+diff -ruN '--exclude=*.orig' '--exclude=*.rej' mnn-pristine/source/backend/vulkan/image/backend/VulkanBackend.cpp mnn-master-src/source/backend/vulkan/image/backend/VulkanBackend.cpp
+--- mnn-pristine/source/backend/vulkan/image/backend/VulkanBackend.cpp	2026-10-09 17:46:14.000000000 +0800
++++ mnn-master-src/source/backend/vulkan/image/backend/VulkanBackend.cpp	2026-10-11 11:20:21.358767485 +0800
+@@ -118,6 +118,11 @@
+     return true;
+ }
+ void VulkanBackend::onResizeBegin() {
++    // Some executions perform LWS tuning already during onResize, so also
++    // estimate the progress total here (same as OpenCLBackend).
++    if (mRuntime->getTuneProgressTotal() < 0) {
++        mRuntime->setTuneProgressTotal(mTuneExecCount);
++    }
+ #ifdef ENABLE_VULKAN_TIME_PROFILE
+     if (mTimeProfiler) {
+         mTimeProfiler->reset();
+@@ -256,6 +261,14 @@
+     originExecution->setName(EnumNameOpType(op->type()));
+ #endif
+ 
++    // Only conv-type executions perform LWS autotuning in this backend
++    // (VulkanConvolution / VulkanConvolution1x1 / VulkanMatrixMultier4x4),
++    // so they are the ones counted for the tuning-progress total estimate.
++    if (op->type() == OpType_Convolution || op->type() == OpType_ConvolutionDepthwise ||
++        op->type() == OpType_Deconvolution || op->type() == OpType_MatMul) {
++        mTuneExecCount++;
++    }
++
+     if (mDirect) {
+         return new VulkanBasicExecutionDirect(std::shared_ptr<VulkanBasicExecution>(originExecution));
+     }
+@@ -263,6 +276,11 @@
+ }
+ 
+ void VulkanBackend::onExecuteBegin() const {
++    // Auto-estimate autotuning progress total from the number of executions
++    // created at schedule time, unless the host already supplied one.
++    if (mRuntime->getTuneProgressTotal() < 0) {
++        mRuntime->setTuneProgressTotal(mTuneExecCount);
++    }
+     if (!mDirect) {
+         mCmdBuffers.push_back(mCmdBuffer->get());
+     }
+@@ -648,6 +666,8 @@
+     }
+ 
+     tuneMap[tuneKey] = {{lwsOptimal[0], lwsOptimal[1], lwsOptimal[2]}, minCost};
++    // One tuning session (LWS enumeration for this pipeline) finished; report progress.
++    mRuntime->reportTuneProgress();
+ 
+     return lwsOptimal;
+ }
+diff -ruN '--exclude=*.orig' '--exclude=*.rej' mnn-pristine/source/backend/vulkan/image/backend/VulkanBackend.hpp mnn-master-src/source/backend/vulkan/image/backend/VulkanBackend.hpp
+--- mnn-pristine/source/backend/vulkan/image/backend/VulkanBackend.hpp	2026-10-09 17:46:14.000000000 +0800
++++ mnn-master-src/source/backend/vulkan/image/backend/VulkanBackend.hpp	2026-10-11 11:20:21.004749337 +0800
+@@ -121,6 +121,10 @@
+     const VulkanRuntime* mRuntime;
+     std::shared_ptr<VulkanMemoryPool> mDynamicMemoryPool;
+ 
++    // Number of executions created at schedule time, used to auto-estimate
++    // the autotuning progress total (same approach as OpenCLBackend).
++    int mTuneExecCount = 0;
++
+ #ifdef ENABLE_VULKAN_TIME_PROFILE
+     std::shared_ptr<VulkanTimeProfiler> mTimeProfiler;
+ #endif
+diff -ruN '--exclude=*.orig' '--exclude=*.rej' mnn-pristine/source/backend/vulkan/runtime/VulkanRuntime.cpp mnn-master-src/source/backend/vulkan/runtime/VulkanRuntime.cpp
+--- mnn-pristine/source/backend/vulkan/runtime/VulkanRuntime.cpp	2026-10-09 17:46:14.000000000 +0800
++++ mnn-master-src/source/backend/vulkan/runtime/VulkanRuntime.cpp	2026-10-11 11:20:20.920745028 +0800
+@@ -8,6 +8,12 @@
+ 
+ #include "VulkanRuntime.hpp"
+ #include "VulkanBackend.hpp"
++
++namespace MNN {
++// Forward declaration of the global GPU autotuning progress callback
++// implemented in libMNN.so (source/core/Interpreter.cpp), shared with OpenCL.
++MNN_PUBLIC void fireGpuTuneProgress(int done, int total);
++} // namespace MNN
+ namespace MNN {
+ class VulkanBufferAllocator : public BufferAllocator::Allocator {
+ public:
+@@ -138,6 +144,18 @@
+     mDevice = nullptr;
+     mInstance = nullptr;
+ }
++
++void VulkanRuntime::setTuneProgressTotal(int total) const {
++    mTuneProgressTotal.store(total, std::memory_order_relaxed);
++}
++
++void VulkanRuntime::reportTuneProgress() const {
++    int done = mTuneProgressDone.fetch_add(1, std::memory_order_relaxed) + 1;
++    int total = mTuneProgressTotal.load(std::memory_order_relaxed);
++    // Notify the host-registered global callback (libMNN.so), shared with OpenCL.
++    fireGpuTuneProgress(done, total);
++}
++
+ std::shared_ptr<VulkanBuffer> VulkanRuntime::allocUniform(const void* src, int size) {
+     std::shared_ptr<VulkanBuffer> res;
+     int allocSize = size;
+diff -ruN '--exclude=*.orig' '--exclude=*.rej' mnn-pristine/source/backend/vulkan/runtime/VulkanRuntime.hpp mnn-master-src/source/backend/vulkan/runtime/VulkanRuntime.hpp
+--- mnn-pristine/source/backend/vulkan/runtime/VulkanRuntime.hpp	2026-10-09 17:46:14.000000000 +0800
++++ mnn-master-src/source/backend/vulkan/runtime/VulkanRuntime.hpp	2026-10-11 11:20:20.776737638 +0800
+@@ -10,6 +10,7 @@
+ #define VulkanRuntime_hpp
+ #include <queue>
+ #include <array>
++#include <atomic>
+ #include <functional>
+ #include <unordered_map>
+ #include "VKCache_generated.h"
+@@ -88,10 +89,20 @@
+     mutable float mLastGpuTimeMs = -1.0f;
+     GPUType mGpuType = OTHER;
+     int mGpuMode;
++
++    // Autotuning progress reporting (global callback shared with OpenCL).
++    void setTuneProgressTotal(int total) const;
++    int getTuneProgressTotal() const {
++        return mTuneProgressTotal.load(std::memory_order_relaxed);
++    }
++    void reportTuneProgress() const;
++
+ // member variables related to auto tuning
+ private:
+     mutable std::unordered_map<VKTuneKey, VKTuneValue, VkTuneHash> mTuneMap;
+     std::vector<uint8_t> mTuneBuffer;
++    mutable std::atomic<int> mTuneProgressDone{0};
++    mutable std::atomic<int> mTuneProgressTotal{-1};
+ };
+ }
+ #endif
+\ 文件末尾没有换行符
+diff -ruN '--exclude=*.orig' '--exclude=*.rej' mnn-pristine/source/core/Interpreter.cpp mnn-master-src/source/core/Interpreter.cpp
+--- mnn-pristine/source/core/Interpreter.cpp	2026-10-09 17:46:14.000000000 +0800
++++ mnn-master-src/source/core/Interpreter.cpp	2026-10-11 11:18:59.215382787 +0800
+@@ -11,6 +11,7 @@
+ #include <MNN/AutoTime.hpp>
+ #include <MNN/Interpreter.hpp>
+ #include <algorithm>
++#include <atomic>
+ #include <mutex>
+ #include <vector>
+ #include "MNN_generated.h"
+@@ -671,4 +672,52 @@
+     }
+ }
+ 
++// Global GPU autotuning progress callback. Kept in libMNN.so so the separate
++// backend libraries (libMNN_CL.so / libMNN_Vulkan.so) can fire it through
++// fireGpuTuneProgress(). Function-local state: no namespace-scope dynamic init.
++namespace {
++struct GpuTuneProgressState {
++    std::mutex mutex;
++    std::function<void(int, int)> callback;
++    std::atomic<int> total{-1};
++};
++
++GpuTuneProgressState& gpuTuneProgressState() {
++    static GpuTuneProgressState state;
++    return state;
++}
++} // namespace
++
++void setGpuTuneProgressCallback(const std::function<void(int, int)>& cb) {
++    auto& state = gpuTuneProgressState();
++    std::lock_guard<std::mutex> lock(state.mutex);
++    state.callback = cb;
++}
++
++void setGpuTuneProgressTotal(int total) {
++    gpuTuneProgressState().total.store(total, std::memory_order_relaxed);
++}
++
++MNN_PUBLIC void fireGpuTuneProgress(int done, int total) {
++    auto& state = gpuTuneProgressState();
++    // Host-supplied global estimate takes precedence; otherwise fall back to
++    // the instance-level total passed in (auto-estimated by the backend).
++    int effectiveTotal = state.total.load(std::memory_order_relaxed);
++    if (effectiveTotal < 0) {
++        effectiveTotal = total;
++    }
++    // Safety net: never let the reported percentage exceed 100%.
++    if (effectiveTotal >= 0 && done > effectiveTotal) {
++        effectiveTotal = done;
++    }
++    std::function<void(int, int)> cb;
++    {
++        std::lock_guard<std::mutex> lock(state.mutex);
++        cb = state.callback;
++    }
++    if (cb) {
++        cb(done, effectiveTotal);
++    }
++}
++
+ } // namespace MNN
+diff -ruN '--exclude=*.orig' '--exclude=*.rej' mnn-pristine/source/core/ProcessMemory.cpp mnn-master-src/source/core/ProcessMemory.cpp
+--- mnn-pristine/source/core/ProcessMemory.cpp	1970-01-01 08:00:00.000000000 +0800
++++ mnn-master-src/source/core/ProcessMemory.cpp	2026-10-11 11:19:11.484060732 +0800
+@@ -0,0 +1,58 @@
++//
++//  ProcessMemory.cpp (MNN port)
++//  MNN
++//
++
++#include "core/ProcessMemory.hpp"
++#include <mutex>
++#include <set>
++
++namespace MNN {
++namespace {
++// Function-local state (lazy, thread-safe in C++11): the MNN tree forbids
++// namespace-scope objects with dynamic initialization.
++struct ProcessMemoryState {
++    std::mutex mutex;
++    std::set<const PoolLiveCounter*> pools;
++    size_t peakBytes = 0;
++};
++
++ProcessMemoryState& processMemoryState() {
++    static ProcessMemoryState state;
++    return state;
++}
++} // namespace
++
++void MNNRegisterPool(const PoolLiveCounter* pool) {
++    if (!pool) return;
++    auto& state = processMemoryState();
++    std::lock_guard<std::mutex> lock(state.mutex);
++    state.pools.insert(pool);
++}
++
++void MNNUnregisterPool(const PoolLiveCounter* pool) {
++    if (!pool) return;
++    auto& state = processMemoryState();
++    std::lock_guard<std::mutex> lock(state.mutex);
++    state.pools.erase(pool);
++}
++
++size_t MNNProcessLiveSize() {
++    auto& state = processMemoryState();
++    std::lock_guard<std::mutex> lock(state.mutex);
++    size_t total = 0;
++    for (auto p : state.pools) {
++        if (p) total += p->poolLiveSize();
++    }
++    return total;
++}
++
++size_t MNNProcessPeakSize() {
++    const size_t live = MNNProcessLiveSize();
++    auto& state = processMemoryState();
++    std::lock_guard<std::mutex> lock(state.mutex);
++    if (live > state.peakBytes) state.peakBytes = live;
++    return state.peakBytes;
++}
++
++} // namespace MNN
+diff -ruN '--exclude=*.orig' '--exclude=*.rej' mnn-pristine/source/core/ProcessMemory.hpp mnn-master-src/source/core/ProcessMemory.hpp
+--- mnn-pristine/source/core/ProcessMemory.hpp	1970-01-01 08:00:00.000000000 +0800
++++ mnn-master-src/source/core/ProcessMemory.hpp	2026-10-11 11:18:47.201710584 +0800
+@@ -0,0 +1,36 @@
++//
++//  ProcessMemory.hpp
++//  MNN
++//
++//  Process-level GPU memory accounting. Backend memory pools implement
++//  PoolLiveCounter and register themselves here; the sum is the GPU memory this
++//  process currently holds in the driver (free lists included -- those
++//  allocations are still resident). PEAK is the maximum of that sum over all
++//  queries, so a caller sampling it densely observes the real peak: hooking
++//  every allocation would be far more invasive and would miss release paths.
++//
++
++#ifndef MNN_CORE_PROCESSMEMORY_HPP
++#define MNN_CORE_PROCESSMEMORY_HPP
++
++#include <cstddef>
++#include "MNN/MNNDefine.h"
++
++namespace MNN {
++
++class PoolLiveCounter {
++public:
++    virtual size_t poolLiveSize() const = 0;
++    virtual ~PoolLiveCounter() {}
++};
++
++MNN_PUBLIC void MNNRegisterPool(const PoolLiveCounter* pool);
++MNN_PUBLIC void MNNUnregisterPool(const PoolLiveCounter* pool);
++// Live GPU memory held by this process, in bytes, across all sessions.
++MNN_PUBLIC size_t MNNProcessLiveSize();
++// Maximum live size observed by any query so far, in bytes.
++MNN_PUBLIC size_t MNNProcessPeakSize();
++
++} // namespace MNN
++
++#endif
+diff -ruN '--exclude=*.orig' '--exclude=*.rej' mnn-pristine/source/core/Session.cpp mnn-master-src/source/core/Session.cpp
+--- mnn-pristine/source/core/Session.cpp	2026-10-09 17:46:14.000000000 +0800
++++ mnn-master-src/source/core/Session.cpp	2026-10-11 11:18:59.473397128 +0800
+@@ -7,6 +7,7 @@
+ //
+ 
+ #include "core/Session.hpp"
++#include "core/ProcessMemory.hpp"
+ #ifdef MNN_SESSION_CPU_TRACE
+ #include <atomic>
+ #include <chrono>
+@@ -451,6 +452,16 @@
+             *dst = mPipelines[0]->getPipelineInfo().first.info.numThread;
+             return true;
+         }
++        case Interpreter::MEMORY_LIVE: {
++            auto dst = (float*)ptr;
++            *dst     = (float)MNNProcessLiveSize() / 1024.0f / 1024.0f;
++            return true;
++        } break;
++        case Interpreter::MEMORY_PEAK: {
++            auto dst = (float*)ptr;
++            *dst     = (float)MNNProcessPeakSize() / 1024.0f / 1024.0f;
++            return true;
++        } break;
+         // TODO: Support other debug info
+         default:
+             break;
+diff -ruN '--exclude=*.orig' '--exclude=*.rej' mnn-pristine/source/geometry/GeometryCrop.cpp mnn-master-src/source/geometry/GeometryCrop.cpp
+--- mnn-pristine/source/geometry/GeometryCrop.cpp	2026-10-09 17:46:14.000000000 +0800
++++ mnn-master-src/source/geometry/GeometryCrop.cpp	2026-10-11 11:19:25.354817101 +0800
+@@ -178,7 +178,11 @@
+         for (int i = 0; i < dimensions; ++i) {
+             pads[i] = paddingPtr[2 * i];
+             padRights[i] = paddingPtr[2 * i + 1];
+-            if (pads[i] > 0 || padRights[i] > 0) {
++            // Negative pads mean cropping: only ALL-zero pads may take the
++            // makeFullRef (identity) shortcut. A "> 0" test treats an
++            // all-negative pad (pure crop) as no-pad and produces a full-size
++            // slice into a smaller output (OOB / double free).
++            if (pads[i] != 0 || padRights[i] != 0) {
+                 allZero = false;
+             }
+         }
