@@ -511,6 +511,45 @@
   `models-ESRGAN-MangaJPEGHQ-fp16`(去 JPEG 伪影)与 3 个 1x 去噪/修补模型,OpenModelDB 有
   107 个 ESRGAN 系 1x。**每个 mnn ≈ 33MB,全量入库会让 APK 明显变大**,故本次只补 x2,其余按需再加。
 
+### 审查修复批次 1(2026-10-18,前后端只读审查后的第一批修复)
+- 审查明细:`.review/REVIEW.md`(汇总)+ frontend.md / backend.md / crosscut.md。去重后 P0=1、P1=18、P2≈27。
+- 本批修的是"数据正确性 + 崩溃"六类(全部离线/真机可验证,不含 UI 交互改造):
+  1. **P0 推理失败被吞**(mnnsr.cpp):`runGroup` 的 `return -1` 原先只退出 lambda、两个调用点丢弃返回值、
+     `process()` 末尾无条件 `return 0` → 失败后剩余组继续跑, 未初始化像素被当成功写盘。现改为
+     `if (runGroup(x) != 0) break;` + 组循环后 `if (anyGroupFailed || runFailed_) return -1;`;
+     进度回调取消同样按失败处理。另修 `waitPfIdle`/`postJob` 死锁(谓词加 `cancelFlag_/pfQuit`,
+     取消处 `pfCv.notify_all()`,取消后不再投递)。
+  2. **load 失败空指针**:MNNSR/DCP 的 interpreter/session/tensor 全部 `= nullptr` 初值, 析构判空,
+     `main.cpp` 检查 `mnnsr.load()` 返回值;DCP 的 `backend_type` 由 `MNNSR::load` 经 `setBackend()` 转发
+     (此前是未初始化成员);DCP 用 `delete` 取代 `dcp->~DCP()`(只析构不释放)。
+  3. **栈溢出/注入**:5 个模块的 `char modelpath[256] + sprintf` 改 `path_t` 拼接;
+     `common/image_processor.h` 的 `create_directory_recursive` 去掉 `system("mkdir -p ...")`,
+     C++17 走 `std::filesystem::create_directories`,更早标准退回逐级 `mkdir`。
+  4. **退出码契约**:MNN-SR 补解码失败/通道不支持/写盘失败计数;RealSR/RealCUGAN/SRMD/Waifu2x 同样加
+     `g_failed_results`,末尾 `return >0 ? 1 : 0`(GUI 以 exitCode==0 判成功)。
+  5. **GUI 崩溃与数据**:`file_paths.xml` 增加 `<external-path path="."/>` + `<root-path path="/"/>`,
+     `shareImage` 的 `getUriForFile` 包 try/catch(失败复制到 cache 再分享);`AssetsCopyer` 改
+     `.tmp + rename` 原子写、`releaseAssets` 返回 boolean,`onCreate` 仅成功才记 version;
+     "重置缓存"只删 `*.tile*/*.cache*/*.tuned*/*.probed*/mnnsr-probe-water-*`,保留二进制与模型。
+- **真机 A/B 证据**(64a4bad0,注入故障二进制 vs 同一注入点的旧代码, 同机同参):
+  - 旧代码 tile 失败 → **exit 0 且写出 1280×960 全黑图**(mean 0/std 0,`[err] invalid result` 不出现);
+    新代码 → **exit 1、不写输出、打印 `[err] invalid result`**;`-l 0` 与 `-l 1` 表现一致。
+  - 坏模型:`head -c 1M x4.mnn > bad.mnn` → 旧代码 **SIGSEGV(139)**;新代码 `interpreter null` +
+    `[err] load model failed` + **RC=255**,无崩溃、无输出。
+  - 成功路径无回归:CPU 与 OpenCL 下 新旧二进制输出 **md5 完全相同**(CPU `6013dd27…`、
+    GPU `e740cc68…`);`-l 0` 与 `-l 1` 输出 md5 相同。
+  - GUI:debug 包首次启动 369MB assets 释放成功(0 个 .tmp 残留, version=54 落盘);
+    新二进制经 `nsrun` 在 app uid 下 GPU 跑通;重置缓存谓词在真实目录树上的命中集合恰为
+    `x4.mnn.tile.cl`/`x4.mnn.cache.cl`(二进制/模型/输入均不命中)。
+- **注意(发布流程)**:assets 释放只在 `version != VERSION_CODE` 时覆盖, **只换 assets 里的二进制而不 bump
+  versionCode, 已安装用户不会拿到新 CLI**(skipExistFile 跳过)。发布含 CLI/模型变更时必须递增 versionCode。
+- **NDK 现状**:本机只装了 NDK 30(工作区 7 个 `build.gradle` 的 29→30 改动尚未提交), 新 `mnnsr-ncnn`
+  即 NDK 30 产物(6529544B / `a3c57f82…`)。已核对:它的 **99 个 `__ndk1` 未定义符号全部由随包 r29 的
+  `libc++_shared.so` 导出**, 故暂不需要替换 libc++;但"NDK 30 编译 + r29 libc++"这层隐含约束需在
+  CI 加断言(见 .review/REVIEW.md E1), 或整体切到 NDK 30 的 libc++。
+- 未做(留待批次 2/3):停止杀进程树、任务 token、转屏清理、extraCommand 失效、隐藏程序下标错位、
+  资产拷贝异步化、HEIF 尺寸保护、EXIF 摆正、`-I/-B` 入口、CI 修正、assets 构建垃圾(32MB)。
+
 ### 设备与工具
 - 真机 adb(USB):`64a4bad0`(OPD2404,骁龙 8 Gen3,横屏 3000×2120);测试环境 `/data/local/tmp/mnnsr_test/`(mnnsr-diag=已验收二进制、mnnsr-v4=v4 验证二进制、模型、测试图)。旧记录 192.168.6.106:46115 已不适用。
 - 本地构建:CLI 交叉编译(NDK 29)`cmake -G "Unix Makefiles" -DCMAKE_TOOLCHAIN_FILE=<ndk>/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DCMAKE_BUILD_TYPE=Release -S RealSR-NCNN-Android-CLI/MNN-SR/src/main/jni -B .dl-tmp/mnnsr-build-mainline && make -j4`(产物 mnnsr-ncnn;POST_BUILD 自动把 mnnsr-ncnn + libMNN*.so 拷进 GUI assets,无需手动);MNN 运行时重建见 `MNN-SR/mnn/build-mnn-android.sh`;GUI `./gradlew :app:assembleRelease`;单元测试 `./gradlew :app:testDebugUnitTest`。GUI 资源目录 `app/src/main/assets/` 仍为 gitignore。
