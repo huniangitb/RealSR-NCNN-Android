@@ -550,6 +550,51 @@
 - 未做(留待批次 2/3):停止杀进程树、任务 token、转屏清理、extraCommand 失效、隐藏程序下标错位、
   资产拷贝异步化、HEIF 尺寸保护、EXIF 摆正、`-I/-B` 入口、CI 修正、assets 构建垃圾(32MB)。
 
+### 审查修复批次 2(2026-10-19,GUI 生命周期 + 功能静默失效 + 构建/CI)
+- 对应 .review/REVIEW.md 的 A1/A2/A3、D1/D2/D4、C5/C7、D3、E3/P2-1(assets 垃圾)。
+- **停止按钮真正停住推理(A1)**:命令是写进 `sh` 的 stdin 执行的,CLI 是 sh 的子进程,`Process.destroy()`
+  只杀外壳 → `nsrun/mnnsr-ncnn` 被 init 收养后继续占 GPU。现在 setup 里先 `echo $$ > .task-shell.pid`,
+  由 shell 自己报根 pid(Android 的 `java.lang.Process` 没有 `pid()`),按 `/proc/*/stat` 的 ppid 收集后代,
+  从叶子往上 `SIGKILL`(反射 `UNIXProcess#pid` 兜底),结束后删 pidfile。
+- **任务令牌(A2)**:旧的实例级 `taskCancelled` 在"停止后立刻重跑"时被新任务清零,旧任务的
+  `onCompleted` 会把 `busy` 改回 false、日志覆盖成失败。改为 `taskSeq` 自增 + 回调 guard(令牌过期即丢弃),
+  `cancelCurrentTask` 先失效令牌再杀进程树。
+- **转屏/小窗不再丢输入(A3)**:`onCreate` 只在 `savedInstanceState == null` 时删残留文件,
+  `onDestroy` 只在 `isFinishing && !isChangingConfigurations` 时清理;重建时按文件存在性恢复预览。
+- **assets 释放异步化(C7)**:369MB 拷贝移到 `lifecycleScope + Dispatchers.IO`,新增 `assetsReady`
+  (未就绪时"运行"置灰、`run20` 兜底拒绝,文案 `assets_preparing`),仅全部成功才记 versionCode。
+- **隐藏程序下标错位(D1)**:`command` 与 `displayLabels` 统一走 `getFilteredCommands/getFilteredLabels`
+  (home 的 baseLabels、设置页默认命令下拉都是);新增 `rebuildCommandList()` 从 sp 重读并重建,
+  设置页勾选隐藏/切备注后立即调用;重建按"命令串"保持当前选择(过滤会移动下标)。
+- **extraCommand 失效(D2)**:`buildExtraCommands` 原先只 `cmdLabel.addAll` 从不 `cmdList.add`,
+  写了命令也不执行;现在成对写入(标签用 `commandFingerprint`),新增 `CommandListManagerTest` 5 例。
+- **HEIF 尺寸保护(C5)**:保存 HEIF 前先用 `inJustDecodeBounds` 判尺寸,长边 >4096 不解码、
+  提示并保留 PNG;补 `catch (OutOfMemoryError)`;临时路径 `removeSuffix`;失败时不留半截 .heic。
+- **`-I`(缩小插值)GUI 入口(D4)**:设置页 MNN 分组新增下拉,写 sp `mnnsrDownscaleInterp`;
+  `buildMnnsrCommand` 仅非 0 时注入 `-I n`(默认路径命令串与历史逐字节一致,输出 md5 不变)。
+- **EXIF 方向(D3)**:`IMREAD_UNCHANGED` 忽略 EXIF,手机竖拍会被横向推理。MNN-SR 的 load() 在 imread 后
+  按 JPEG APP1 的 tag 0x0112 做 `cv::rotate/flip`(只处理 JPEG)。**踩坑**:本 OpenCV 对 TIFF
+  **即使 IMREAD_UNCHANGED 也已应用方向**,再解析会转两次(实测旧二进制读 orientation=6 的 TIFF 已是正向),
+  故 TIFF/PNG/WebP 一律交给 OpenCV,扩展前必须先做同样的 A/B。
+- **构建/CI(E3/P2-1)**:`CMake/assets.cmake` 的 Linux/Android 分支由 `copy_directory $<TARGET_FILE_DIR>`
+  (整个构建目录!)改为只拷 `$<TARGET_FILE>`,并在 configure 期断言 assets 里没有
+  CMakeCache.txt/CMakeFiles/cmake_install.cmake/Makefile/libwebp;GUI `app/build.gradle` 新增
+  `verifyBundledAssets`(挂 preBuild,缺 10 个运行期文件即失败,`-PskipAssetCheck` 可跳过);
+  CI workflow 分支 `[main]`→`[master, 'feat/**']`(原来从未触发)、加跑 `testDebugUnitTest`、
+  加"产物齐全"致命断言与"资产包过期"warning。
+- **assets 瘦身**:清掉 `CMakeFiles/`、`libwebp/`(含 .a/.o)、CMakeCache.txt/Makefile/cmake_install.cmake,
+  356,294,587B/752 文件 → 317,832,784B/65 文件(−38.4MB/687 文件);真产物与 46 个模型 md5 逐一比对不变。
+- **真机验证(64a4bad0)**:
+  - 停止:点"停止"后 **1s 内 `ps` 里 mnnsr-ncnn/nsrun 均为空**(修复前只杀 sh),pidfile 已清理,UI 回到"运行"可用。
+  - 停止后立刻重跑:仍只有 **1 个** mnnsr-ncnn 进程,标题栏保持"停止"(旧任务的完成回调没再翻转 busy)。
+  - 转屏(2000×1500 输入):横竖两次旋转后仍显示该图、运行可用(修复前会被删掉)。
+  - 隐藏 Anime4K 后再运行:实际命令仍是 `models-Real-ESRGAN-anime/x4.mnn -s 3`,与界面显示一致。
+  - EXIF:orientation=6 的 480×640 JPEG → `exif: orientation 6, 480x640 -> 640x480`,输出 **1920×1440**
+    (旧二进制是 1440×1920);无 EXIF 的 in.jpg 输出 md5 `6013dd27…` 与改动前逐字节相同。
+  - `-I 1`:`[downscale] model x4.00 -> target x3 (interp x0.75, LANCZOS4)`(说明 GUI 设置真的进了命令)。
+  - 清数据重装:assets 后台释放完成(304MB/65 文件、0 个 .tmp、version=54),**无 ANR**。
+  - 单测 20 例全绿(CommandListManagerTest 5 / CommandParamsTest 10 / StyleArray 4 / Example 1)。
+
 ### 设备与工具
 - 真机 adb(USB):`64a4bad0`(OPD2404,骁龙 8 Gen3,横屏 3000×2120);测试环境 `/data/local/tmp/mnnsr_test/`(mnnsr-diag=已验收二进制、mnnsr-v4=v4 验证二进制、模型、测试图)。旧记录 192.168.6.106:46115 已不适用。
 - 本地构建:CLI 交叉编译(NDK 29)`cmake -G "Unix Makefiles" -DCMAKE_TOOLCHAIN_FILE=<ndk>/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DCMAKE_BUILD_TYPE=Release -S RealSR-NCNN-Android-CLI/MNN-SR/src/main/jni -B .dl-tmp/mnnsr-build-mainline && make -j4`(产物 mnnsr-ncnn;POST_BUILD 自动把 mnnsr-ncnn + libMNN*.so 拷进 GUI assets,无需手动);MNN 运行时重建见 `MNN-SR/mnn/build-mnn-android.sh`;GUI `./gradlew :app:assembleRelease`;单元测试 `./gradlew :app:testDebugUnitTest`。GUI 资源目录 `app/src/main/assets/` 仍为 gitignore。
