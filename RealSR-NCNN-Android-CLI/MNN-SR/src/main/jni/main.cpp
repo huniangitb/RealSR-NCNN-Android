@@ -128,6 +128,162 @@ static std::vector<int> parse_optarg_int_array(const char *optarg) {
 
 using namespace cv;
 
+// ---------------- EXIF 方向(0x0112)读取与摆正 ----------------
+// 背景: 下面的 load() 用 IMREAD_UNCHANGED 读图, 而 OpenCV 文档明确 "IMREAD_UNCHANGED ... Ignore
+// EXIF orientation"(opencv2/imgcodecs.hpp 的 ImreadModes 注释), GUI 预览却按 EXIF 显示 ——
+// 手机竖拍(orientation=6/8)的 JPEG 会被横向推理, 输出比预览转 90°。
+// 这里手写最小解析, 不引入 libexif / 不改 OpenCV 读取路径:
+//   * **只处理 JPEG**(APP1 "Exif\0\0" 里的 IFD0 tag 0x0112); 读不到/值非法/结构异常一律
+//     返回 1(= 不处理), 因此**无 EXIF 的图片像素与改动前逐字节一致**;
+//   * 只做 90° 倍数旋转与镜像(cv::rotate/transpose/flip), 不做重采样。
+// 为什么只处理 JPEG(真机实测, 勿扩大范围):
+//   * JPEG: IMREAD_UNCHANGED 下 OpenCV 确实不应用方向(640x480 原图带 orientation=6 时
+//     解出的是 480x640), 必须由本函数转正;
+//   * TIFF: 本 OpenCV 版本**即使传 IMREAD_UNCHANGED 也已经自行应用了方向** —— 实测把
+//     orientation=6/5 的 TIFF 交给未改动的旧二进制, 输出的宽高与像素都已是转正结果
+//     (md5 与无 EXIF 参照逐字节相同)。若这里再转一次就是"转两次"(实测确实会把 640x480
+//     又转成 480x640), 故 TIFF 必须交给 OpenCV, 本函数不碰。
+//   * PNG 的 eXIf / WebP 的 EXIF 同样不在本解析范围(相机直出链路上罕见; GUI 对 HEIF 已用
+//     ImageDecoder 解出正向像素)。如需扩展, 请先按上面同样的方法做 A/B 实测确认 OpenCV
+//     是否已经应用, 避免重复旋转。
+static unsigned exif_u16(const unsigned char *p, bool le) {
+    return le ? ((unsigned)p[0] | ((unsigned)p[1] << 8))
+              : (((unsigned)p[0] << 8) | (unsigned)p[1]);
+}
+
+static unsigned exif_u32(const unsigned char *p, bool le) {
+    return le ? ((unsigned)p[0] | ((unsigned)p[1] << 8) | ((unsigned)p[2] << 16) |
+                 ((unsigned)p[3] << 24))
+              : (((unsigned)p[0] << 24) | ((unsigned)p[1] << 16) | ((unsigned)p[2] << 8) |
+                 (unsigned)p[3]);
+}
+
+// 解析 EXIF APP1 负载(内部是 TIFF 结构)的 IFD0, 返回 orientation 1..8; 失败返回 1。
+// 所有读取都做上界检查(n 为缓冲区实际长度), 畸形文件只会返回 1, 不会越界读。
+static int parse_tiff_orientation(const unsigned char *t, size_t n) {
+    if (n < 8)
+        return 1;
+    bool le;
+    if (t[0] == 'I' && t[1] == 'I')
+        le = true;
+    else if (t[0] == 'M' && t[1] == 'M')
+        le = false;
+    else
+        return 1;
+    if (exif_u16(t + 2, le) != 42)   // TIFF magic
+        return 1;
+    const size_t ifd = (size_t)exif_u32(t + 4, le);
+    if (ifd > n || n - ifd < 2)
+        return 1;
+    const unsigned cnt = exif_u16(t + ifd, le);
+    for (unsigned i = 0; i < cnt; i++) {
+        const size_t e = ifd + 2 + (size_t)i * 12;
+        if (e > n || n - e < 12)
+            return 1;
+        if (exif_u16(t + e, le) != 0x0112)   // Orientation
+            continue;
+        if (exif_u16(t + e + 2, le) != 3)    // type 3 = SHORT
+            return 1;
+        if (exif_u32(t + e + 4, le) < 1)     // count
+            return 1;
+        const unsigned v = exif_u16(t + e + 8, le);   // 值在 4 字节 value 字段的前 2 字节
+        return (v >= 1 && v <= 8) ? (int)v : 1;
+    }
+    return 1;
+}
+
+// 读取文件的 EXIF orientation(1..8); 非 JPEG/TIFF、无 EXIF、解析失败一律返回 1。
+static int read_exif_orientation(const path_t &path) {
+#if _WIN32
+    FILE *fp = _wfopen(path.c_str(), L"rb");
+#else
+    FILE *fp = fopen(path.c_str(), "rb");
+#endif
+    if (!fp)
+        return 1;
+    // APP1 段最长 64KB, 加上前面的 SOI/APPn 头, 256KB 足以覆盖任何真实 EXIF;
+    // 不够时按"读不到"处理(返回 1), 绝不影响像素。
+    std::vector<unsigned char> buf(256 * 1024);
+    const size_t n = fread(buf.data(), 1, buf.size(), fp);
+    fclose(fp);
+    const unsigned char *b = buf.data();
+    if (n >= 2 && b[0] == 0xFF && b[1] == 0xD8) {   // JPEG: 逐段找 APP1
+        size_t pos = 2;
+        while (pos + 4 <= n) {
+            if (b[pos] != 0xFF)
+                break;                              // 结构异常, 放弃
+            const unsigned m = b[pos + 1];
+            if (m == 0xFF) {                        // 填充字节
+                pos++;
+                continue;
+            }
+            if (m == 0xD8 || m == 0x01 || (m >= 0xD0 && m <= 0xD7)) {
+                pos += 2;                           // 无长度字段的标记
+                continue;
+            }
+            if (m == 0xDA)                          // SOS: 之后是扫描数据, 元数据结束
+                break;
+            const unsigned seg = ((unsigned)b[pos + 2] << 8) | b[pos + 3];
+            if (seg < 2)
+                break;
+            if (m == 0xE1 && seg >= 8 && pos + 10 <= n &&
+                b[pos + 4] == 'E' && b[pos + 5] == 'x' && b[pos + 6] == 'i' &&
+                b[pos + 7] == 'f' && b[pos + 8] == 0 && b[pos + 9] == 0) {
+                const size_t off = pos + 10;        // 跳过长度字段 + "Exif\0\0"
+                size_t len = (size_t)seg - 8;
+                if (off >= n)
+                    break;
+                if (len > n - off)
+                    len = n - off;                  // 段被截断时只用读到的部分
+                return parse_tiff_orientation(b + off, len);
+            }
+            pos += 2 + (size_t)seg;
+        }
+        return 1;
+    }
+    // 裸 TIFF 不在这里解析: OpenCV 的 TIFF 解码器已自行应用 EXIF 方向(见上方说明),
+    // 再转一次会变成"转两次"。PNG/WebP/BMP 同理交给 OpenCV(它们本就不应用方向, 无影响)。
+    return 1;
+}
+
+// 按 EXIF 方向摆正: 1=原样(什么都不做), 2=水平镜像, 3=旋转180, 4=垂直镜像,
+// 5=主对角线转置, 6=顺时针90, 7=反对角线转置, 8=逆时针90。
+// 与 PIL ImageOps.exif_transpose / libexif 的语义一致(已用 PIL 逐方向比对)。
+static void applyExifOrientation(cv::Mat &image, const path_t &path) {
+    if (image.empty())
+        return;
+    const int o = read_exif_orientation(path);
+    if (o <= 1 || o > 8)
+        return;
+    cv::Mat out;
+    switch (o) {
+        case 2: cv::flip(image, out, 1); break;
+        case 3: cv::rotate(image, out, cv::ROTATE_180); break;
+        case 4: cv::flip(image, out, 0); break;
+        case 5: cv::transpose(image, out); break;
+        case 6: cv::rotate(image, out, cv::ROTATE_90_CLOCKWISE); break;
+        case 7: {
+            cv::Mat t;
+            cv::transpose(image, t);
+            cv::flip(t, out, -1);
+            break;
+        }
+        case 8: cv::rotate(image, out, cv::ROTATE_90_COUNTERCLOCKWISE); break;
+        default: return;
+    }
+    if (out.empty())
+        return;
+    const int w0 = image.cols, h0 = image.rows;
+    image = out;
+#if _WIN32
+    fprintf(stderr, "exif: orientation %d, %dx%d -> %dx%d (%ws)\n", o, w0, h0, image.cols,
+            image.rows, path.c_str());
+#else
+    fprintf(stderr, "exif: orientation %d, %dx%d -> %dx%d (%s)\n", o, w0, h0, image.cols,
+            image.rows, path.c_str());
+#endif
+}
+
 static void print_usage() {
     fprintf(stderr, "Usage: mnnsr -i infile -o outfile [options]...\n\n");
     fprintf(stderr, "  -h                   show this help\n");
@@ -263,6 +419,12 @@ void *load(void *args) {
         #else
            image = imread(imagepath, IMREAD_UNCHANGED);
         #endif
+        // IMREAD_UNCHANGED 不应用 EXIF 方向(见 applyExifOrientation 的注释): 手机竖拍 JPEG
+        // 会被横向推理, 输出比 GUI 预览转 90°。这里按 EXIF Orientation 摆正; 无 EXIF 或
+        // orientation=1 时该函数直接返回, 像素与改动前逐字节一致。必须在 alpha 分离之前做,
+        // 这样 4 通道图(含 alpha)与 3 通道图走同一条路径。
+        if (!image.empty())
+            applyExifOrientation(image, imagepath);
         if (image.empty()) {
 #if _WIN32
             fwprintf(stderr, L"decode image %ls failed\n", imagepath.c_str());
