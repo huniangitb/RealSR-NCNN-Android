@@ -53,6 +53,7 @@ cmake_install.cmake
 
 # 本地 agent 工具配置, 不随仓库上传
 /.agents/
+/.atomcode/
 /.claude/
 /.zcode/
 /skills-lock.json

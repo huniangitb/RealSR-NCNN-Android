@@ -11,7 +11,9 @@ android {
         minSdk 24
         //noinspection ExpiredTargetSdkVersion
         targetSdk 28
-        versionCode 54
+        // 55: 批次 1/2/3 改了 assets 里的 CLI 二进制与模型, 而 AssetsCopyer 只在
+        // version != VERSION_CODE 时覆盖 —— 不递增版本号, 已装用户升级后仍用旧 CLI。
+        versionCode 55
         versionName '1.14.0'
 
         // 只保留 arm64-v8a 编译

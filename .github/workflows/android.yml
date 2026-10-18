@@ -74,6 +74,60 @@ jobs:
         echo "assets 齐全:"
         ls -la "$A"
 
+
+    # libc++ 版本一致性断言(E1, 见 .review/crosscut.md P1-3):
+    # mnnsr-ncnn 由某个 NDK 编译, 运行期却加载 assets 里随包的 libc++_shared.so。两者不同源时,
+    # 新工具链引入的 libc++ 符号在旧库里没有 → 真机 "dlopen failed: cannot locate symbol" / signal 6,
+    # 而构建期一切正常。这里比对 mnnsr-ncnn 未定义的 __ndk1(libc++ ABI 命名空间)符号
+    # 是否全部由随包 libc++_shared.so 导出。
+    # CI 用 assets.zip(未自建 CLI)时两者都来自同一个包, 断言同样有效; 缺文件则跳过。
+    - name: Verify libc++ ABI coverage for mnnsr-ncnn
+      run: |
+        set -u
+        A=RealSR-NCNN-Android-GUI/app/src/main/assets/realsr
+        if [ ! -f "$A/mnnsr-ncnn" ] || [ ! -f "$A/libc++_shared.so" ]; then
+          echo "跳过: $A/mnnsr-ncnn 或 libc++_shared.so 不存在(未自建 CLI)"
+          exit 0
+        fi
+
+        # 优先用 NDK 的 llvm-nm(原生支持 aarch64 ELF), 找不到再退回系统 nm
+        NM=""
+        for cand in "${ANDROID_NDK_HOME:-}" "${ANDROID_NDK_ROOT:-}" "${ANDROID_SDK_ROOT:-}/ndk"/* "${ANDROID_HOME:-}/ndk"/*; do
+          [ -n "$cand" ] || continue
+          if [ -x "$cand/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm" ]; then
+            NM="$cand/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"; break
+          fi
+        done
+        if [ -z "$NM" ]; then NM=$(command -v llvm-nm || command -v nm); fi
+        echo "nm = $NM"
+
+        # 只取"libc++ ABI 命名空间内"的未定义符号(_ZNSt6__ndk1 函数/方法、_ZT[VIS]NSt6__ndk1
+        # 的 typeinfo/vtable/类型名、_ZGVNSt6__ndk1 的 guard 变量)。
+        # 不能简单 grep '__ndk1': 实测 mnnsr-ncnn 里
+        #   _ZN3MNN26setGpuTuneProgressCallbackERKNSt6__ndk18functionIFviiEEE
+        # 这个符号名里含 __ndk1 只是因为参数类型是 std::function, 它由 libMNN.so 导出 ——
+        # 用宽松匹配会把它误判成"libc++ 缺符号", 让本断言永远红。
+        "$NM" -D --undefined-only "$A/mnnsr-ncnn"       | awk '{print $2}' \
+          | grep -E '^_ZNK?St6__ndk1|^_ZT[VIS]NSt6__ndk1|^_ZGVNSt6__ndk1' | sort -u > /tmp/u.txt || true
+        "$NM" -D --defined-only   "$A/libc++_shared.so" | awk '{print $3}' | sort -u > /tmp/d.txt || true
+
+        # 防"空断言永远通过": 一个 __ndk1 符号都没解析到说明 nm/文件有问题
+        if [ ! -s /tmp/u.txt ]; then
+          echo "::error title=断言失效::mnnsr-ncnn 没有解析出任何 __ndk1 未定义符号, 该断言会永远通过"
+          exit 1
+        fi
+
+        missing=$(comm -23 /tmp/u.txt /tmp/d.txt)
+        if [ -n "$missing" ]; then
+          echo "::error title=libc++ 版本不匹配::以下 __ndk1 符号 mnnsr-ncnn 需要, 但随包 libc++_shared.so 未导出"
+          echo "$missing"
+          echo "典型原因: 'NDK 30 编译 + r29 libc++' 混用。修法二选一:"
+          echo "  1) 用实际使用的 NDK 重新拷 libc++_shared.so 到 assets(见 crosscut.md P1-3 建议 ①);"
+          echo "  2) 回退 CLI 的 ndkVersion。"
+          exit 1
+        fi
+        echo "libc++ ABI 覆盖 OK: $(wc -l < /tmp/u.txt) 个 __ndk1 未定义符号全部由随包 libc++_shared.so 导出"
+
     # 已知缺口(不致命): 1.11.1 资产包比仓库现状旧。这里只打 warning, 避免 CI 长期红着没人看;
     # 资产包 bump 之后应把这些并入上面的致命断言。
     - name: Warn on stale assets bundle

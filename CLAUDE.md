@@ -595,6 +595,44 @@
   - 清数据重装:assets 后台释放完成(304MB/65 文件、0 个 .tmp、version=54),**无 ANR**。
   - 单测 20 例全绿(CommandListManagerTest 5 / CommandParamsTest 10 / StyleArray 4 / Example 1)。
 
+### 审查修复批次 3(2026-10-19,健壮性/交互 + 工程化收口)
+- 对应 REVIEW 的 P2-1(后端 -P)、P2-2/P2-6(缓存)、P2-3(-a 与 -t)、P2-7(探测超时)、
+  P2-4(runCommand cwd)、P2-2~P2-13(GUI 交互)以及 P3 的工程化项。
+- **后端**:
+  - `-P` 校验 0..64(越界 `[err] invalid -P` + 非零退出);tile 几何处加防御:上下文装不进
+    推理形状时按可用空间对称收缩(只降接缝画质,覆盖/输出尺寸不变)。实测 `-P -5`/`-P 250`
+    从 rc=134(cv::Rect 断言)变 rc=255;`-P 64 -t 64`(范围内但装不下)旧二进制崩、新二进制正常出图。
+  - 探测缓存:`ifstream+getline` 取代 `char[1024]`(`-a8192` 的 1038B rung 表不再被截断 →
+    旧二进制每次重探 14.5s,新二进制 0 次探测);写盘改 `<file>.tmp.<pid>` + fsync + rename,
+    且 `probedRungs_` 为空不再写 `v5 0 -1` 垃圾。
+  - `-a` 的生效上限 = `min(-aN, 用户显式 -t)`(新增 `userTileCap`,0 表示没给),
+    缓存命中与现场探测两条路径都遵守;实测 `cached tile 1024 limited to 128 by cap 128`。
+  - 探测子进程 `waitpid` 改 WNOHANG 轮询 + 超时(≤512 用 60s,更大 180s),超时 SIGKILL 并按 fail
+    处理。CPU(`-b 0`)下 fork 子进程会卡死(既有问题):修复前永久挂起,现在 60s 超时后回落 `-t`。
+- **GUI**:
+  - `runCommand` 显式 `ProcessBuilder.directory(dir)` 且统一 `cd $dir`、返回 `exitCode==0`
+    ("输出→输入"等相对路径命令不再静默失败);服务未绑定分支回滚 `busy`(不再永久"处理中")。
+  - `onError` 改写入 `ProgressLogHelper`(此前直接被随后的 `onCompleted` 覆盖,错误只剩 "fail");
+    `ProgressLogHelper` 方法加 `synchronized`;日志 UI 刷新限流 100ms、只渲染最后 16000 字符。
+  - 基准测试:置 `busy` 可按停止中断、输出改 `img/bench1.png`(不再覆盖用户 input.png)。
+  - 新增 `onNewIntent`(应用在前台时再次分享不再被忽略);"保持屏幕常亮"真正生效
+    (`FLAG_KEEP_SCREEN_ON`,dumpsys 已见 `fl=KEEP_SCREEN_ON`)。
+  - 多图导出完成提示显示真实导出目录(此前是空行)。
+- **工程化**:
+  - CI 新增 libc++ ABI 断言(libc++ 命名空间锚定的 `comm -23`,0 个符号也 fail 防空断言;
+    实测仓库资产 120/0、assets.zip 1.11.1 的 130/0 均 PASS,冒充库 FAIL,缺文件跳过)。
+  - `filesystem_utils.h` 补 `<cstring>`(可单独 include),修 `get_file_extension` 对
+    `dir.v2/out` 返回假扩展名的问题(同一 bug 的 `get_file_name_without_extension` 一并修)。
+  - proguard 删掉指向已不存在的 `MnnsrProcessor` 的两段规则(R8 mapping 确认类消失,构建不变)。
+  - 根 `.gitignore` 增加 `/.atomcode/`。
+- **版本**:versionCode 54 → **55**。assets 释放只在 `version != VERSION_CODE` 时覆盖,
+  不递增版本号时已装用户升级后仍用旧 CLI(本批第一次真正执行该规则)。
+- **真机(64a4bad0,release 包 versionCode=55)**:覆盖安装后启动即后台刷新 65 个 assets 文件、
+  无 ANR;分享 orientation=6 的 JPEG 运行,日志 `exif: orientation 6, 480x640 -> 640x480`、
+  输出 1280×960、exit 0 —— 说明安装包里的新 CLI/新 GUI 都在生效。
+- 遗留:CPU 后端 `-a` 的 fork 卡死(建议进程内探测或缩短 CPU 超时);`Resize-CLI` 里还有一份
+  旧的 `filesystem_utils.h` 副本(已与 common 分叉);GUI 的 P2 里"对比层不重绘"等未做。
+
 ### 设备与工具
 - 真机 adb(USB):`64a4bad0`(OPD2404,骁龙 8 Gen3,横屏 3000×2120);测试环境 `/data/local/tmp/mnnsr_test/`(mnnsr-diag=已验收二进制、mnnsr-v4=v4 验证二进制、模型、测试图)。旧记录 192.168.6.106:46115 已不适用。
 - 本地构建:CLI 交叉编译(NDK 29)`cmake -G "Unix Makefiles" -DCMAKE_TOOLCHAIN_FILE=<ndk>/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DCMAKE_BUILD_TYPE=Release -S RealSR-NCNN-Android-CLI/MNN-SR/src/main/jni -B .dl-tmp/mnnsr-build-mainline && make -j4`(产物 mnnsr-ncnn;POST_BUILD 自动把 mnnsr-ncnn + libMNN*.so 拷进 GUI assets,无需手动);MNN 运行时重建见 `MNN-SR/mnn/build-mnn-android.sh`;GUI `./gradlew :app:assembleRelease`;单元测试 `./gradlew :app:testDebugUnitTest`。GUI 资源目录 `app/src/main/assets/` 仍为 gitignore。
