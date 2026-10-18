@@ -5,6 +5,7 @@
 #include <queue>
 #include <vector>
 #include <clocale>
+#include <atomic>
 
 #if _WIN32
 // image decoder and encoder with wic
@@ -123,6 +124,10 @@ static void print_usage()
     fprintf(stdout, "  -k skip-size         skip if output file exists and size >= threshold bytes (0=disable)\n");
     fprintf(stdout, "  -p pattern           output name pattern for batch mode, placeholders: {name} {prog} {index} {timestamp} {datetime} {date} {time}\n");
 }
+
+// 失败结果计数(解码失败/写盘失败): 终局决定进程退出码。
+// 调用方(GUI)以 exitCode==0 判定成功, 只打印 "encode image ... failed" 却仍返回 0 会被误判为成功。
+static std::atomic<int> g_failed_results{0};
 
 class Task
 {
@@ -281,6 +286,7 @@ void* load(void* args)
 #else // _WIN32
             fprintf(stderr, "decode image %s failed\n", imagepath.c_str());
 #endif // _WIN32
+            g_failed_results++;   // 该输入不会有输出文件, 必须让进程以非零退出
         }
     }
 
@@ -437,6 +443,7 @@ void* save(void* args)
 #else
             fprintf(stderr, "encode image %s failed\n", v.outpath.c_str());
 #endif
+            g_failed_results++;
         }
     }
 
@@ -748,22 +755,24 @@ int main(int argc, char** argv)
         swprintf(modelpath, 256, L"%s/up%dx-denoise%dx.bin", model.c_str(), scale, noise);
     }
 #else
-    char parampath[256];
-    char modelpath[256];
+    // path_t 拼接, 不再写死 256 字节栈缓冲(长路径会栈溢出)
+    const path_t sTag = PATHSTR("/up") + std::to_string(scale) + PATHSTR("x");
+    path_t parampath, modelpath;
     if (noise == -1)
     {
-        sprintf(parampath, "%s/up%dx-conservative.param", model.c_str(), scale);
-        sprintf(modelpath, "%s/up%dx-conservative.bin", model.c_str(), scale);
+        parampath = model + sTag + PATHSTR("-conservative.param");
+        modelpath = model + sTag + PATHSTR("-conservative.bin");
     }
     else if (noise == 0)
     {
-        sprintf(parampath, "%s/up%dx-no-denoise.param", model.c_str(), scale);
-        sprintf(modelpath, "%s/up%dx-no-denoise.bin", model.c_str(), scale);
+        parampath = model + sTag + PATHSTR("-no-denoise.param");
+        modelpath = model + sTag + PATHSTR("-no-denoise.bin");
     }
     else
     {
-        sprintf(parampath, "%s/up%dx-denoise%dx.param", model.c_str(), scale, noise);
-        sprintf(modelpath, "%s/up%dx-denoise%dx.bin", model.c_str(), scale, noise);
+        const path_t nTag = PATHSTR("-denoise") + std::to_string(noise) + PATHSTR("x");
+        parampath = model + sTag + nTag + PATHSTR(".param");
+        modelpath = model + sTag + nTag + PATHSTR(".bin");
     }
 #endif
 
@@ -1044,5 +1053,10 @@ int main(int argc, char** argv)
         ncnn::destroy_gpu_instance();
     }
 
+    if (g_failed_results > 0) {
+        fprintf(stderr, "[err] %d result(s) failed, no/bad output written for them\n",
+                (int)g_failed_results);
+        return 1;
+    }
     return 0;
 }

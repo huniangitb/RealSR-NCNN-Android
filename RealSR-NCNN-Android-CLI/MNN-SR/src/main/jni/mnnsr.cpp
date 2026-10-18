@@ -75,20 +75,30 @@ MNNSR::MNNSR(int color_type, int decensor_mode) {
         color == ColorType::Gray2YUV)
         model_channel = 1;
     pretreat_.reset(createPretreat());
+    if (!pretreat_) {   // MNN 创建失败时旧代码直接解引用空指针
+        fprintf(stderr, "create ImageProcess failed\n");
+        exit(1);
+    }
     pretreat_->setPadding(0);
 }
 
 MNNSR::~MNNSR() {
+    // 析构必须容忍"部分构造"状态: load() 在 interpreter/session 创建失败时返回 -1,
+    // 成员此时可能仍为 nullptr(旧代码无条件解引用 -> 换错模型时崩溃)。
     if (decensor_mode > 0) {
-        dcp->~DCP();
+        delete dcp;        // 旧代码 dcp->~DCP() 只调析构不释放内存(泄漏)
+        dcp = nullptr;
         return;
     }
     MNN::Tensor::destroy(input_tensor);
     MNN::Tensor::destroy(input_tensor2);
     MNN::Tensor::destroy(output_tensor);
-    interpreter->releaseSession(session);
-    interpreter->releaseModel();
-    MNN::Interpreter::destroy(interpreter);
+    if (interpreter) {
+        if (session)
+            interpreter->releaseSession(session);
+        interpreter->releaseModel();
+        MNN::Interpreter::destroy(interpreter);
+    }
 }
 
 void MNNSR::setProgressCallback(std::function<bool(int, int, int, int)> cb) {
@@ -121,6 +131,13 @@ int MNNSR::load(const std::string &modelpath, bool cachemodel,const bool nchw)
 {
 
     if (decensor_mode > 0) {
+        if (!dcp) {   // 构造失败(理论上不发生): 明确报错而不是解引用空指针
+            fprintf(stderr, "[err] DCP not initialized\n");
+            return -1;
+        }
+        // 后端必须由调用方(-b)传进来: dcp.cpp 的 config.type = backend_type 原先读到的是
+        // DCP 的未初始化成员, 之后可能落到不存在的后端。
+        dcp->setBackend(backend_type);
         return dcp->load(modelpath, cachemodel, nchw);
     }
 
@@ -1658,8 +1675,10 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
     auto waitPfIdle = [&]() {
         std::unique_lock<std::mutex> lk(pfMtx);
         // 必须同时等 pfHasJob=false: 任务已投递但 worker 尚未取走时 pfBusy 仍为 false,
-        // 提前返回会导致主线程复用 worker 正在写的 tensor(竞态)
-        pfDoneCv.wait(lk, [&] { return !pfBusy && !pfHasJob; });
+        // 提前返回会导致主线程复用 worker 正在写的 tensor(竞态)。
+        // 取消/退出时不得再等: 失败路径上 worker 可能已经 break 退出, 此时 pfHasJob 不会再有
+        // 消费者清零, 只按 !pfBusy && !pfHasJob 等待会永久阻塞(CLI 挂死, GUI 卡在进度条)。
+        pfDoneCv.wait(lk, [&] { return (!pfBusy && !pfHasJob) || pfQuit || cancelFlag_; });
     };
     auto stopPrefetch = [&]() {
         {
@@ -1797,8 +1816,12 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
     }
 
     auto postJob = [&](const TileJob &tj, MNN::Tensor *dst) {
+        // 已取消/已失败: 不再投递。worker 可能已 break 退出, 投递后无人消费会让
+        // pfHasJob 永久为真(waitPfIdle 死锁), 且该任务结果本来也不会被使用。
+        if (cancelFlag_)
+            return;
         std::unique_lock<std::mutex> lk(pfMtx);
-        pfDoneCv.wait(lk, [&] { return !pfBusy && !pfHasJob; });   // 上一任务必须已结束并被取走
+        pfDoneCv.wait(lk, [&] { return (!pfBusy && !pfHasJob) || cancelFlag_; });   // 上一任务必须已结束并被取走
         pfJob = tj;
         pfDst = dst;
         pfHasJob = true;
@@ -1869,6 +1892,7 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
                         tj.xi, tj.x0, tj.y0, tj.w, tj.h, tj.inW, tj.inH);
                 runFailed_ = true;
                 cancelFlag_ = true;   // PfGuard 负责 join 预取线程
+                pfCv.notify_all();    // 唤醒可能正在 wait 的 worker, 让它尽快退出
                 return -1;
             }
 
@@ -1881,6 +1905,7 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
                         mnn_error_name(runRet), tj.xi, tj.x0, tj.y0, tj.w, tj.h, tj.inW, tj.inH);
                 runFailed_ = true;
                 cancelFlag_ = true;
+                pfCv.notify_all();
                 return -1;
             }
 #ifdef MNN_LOAD_PROFILE
@@ -1905,6 +1930,9 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
             if (!scale_checked) {
                 if(scale< 1e-5){
                     fprintf(stderr, "[err] Invalid scale value: %d\n", scale);
+                    runFailed_ = true;   // 让 process() 返回非零, 半成品不落盘
+                    cancelFlag_ = true;
+                    pfCv.notify_all();
                     return -1;
 				}
 
@@ -1944,6 +1972,9 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
                 fprintf(stderr,
                     "[err] Post-interpolation tile size is still incorrect. Expected %dx%d, but got %dx%d. Aborting.\n",
                     tj.inW * scale, tj.inH * scale, outputTile.cols, outputTile.rows);
+                runFailed_ = true;   // 同上: 失败必须传播到 process() 返回值
+                cancelFlag_ = true;
+                pfCv.notify_all();
                 return -1; // Critical error if even after correction the size is wrong
             }
 
@@ -1957,6 +1988,7 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
                     tj.xi, tj.x0, tj.y0, tj.w, tj.h, tj.inW, tj.inH);
                 runFailed_ = true;
                 cancelFlag_ = true;   // PfGuard 负责 join 预取线程
+                pfCv.notify_all();
                 return -1;
             }
 
@@ -2081,7 +2113,10 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
             if (progressCallback_ && !progressCallback_(static_cast<int>(doneCnt), static_cast<int>(bestRects.size()), tj.w, tj.h))
             {
                 fprintf(stderr, "progress callback cancel requested\n");
+                // 取消同样按失败处理: 部分像素尚未写入(含 blend 权重不完整), 不能当成功落盘
+                runFailed_ = true;
                 cancelFlag_ = true;   // worker 感知后丢弃在途任务, PfGuard 负责 join
+                pfCv.notify_all();
                 return -1;
             }
             if (time_span_print_progress > 0.5 || doneCnt == (uint)bestRects.size()) {
@@ -2115,15 +2150,21 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
             // 周期重建只是纯开销。首 tile 前刷新保留(固定首窗包络, 防偏色)。
 
         }
-        return 0;   // 返回值仅用于提前中止的语义(调用方忽略); 显式给全路径返回值, 避免 -Wreturn-type
+        return 0;   // 0=本组全部 tile 成功; 调用方据此 break 并把失败传播到 process() 返回值
     };
+    // 任一形状组失败即中止: 之前丢弃 runGroup 返回值, 失败后仍跑完剩余组,
+    // 而 process() 末尾无条件 return 0 -> 未初始化像素的半成品被当成功写盘(main.cpp 不会
+    // release outimage)。这里显式传播失败并提前返回, 让 main.cpp 走 "invalid result" 跳过写盘。
+    bool anyGroupFailed = false;
     if (ascShapeOrder) {
         for (auto &kv : groups)
-            runGroup(kv);
+            if (runGroup(kv) != 0) { anyGroupFailed = true; break; }
     } else {
         for (auto it = groups.rbegin(); it != groups.rend(); ++it)
-            runGroup(*it);
+            if (runGroup(*it) != 0) { anyGroupFailed = true; break; }
     }
+    if (anyGroupFailed || runFailed_)
+        return -1;
 
 #ifndef __ANDROID__
     fprintf(stderr, "                                        \r");

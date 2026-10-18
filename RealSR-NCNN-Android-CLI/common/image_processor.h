@@ -8,6 +8,17 @@
 #include <sstream>
 #include <iomanip>
 
+// 非 Windows: create_directory_recursive 走系统 API, 不再经过 shell。
+// C++17 起用 std::filesystem;更早的标准(含未显式指定 CMAKE_CXX_STANDARD 的旧工具链)
+// 退回 POSIX mkdir 递归, 保证本头文件被 C++11/14 编译单元包含时也不会编译失败。
+#if !defined(_WIN32)
+#include <cerrno>
+#include <sys/stat.h>   // mkdir(0777) — C++11/14 回退分支显式依赖, 不靠其它头的传递包含
+#if defined(__cplusplus) && __cplusplus >= 201703L
+#include <filesystem>
+#endif
+#endif
+
 struct ImageFile {
     path_t relative_path;
     path_t input_abs_path;
@@ -237,8 +248,33 @@ static int create_directory_recursive(const path_t& dirpath)
 #else
 static int create_directory_recursive(const path_t& dirpath)
 {
-    std::string cmd = "mkdir -p \"" + dirpath + "\"";
-    return system(cmd.c_str());
+    if (dirpath.empty()) return -1;
+
+    // 原实现是 system("mkdir -p \"<dirpath>\""): 目录名里的双引号会破坏引号边界,
+    // 分号/$()/反引号则会被 shell 执行(命令注入), 而含引号的合法路径也会直接失败。
+    // 改为不经过 shell 的系统调用; 返回值契约不变(0 成功, 非 0 失败)。
+#if defined(__cplusplus) && __cplusplus >= 201703L
+    const std::filesystem::path p(dirpath);
+    std::error_code ec;
+    std::filesystem::create_directories(p, ec);
+    // 已存在也算成功(等价 mkdir -p); 只有最终仍不是目录(如中间某级是普通文件)才判失败。
+    std::error_code st_ec;
+    if (!std::filesystem::is_directory(p, st_ec)) return -1;
+    return 0;
+#else
+    // C++11/14 编译单元(未显式指定 CMAKE_CXX_STANDARD 的旧工具链): 逐级 mkdir, 等价 mkdir -p。
+    size_t pos = 0;
+    do
+    {
+        pos = dirpath.find('/', pos + 1);
+        path_t sub = (pos == path_t::npos) ? dirpath : dirpath.substr(0, pos);
+        // 0777 与 mkdir -p 一致(实际权限由 umask 决定)
+        if (!sub.empty() && mkdir(sub.c_str(), 0777) != 0 && errno != EEXIST)
+            return -1;
+    } while (pos != path_t::npos);
+
+    return 0;
+#endif
 }
 #endif
 

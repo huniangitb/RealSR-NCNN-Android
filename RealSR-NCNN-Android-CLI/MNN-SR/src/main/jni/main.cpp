@@ -270,6 +270,8 @@ void *load(void *args) {
 
             fprintf(stderr, "decode image %s failed\n", imagepath.c_str());
 #endif // _WIN32
+            // 解码失败 = 该图无输出: 必须计入失败数, 否则批处理仍以 0 退出(GUI/脚本误判成功)
+            g_failed_results++;
             continue;
         }
 
@@ -315,7 +317,7 @@ void *load(void *args) {
 #else  
             fprintf(stderr, "[err] channel=%d, %s\n", image.channels(), imagepath.c_str());
 #endif
-
+            g_failed_results++;   // 不支持通道数 = 该图无输出, 同解码失败
             continue;
         }
 
@@ -478,6 +480,8 @@ void *save(void *args) {
 #else
             fprintf(stderr, "save result failed: %s\n", v.outpath.c_str());
 #endif
+            // 写盘失败 = 该图没有产出: 计入失败数, 终局以非零退出(与文件头 49-52 行的契约一致)
+            g_failed_results++;
         }
     }
 
@@ -825,25 +829,27 @@ int main(int argc, char **argv)
     int scales[] = {4, 2, 1, 8};
     int sp = 0;
 
+    // modelpath 用 path_t 拼接, 不再写死 char[256]/wchar_t[256]:
+    // 旧实现用 sprintf 往 256 字节栈缓冲写用户给的 -m 路径, 绝对路径超过 251 字节即栈溢出。
 #if _WIN32
-    wchar_t modelpath[256];
+    path_t modelpath;
     //if(model.ends_with(".mnn")){
     if (model.rfind(L".mnn") == (model.size() - 4)) {
-        swprintf(modelpath, 256, L"%s", model.c_str());
+        modelpath = model;
     }else{
-        swprintf(modelpath, 256, L"%s/x%d.mnn", model.c_str(), scale);
+        modelpath = model + L"/x" + std::to_wstring(scale) + L".mnn";
     }
-    fprintf(stderr, "search model: %ws\n", modelpath);
+    fprintf(stderr, "search model: %ws\n", modelpath.c_str());
 
     path_t modelfullpath = sanitize_filepath(modelpath);
     FILE* mp = _wfopen(modelfullpath.c_str(), L"rb");
 #else
-    char modelpath[256];
+    path_t modelpath;
     if (model.ends_with(".mnn"))
-        sprintf(modelpath, "%s", model.c_str());
+        modelpath = model;
     else
-        sprintf(modelpath, "%s/x%d.mnn", model.c_str(), scale);
-    fprintf(stderr, "search model: %s\n", modelpath);
+        modelpath = model + "/x" + std::to_string(scale) + ".mnn";
+    fprintf(stderr, "search model: %s\n", modelpath.c_str());
 
     path_t modelfullpath = sanitize_filepath(modelpath);
     FILE *mp = fopen(modelfullpath.c_str(), "rb");
@@ -852,12 +858,12 @@ int main(int argc, char **argv)
     while (!mp && sp < 4) {
         int s = scales[sp];
 #if _WIN32
-        swprintf(modelpath, 256, L"%s/x%d.mnn", model.c_str(), s);
+        modelpath = model + L"/x" + std::to_wstring(s) + L".mnn";
 
         modelfullpath = sanitize_filepath(modelpath);
         mp = _wfopen(modelfullpath.c_str(), L"rb");
 #else
-        sprintf(modelpath, "%s/x%d.mnn", model.c_str(), s);
+        modelpath = model + "/x" + std::to_string(s) + ".mnn";
 
         modelfullpath = sanitize_filepath(modelpath);
         mp = fopen(modelfullpath.c_str(), "rb");
@@ -974,7 +980,17 @@ int main(int argc, char **argv)
         // 始终启用 cache(原为 modelsize>10 才缓存): 小模型同样受益于几何/算子调优缓存,
         // 且 GUI 调优管理页以 <model>.mnn.cache 存在与否显示"已调优"状态, 门槛应一致;
         // 缓存目录不可写时 MNN 仅打印警告照常运行(不致命)。
-        mnnsr.load(modelfullpath, true);
+        // 返回值必须检查: load 失败(模型损坏/会话创建失败/输入形状非法)时 MNNSR 内部的
+        // interpreter/session/host tensor 尚未就绪, 继续 process() 会解引用空指针(崩溃),
+        // 且旧实现只在 load 内部打印一行后照常返回, 调用方误以为成功。
+        if (mnnsr.load(modelfullpath, true) != 0) {
+#if _WIN32
+            fprintf(stderr, "[err] load model failed: %ls\n", modelfullpath.c_str());
+#else
+            fprintf(stderr, "[err] load model failed: %s\n", modelfullpath.c_str());
+#endif
+            return -1;
+        }
 
         // main routine
         {

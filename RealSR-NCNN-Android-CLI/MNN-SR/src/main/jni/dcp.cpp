@@ -31,9 +31,16 @@ DCP::~DCP() {
     }
     MNN::Tensor::destroy(input_tensor);
     MNN::Tensor::destroy(output_tensor);
-    interpreter->releaseSession(session);
-    interpreter->releaseModel();
-    MNN::Interpreter::destroy(interpreter);
+    // load() 失败会提前返回(interpreter/session 为空), 此时析构仍会被调用(MNNSR::~MNNSR
+    // 无条件 dcp->~DCP()): 必须先判空, 否则对空指针 releaseSession 直接崩溃。
+    if (interpreter) {
+        if (session)
+            interpreter->releaseSession(session);
+        interpreter->releaseModel();
+        MNN::Interpreter::destroy(interpreter);
+        interpreter = nullptr;
+        session = nullptr;
+    }
 }
 
 
@@ -68,7 +75,16 @@ int DCP::load(const std::string &modelpath, bool cachemodel, bool nchw)
 
 
     if (interpreter == nullptr) {
-        fprintf(stderr, "interpreter null\n");
+        // 必须返回: 后续 setCacheFile/createSession/getSessionInputAll 全部经 interpreter,
+        // 继续执行就是空指针解引用(旧实现只打印一行)。
+#if _WIN32
+        fprintf(stderr, "[err] DCP interpreter null (模型文件损坏或无法解析): %ls\n",
+                modelpath.c_str());
+#else
+        fprintf(stderr, "[err] DCP interpreter null (模型文件损坏或无法解析): %s\n",
+                modelpath.c_str());
+#endif
+        return -1;
     }
 
     this->cachemodel = cachemodel;
@@ -84,7 +100,10 @@ int DCP::load(const std::string &modelpath, bool cachemodel, bool nchw)
 
     session = interpreter->createSession(config);
     if (session == nullptr) {
-        fprintf(stderr, "session null\n");
+        // 同 interpreter: 空 session 传给 getSessionInputAll/resizeSession 会在 MNN 内部崩溃
+        fprintf(stderr, "[err] DCP session null (后端 %s 创建会话失败)\n",
+                get_backend_name(backend_type).c_str());
+        return -1;
     }
 
     auto interpreter_inputs = interpreter->getSessionInputAll(session);

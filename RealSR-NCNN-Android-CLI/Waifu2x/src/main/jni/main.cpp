@@ -5,6 +5,7 @@
 #include <queue>
 #include <vector>
 #include <clocale>
+#include <atomic>
 #include "utils.hpp"
 
 #if _WIN32
@@ -187,6 +188,10 @@ private:
 TaskQueue toproc;
 TaskQueue tosave;
 
+// 失败结果计数(解码失败/写盘失败): 终局决定进程退出码。
+// 调用方(GUI)以 exitCode==0 判定成功, 只打印 "encode image ... failed" 却仍返回 0 会被误判为成功。
+static std::atomic<int> g_failed_results{0};
+
 class LoadThreadParams
 {
 public:
@@ -271,6 +276,7 @@ void* load(void* args)
 #else // _WIN32
             fprintf(stderr, "decode image %s failed\n", imagepath.c_str());
 #endif // _WIN32
+            g_failed_results++;   // 该输入不会有输出文件, 必须让进程以非零退出
         }
     }
 
@@ -450,6 +456,7 @@ void* save(void* args)
 #else
             fprintf(stderr, "encode image %s failed\n", v.outpath.c_str());
 #endif
+            g_failed_results++;
         }
     }
 
@@ -756,22 +763,26 @@ int main(int argc, char** argv)
         swprintf(modelpath, 256, L"%s/noise%d_scale2.0x_model.bin", model.c_str(), noise);
     }
 #else
-    char parampath[256];
-    char modelpath[256];
+    // path_t 拼接, 不再写死 256 字节栈缓冲(长路径会栈溢出)。
+    // 注: 三分支都不匹配时原实现会留下未初始化的 char 数组(UB), 现在留空串 -> 后续打开模型失败,
+    // 行为从"未定义"变为"确定性失败"。
+    path_t parampath, modelpath;
     if (noise == -1)
     {
-        sprintf(parampath, "%s/scale2.0x_model.param", model.c_str());
-        sprintf(modelpath, "%s/scale2.0x_model.bin", model.c_str());
+        parampath = model + PATHSTR("/scale2.0x_model.param");
+        modelpath = model + PATHSTR("/scale2.0x_model.bin");
     }
     else if (scale == 1)
     {
-        sprintf(parampath, "%s/noise%d_model.param", model.c_str(), noise);
-        sprintf(modelpath, "%s/noise%d_model.bin", model.c_str(), noise);
+        const path_t stem = model + PATHSTR("/noise") + std::to_string(noise) + PATHSTR("_model");
+        parampath = stem + PATHSTR(".param");
+        modelpath = stem + PATHSTR(".bin");
     }
     else if (scale == 2 || scale == 4 || scale == 8 || scale == 16 || scale == 32)
     {
-        sprintf(parampath, "%s/noise%d_scale2.0x_model.param", model.c_str(), noise);
-        sprintf(modelpath, "%s/noise%d_scale2.0x_model.bin", model.c_str(), noise);
+        const path_t stem = model + PATHSTR("/noise") + std::to_string(noise) + PATHSTR("_scale2.0x_model");
+        parampath = stem + PATHSTR(".param");
+        modelpath = stem + PATHSTR(".bin");
     }
 #endif
 
@@ -982,5 +993,10 @@ int main(int argc, char** argv)
 
     ncnn::destroy_gpu_instance();
 
+    if (g_failed_results > 0) {
+        fprintf(stderr, "[err] %d result(s) failed, no/bad output written for them\n",
+                (int)g_failed_results);
+        return 1;
+    }
     return 0;
 }

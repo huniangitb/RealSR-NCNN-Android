@@ -5,6 +5,7 @@
 #include <queue>
 #include <vector>
 #include <clocale>
+#include <atomic>
 
 #define _DEMO_PATH  false
 #define _VERBOSE_LOG  true
@@ -34,6 +35,10 @@
 #include <chrono>
 
 using namespace std::chrono;
+
+// 失败结果计数(解码失败/写盘失败): 终局决定进程退出码。
+// 调用方(GUI)以 exitCode==0 判定成功, 只打印 "save result failed" 却仍返回 0 会被误判为成功。
+static std::atomic<int> g_failed_results{0};
 
 #if _WIN32
 #include <wchar.h>
@@ -296,6 +301,7 @@ void *load(void *args) {
 #else // _WIN32
             fprintf(stderr, "decode image %s failed\n", imagepath.c_str());
 #endif // _WIN32
+            g_failed_results++;   // 该输入不会有输出文件, 必须让进程以非零退出
         }
     }
 
@@ -543,6 +549,7 @@ void *save(void *args) {
 #else
             fprintf(stderr, "save result failed: %s\n", v.outpath.c_str());
 #endif
+            g_failed_results++;
         }
     }
 
@@ -853,9 +860,9 @@ int main(int argc, char **argv)
         fprintf(stderr, "Direct model found: %s\n", modelfullpath.c_str());
     } else {
         // Original directory search
-        char modelpath[256];
-        sprintf(modelpath, "%s/x%d.bin", model.c_str(), scale);
-        fprintf(stderr, "search model: %s\n", modelpath);
+        // path_t 拼接, 不再写死 256 字节栈缓冲(长路径会栈溢出)
+        path_t modelpath = model + PATHSTR("/x") + std::to_string(scale) + PATHSTR(".bin");
+        fprintf(stderr, "search model: %s\n", modelpath.c_str());
         modelfullpath = sanitize_filepath(modelpath);
         mp = fopen(modelfullpath.c_str(), "rb");
     }
@@ -871,8 +878,7 @@ int main(int argc, char **argv)
         modelfullpath = sanitize_filepath(modelpath);
         mp = _wfopen(modelfullpath.c_str(), L"rb");
 #else
-        char modelpath[256];
-        sprintf(modelpath, "%s/x%d.bin", model.c_str(), s);
+        path_t modelpath = model + PATHSTR("/x") + std::to_string(s) + PATHSTR(".bin");
 
         modelfullpath = sanitize_filepath(modelpath);
         mp = fopen(modelfullpath.c_str(), "rb");
@@ -1121,6 +1127,10 @@ int main(int argc, char **argv)
     duration<double> time_span = duration_cast<duration<double>>(prg_end - prg_start);
     fprintf(stderr, "Total use time: %.3lf\n", time_span.count());
 
-
+    if (g_failed_results > 0) {
+        fprintf(stderr, "[err] %d result(s) failed, no/bad output written for them\n",
+                (int)g_failed_results);
+        return 1;
+    }
     return 0;
 }

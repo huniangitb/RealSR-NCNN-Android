@@ -173,19 +173,21 @@ public:
      */
     std::map<int, double> rungInferMs_;
 
-    float *input_buffer;
-    float *output_buffer;
-    MNNForwardType backend_type;
+    // 全部显式初始化: load() 失败时 main.cpp 以前会继续调用 process(), 未初始化指针被解引用
+    // (换错模型/资产缺失即崩溃)。析构函数也无条件使用这些成员, 必须允许"部分构造"状态。
+    float *input_buffer = nullptr;
+    float *output_buffer = nullptr;
+    MNNForwardType backend_type = MNN_FORWARD_OPENCL;
     DCP *dcp = nullptr;
 
 
 private:
-    MNN::Interpreter *interpreter;
-    MNN::Session *session;
-    MNN::Tensor *interpreter_input;
-    MNN::Tensor *interpreter_output;
-    MNN::Tensor *input_tensor;
-    MNN::Tensor *output_tensor;
+    MNN::Interpreter *interpreter = nullptr;
+    MNN::Session *session = nullptr;
+    MNN::Tensor *interpreter_input = nullptr;
+    MNN::Tensor *interpreter_output = nullptr;
+    MNN::Tensor *input_tensor = nullptr;
+    MNN::Tensor *output_tensor = nullptr;
     // 预取流水线(load_opt=1)专用: 第二 host 输入 tensor 与独立 ImageProcess,
     // worker 线程写 input_tensor2, 主线程推 input_tensor, 交替角色避免竞争。
     MNN::Tensor *input_tensor2 = nullptr;
@@ -197,7 +199,7 @@ private:
     const float normVals_[3] = {1.0 / 255, 1.0 / 255, 1.0 / 255};
     // 预取流水线取消标志: 进度回调请求取消时置位, worker 线程感知后提前收尾
     std::atomic<bool> cancelFlag_{false};
-    bool cachemodel;
+    bool cachemodel = false;
     int decensor_mode=-1;
     bool nchw_ = true;   // load 时的 tensor 布局标志(CAFFE=NCHW / TENSORFLOW=NHWC), 重建 host tensor 时必须一致
 

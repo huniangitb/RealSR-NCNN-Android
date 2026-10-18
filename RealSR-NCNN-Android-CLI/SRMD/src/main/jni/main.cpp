@@ -5,6 +5,7 @@
 #include <queue>
 #include <vector>
 #include <clocale>
+#include <atomic>
 
 #if _WIN32
 // image decoder and encoder with wic
@@ -186,6 +187,10 @@ private:
 TaskQueue toproc;
 TaskQueue tosave;
 
+// 失败结果计数(解码失败/写盘失败): 终局决定进程退出码。
+// 调用方(GUI)以 exitCode==0 判定成功, 只打印 "encode image ... failed" 却仍返回 0 会被误判为成功。
+static std::atomic<int> g_failed_results{0};
+
 class LoadThreadParams
 {
 public:
@@ -214,6 +219,12 @@ void* load(void* args)
         
         if (inBGR.empty())
         {
+#if _WIN32
+            fwprintf(stderr, L"decode image %ls failed\n", imagepath.c_str());
+#else
+            fprintf(stderr, "decode image %s failed\n", imagepath.c_str());
+#endif
+            g_failed_results++;   // 该输入不会有输出文件, 必须让进程以非零退出
             continue;
         }
         
@@ -377,6 +388,7 @@ void* save(void* args)
 #else
             fprintf(stderr, "encode image %s failed\n", v.outpath.c_str());
 #endif
+            g_failed_results++;
         }
     }
 
@@ -645,18 +657,11 @@ int main(int argc, char** argv)
         swprintf(modelpath, 256, L"%s/srmd_x%d.bin", model.c_str(), scale);
     }
 #else
-    char parampath[256];
-    char modelpath[256];
-    if (noise == -1)
-    {
-        sprintf(parampath, "%s/srmdnf_x%d.param", model.c_str(), scale);
-        sprintf(modelpath, "%s/srmdnf_x%d.bin", model.c_str(), scale);
-    }
-    else
-    {
-        sprintf(parampath, "%s/srmd_x%d.param", model.c_str(), scale);
-        sprintf(modelpath, "%s/srmd_x%d.bin", model.c_str(), scale);
-    }
+    // path_t 拼接, 不再写死 256 字节栈缓冲(长路径会栈溢出)
+    const path_t stem = model + PATHSTR("/srmd") + (noise == -1 ? PATHSTR("nf") : PATHSTR(""))
+                        + PATHSTR("_x") + std::to_string(scale);
+    path_t parampath = stem + PATHSTR(".param");
+    path_t modelpath = stem + PATHSTR(".bin");
 #endif
 
     path_t paramfullpath = sanitize_filepath(parampath);
@@ -824,5 +829,10 @@ int main(int argc, char** argv)
 
     ncnn::destroy_gpu_instance();
 
+    if (g_failed_results > 0) {
+        fprintf(stderr, "[err] %d result(s) failed, no/bad output written for them\n",
+                (int)g_failed_results);
+        return 1;
+    }
     return 0;
 }
