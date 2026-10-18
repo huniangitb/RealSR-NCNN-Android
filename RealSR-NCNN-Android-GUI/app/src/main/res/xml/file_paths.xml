@@ -1,5 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- 应用缓存目录: 处理中间结果(可执行文件/模型/input.png/output.png 都在 cache/realsr 下) -->
     <cache-path name="cache" path="realsr" />
+    <!-- 默认保存目录 -->
     <external-path path="DCIM/RealSR" name="myFile"></external-path>
+    <!-- 设置页"保存路径"允许任意目录(Pictures/Download/SD 卡/任意子目录),
+         声明范围过窄时 FileProvider.getUriForFile 会抛 IllegalArgumentException 直接崩溃,
+         故这里覆盖主存储根与全部可访问存储根(仍由 grantUriPermissions 逐个 URI 授权)。 -->
+    <external-path name="external" path="." />
+    <root-path name="root" path="/" />
 </paths>

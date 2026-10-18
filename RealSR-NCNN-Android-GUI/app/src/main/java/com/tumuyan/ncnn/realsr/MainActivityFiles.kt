@@ -201,6 +201,33 @@ internal fun MainActivity.handleSelectedImages(uris: ArrayList<Uri>?) {
 }
 
 
+/**
+ * 取可分享的 content:// uri。
+ * 目标不在 file_paths 声明的 root 内(自定义保存目录/SD 卡)时 FileProvider 会抛
+ * IllegalArgumentException 导致分享直接崩溃; 这里兜底复制到 cache/realsr/share/ 再取 uri,
+ * 仍失败返回 null, 由调用方提示"文件不存在", 不再崩溃。
+ */
+private fun MainActivity.uriForShare(file: File): Uri? {
+    val authority = BuildConfig.APPLICATION_ID + ".fileprovider"
+    try {
+        return FileProvider.getUriForFile(this, authority, file)
+    } catch (e: Exception) {
+        Log.w("shareImage()", "getUriForFile failed, fallback to cache copy: ${e.message}")
+    }
+    return try {
+        val shareDir = File(cacheDir, "realsr/share")
+        if (!shareDir.isDirectory && !shareDir.mkdirs()) return null
+        val dst = File(shareDir, file.name)
+        file.inputStream().use { input ->
+            dst.outputStream().use { output -> input.copyTo(output) }
+        }
+        FileProvider.getUriForFile(this, authority, dst)
+    } catch (e: Exception) {
+        Log.e("shareImage()", "fallback share copy failed", e)
+        null
+    }
+}
+
 internal fun MainActivity.shareImage(path: String) {
     val shareIntent = Intent()
     var contentUri: Uri? = null
@@ -208,18 +235,14 @@ internal fun MainActivity.shareImage(path: String) {
     if (outputSavePath.isNotEmpty()) {
         file = File(outputSavePath)
         if (file.exists()) {
-            contentUri = FileProvider.getUriForFile(
-                this, BuildConfig.APPLICATION_ID + ".fileprovider", file
-            )
+            contentUri = uriForShare(file)
         }
     }
 
     if (contentUri == null) {
         file = File(dir, path)
         if (file.exists()) {
-            contentUri = FileProvider.getUriForFile(
-                this, BuildConfig.APPLICATION_ID + ".fileprovider", file
-            )
+            contentUri = uriForShare(file)
         }
     }
 

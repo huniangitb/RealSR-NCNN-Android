@@ -160,8 +160,19 @@ class MainActivity : ComponentActivity() {
 
         val version = sp.getInt("version", 0)
         cache_dir = cacheDir.absolutePath
-        AssetsCopyer.releaseAssets(this, "realsr", cache_dir, version == BuildConfig.VERSION_CODE)
-        sp.edit().putInt("version", BuildConfig.VERSION_CODE).apply()
+        // 只有全部文件释放成功才记录版本号: 失败(存储空间不足/IO 错误)时下次启动会重新尝试。
+        // 重试仍是整包覆盖 —— 原子写(.tmp + rename)保证失败的文件保留旧版本而不是半截文件,
+        // 因此"只补缺失文件"会漏掉更新失败的文件, 故不做该优化。
+        // 遗留: 若某文件持续失败, 每次启动都会整包重试(ANR 风险见审查报告 P1-7 的异步化建议)。
+        val assetsReleased = AssetsCopyer.releaseAssets(
+            this, "realsr", cache_dir, version == BuildConfig.VERSION_CODE
+        )
+        if (assetsReleased) {
+            sp.edit().putInt("version", BuildConfig.VERSION_CODE).apply()
+        } else {
+            // 文案暂用字面量: 本次改动不新增 string 资源(超出 4 文件范围)
+            showSnackbar("资源释放失败,请检查存储空间后重启应用")
+        }
 
         val orientation = sp.getInt("ORIENTATION", 0)
         if (orientation == 1) {
@@ -275,25 +286,37 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * 用 Android 文件 API 清空缓存目录(context.cacheDir, 按实际包名动态定位,
-     * 如 /data/user/0/com.tumuyan.ncnn.realsr/cache/), 替代 shell 命令——
-     * 之前 sh 执行 "rm -f *.cache" 报 "syntax error: unexpected ':'"。
-     * 清空 cacheDir 下所有文件与子目录(探针 .probe.cache、外载模型副本、
-     * 处理临时文件等), 目录本身保留。
+     * 只清理探测/调优缓存, 替代 shell 命令(之前 sh 执行 "rm -f *.cache" 报
+     * "syntax error: unexpected ':'")。
+     *
+     * 清理目标与 CLI 实际落盘文件名一致(见 MNN-SR/mnnsr.cpp):
+     *  - &lt;model&gt;.mnn.tile&lt;tag&gt; / .cache&lt;tag&gt; / .tuned&lt;tag&gt;(tag = "" / ".cl" / ".vk")
+     *  - mnnsr-probe-water-* 探测时序回传临时文件
+     * **保留** mnnsr-ncnn / libMNN*.so / models-*(删掉它们会让应用在重启前完全不可用),
+     * 以及 input.png / output.png 等处理中间结果(清完只刷新"是否已选图")。
+     *
+     * @return 结果文本, 由调用方写进信息卡(信息卡会被 showImage 覆盖, 故不在这里直接赋值 log)
      */
-    private fun resetCacheByApi() {
+    private fun resetCacheByApi(): String {
+        val root = cacheDir
+        var deleted = 0
+        var failed = 0
+        fun isProbeCache(name: String): Boolean {
+            val n = name.lowercase()
+            return n.contains(".tile") || n.contains(".cache") || n.contains(".tuned") ||
+                n.contains(".probed") || n.startsWith("mnnsr-probe-water-")
+        }
         try {
-            val root = cacheDir
-            var count = 0
-            if (root.exists()) {
-                root.listFiles()?.forEach { f ->
-                    if (f.deleteRecursively()) count++
-                }
+            root.walkTopDown().forEach { f ->
+                if (!f.isFile || !isProbeCache(f.name)) return@forEach
+                if (f.delete()) deleted++ else failed++
             }
-            log = getString(R.string.menu_reset_cache) + ": 已清空 ${root.path} ($count 项)"
+            refreshHasInput()
+            return getString(R.string.menu_reset_cache) + ": 已清理 $deleted 项探测缓存" +
+                (if (failed > 0) "($failed 项删除失败)" else "")
         } catch (e: Exception) {
             e.printStackTrace()
-            log = "重置缓存失败: ${e.message}"
+            return "重置缓存失败: ${e.message}"
         }
     }
 
@@ -732,11 +755,10 @@ class MainActivity : ComponentActivity() {
                 true
             }
             q == CMD_RESET_CACHE -> {
-                // 用 Android 文件 API 清理缓存, 替代 shell 命令:
+                // 用 Android 文件 API 只清理探测/调优缓存, 替代 shell 命令:
                 // 之前用 sh 执行 "rm -f *.cache" 等, 在拼接保存命令后报
                 // "syntax error: unexpected ':'"; 文件 API 无 shell 解析问题。
-                resetCacheByApi()
-                showImage(null, getString(R.string.menu_reset_cache))
+                showImage(null, resetCacheByApi())
                 true
             }
             else -> false
