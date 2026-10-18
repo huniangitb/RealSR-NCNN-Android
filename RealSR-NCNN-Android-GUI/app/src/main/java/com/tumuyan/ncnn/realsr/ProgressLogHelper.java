@@ -9,7 +9,7 @@ public class ProgressLogHelper {
     private String lastProgressLine = "";
     private long startTime;
 
-    public void reset() {
+    public synchronized void reset() {
         logBuilder.setLength(0);
         lastProgressLine = "";
         startTime = System.currentTimeMillis();
@@ -44,7 +44,7 @@ public class ProgressLogHelper {
         return line.trim().split("\\s")[0];
     }
 
-    public void appendLine(String line) {
+    public synchronized void appendLine(String line) {
         if (line == null || line.isEmpty()) return;
 
         if (isProgressLine(line)) {
@@ -55,7 +55,7 @@ public class ProgressLogHelper {
         }
     }
 
-    public String getDisplayText() {
+    public synchronized String getDisplayText() {
         if (lastProgressLine.isEmpty()) {
             return logBuilder.toString();
         } else {
@@ -63,11 +63,11 @@ public class ProgressLogHelper {
         }
     }
 
-    public String getFullLog() {
+    public synchronized String getFullLog() {
         return logBuilder.toString();
     }
 
-    public String getProgressText() {
+    public synchronized String getProgressText() {
         if (lastProgressLine.isEmpty()) return "";
         // JNI 机器格式 "PROGRESS:3/10" → 百分比 "30%"
         if (lastProgressLine.startsWith("PROGRESS:")) {
@@ -84,15 +84,15 @@ public class ProgressLogHelper {
         return lastProgressLine.trim().split("\\s")[0];
     }
 
-    public boolean hasProgress() {
+    public synchronized boolean hasProgress() {
         return !lastProgressLine.isEmpty();
     }
 
-    public float getElapsedTimeSeconds() {
+    public synchronized float getElapsedTimeSeconds() {
         return (System.currentTimeMillis() - startTime) / 1000f;
     }
 
-    public String getCompletionSummary(boolean success, String modelName, boolean isNcnnCommand) {
+    public synchronized String getCompletionSummary(boolean success, String modelName, boolean isNcnnCommand) {
         StringBuilder summary = new StringBuilder();
 
         if (!success) {

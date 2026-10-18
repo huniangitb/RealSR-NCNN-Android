@@ -38,19 +38,11 @@
 -keep class com.tumuyan.ncnn.realsr.MainActivity { *; }
 -keep class com.tumuyan.ncnn.realsr.ProcessingService { *; }
 
-# mnnsr JNI 回调: libmnnsr.so 通过 JNI 反射调用这些静态方法,
-# R8 无法感知 native 引用, 必须保留类名与方法名(否则 NoSuchMethodError 崩溃)
--keep class com.tumuyan.ncnn.realsr.MnnsrProcessor {
-    public static void onNativeProgress(int, int, int, int);
-    public static void onNativeInfo(java.lang.String);
-    native <methods>;
-}
-# 探针测试/处理入口由 Java 侧调用, 保留 native 方法名(含 probe), 防止混淆后
-# Java_<类>_<方法> JNI 符号匹配失败(UnsatisfiedLinkError)
--keepclasseswithmembernames class com.tumuyan.ncnn.realsr.MnnsrProcessor {
-    native <methods>;
-}
-# Anime4kProcessor 同理由 JNI 回调 + Java 调用, 一并保留 native 方法名
+# 注: 原先这里还有 com.tumuyan.ncnn.realsr.MnnsrProcessor 的两条规则(-keep 与
+# -keepclasseswithmembernames)。MNN 后端已从 JNI 改为 CLI 子进程, 该类与 libmnnsr.so
+# 均已不存在(仓库内 grep 无该类, jniLibs 无 libmnnsr.so) —— R8 对不存在的类静默跳过,
+# 规则是纯死代码, 留着只会让后来者误以为这条 JNI 通道仍在使用, 故删除。
+# Anime4kProcessor 仍走 JNI 回调 + Java 调用, 保留 native 方法名
 -keepclasseswithmembernames class com.tumuyan.ncnn.realsr.Anime4kProcessor {
     native <methods>;
 }

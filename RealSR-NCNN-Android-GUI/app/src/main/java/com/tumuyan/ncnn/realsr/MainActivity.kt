@@ -99,6 +99,9 @@ class MainActivity : ComponentActivity() {
     internal var command: Array<String>? = null
     internal var commandListManager: CommandListManager? = null
     internal var progressLogHelper: ProgressLogHelper? = null
+    /** 日志 UI 刷新限流(毫秒时间戳), 避免每行日志都整串重建 Text */
+    @Volatile
+    private var lastLogUiUpdate = 0L
     internal var inputFileName = ""
     internal var outputSavePath = ""
     internal var inputIsGifAnimation = false
@@ -246,6 +249,12 @@ class MainActivity : ComponentActivity() {
         if (sp.contains("tuneModels")) sp.edit().remove("tuneModels").apply()
         autoSave = sp.getBoolean("autoSave", false)
         showFinalCommand = sp.getBoolean("showFinalCommand", false)
+        // "工作时保持屏幕常亮" 之前只读进字段、从未生效(grep 无 FLAG_KEEP_SCREEN_ON)
+        if (keepScreen) {
+            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
         notify = sp.getInt("notify", 0)
         format = sp.getInt("format", 0)
         dirOutputFormat = sp.getInt("dirOutputFormat", 0)
@@ -264,6 +273,16 @@ class MainActivity : ComponentActivity() {
         } catch (e: Exception) {
             e.printStackTrace()
         }
+    }
+
+    /**
+     * 应用已在前台时再次"分享到本应用": launchMode=singleTop 只会回调这里,
+     * 之前没有覆写 → 第二次分享被完全忽略(界面仍是上一张图)。
+     */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        readFileFromShare()
     }
 
     /**
@@ -375,11 +394,23 @@ class MainActivity : ComponentActivity() {
     /** 基准测试: mnnsr 为 JNI 调用(无独立可执行二进制), 不能用 shell 多命令; 逐条走 JNI 并串行执行 */
     internal fun runBenchmark() {
         stopCommand()
+        if (!assetsReady) {
+            showSnackbar(getString(R.string.assets_preparing))
+            return
+        }
+        busy = true
+        shareEnabled = false
+        progressText = ""
         startBenchmarkStep(0)
     }
 
     private fun startBenchmarkStep(index: Int) {
-        if (index >= BENCH_MARK_COMMANDS.size || processingService == null || !isBound) return
+        // busy 兼作"基准未取消"标志: stopCommand() 会把它置 false, 取消后不再串下一步
+        if (!busy || index >= BENCH_MARK_COMMANDS.size || processingService == null || !isBound) {
+            busy = false
+            progressText = ""
+            return
+        }
         // 统一注入参数(后端/切块/加载优化/调优等)
         val cmd = buildMnnsrCommand(BENCH_MARK_COMMANDS[index])
         processingService?.startTask(cmd, dir, notify, object : ImageProcessor.ProcessCallback {
@@ -387,11 +418,18 @@ class MainActivity : ComponentActivity() {
                 runOnUiThread { log = line }
             }
             override fun onCompleted(result: String, success: Boolean) {
-                runOnUiThread { log = "benchmark 第 ${index + 1} 步: " + if (success) "完成" else "失败" }
+                runOnUiThread {
+                    log = "benchmark 第 ${index + 1} 步: " + if (success) "完成" else "失败"
+                    progressText = if (success) getString(R.string.done) else getString(R.string.notification_fail)
+                }
                 startBenchmarkStep(index + 1)
             }
             override fun onError(error: String) {
-                runOnUiThread { log = "benchmark 错误: $error" }
+                runOnUiThread {
+                    busy = false
+                    progressText = getString(R.string.notification_fail)
+                    log = "benchmark 错误: $error"
+                }
             }
         })
     }
@@ -532,18 +570,18 @@ class MainActivity : ComponentActivity() {
 
         val con = StringBuilder()
         var result: String?
+        var exitCode = -1
         try {
             val processBuilder = ProcessBuilder("sh")
+            // 工作目录必须显式给: 之前只有 ./magick 前缀才 cd, 其余命令(如 "cp output.png input.png")
+            // 的相对路径会落在进程 cwd "/" 上, 静默失败却仍返回 true。
+            processBuilder.directory(File(dir))
             processBuilder.redirectErrorStream(true)
             val process = processBuilder.start()
             val os = process.outputStream
-            if (command.startsWith("./magick")) {
-                // dir 来自应用缓存目录，参数来源可信
-                val magickCmd = "cd $dir; export LD_LIBRARY_PATH=$dir; $command"
-                os.write((magickCmd + "\n").toByteArray())
-            } else {
-                os.write((command + "\n").toByteArray())
-            }
+            // dir 来自应用缓存目录，参数来源可信
+            val fullCmd = "cd $dir; export LD_LIBRARY_PATH=$dir; $command"
+            os.write((fullCmd + "\n").toByteArray())
             os.write("exit\n".toByteArray())
             os.flush()
             os.close()
@@ -551,14 +589,15 @@ class MainActivity : ComponentActivity() {
             while (br.readLine().also { result = it } != null) {
                 con.append(result).append('\n')
             }
-            process.waitFor()
+            exitCode = process.waitFor()
         } catch (e: Exception) {
             e.printStackTrace()
             Log.d("run_command", "command=$command; crash; result=$con")
             return false
         }
-        Log.d("run_command", "command=$command; finish; result=$con")
-        return true
+        Log.d("run_command", "command=$command; finish; exit=$exitCode; result=$con")
+        // 返回真实成败: 调用方(如"输出→输入")据此提示, 而不是静默当作成功
+        return exitCode == 0
     }
 
     // 主要的运行命令的方式
@@ -690,6 +729,11 @@ class MainActivity : ComponentActivity() {
             processingService?.startTask(executionCmd, dir, notify, object : ImageProcessor.ProcessCallback {
                 override fun onProgress(line: String) {
                     progressLogHelper?.appendLine(line)
+                    // 每行都整串重建 log 会让主页每行日志重扫一遍 assets(整段 Text 重排版 O(n²));
+                    // 限流到 ~10Hz, 进度行照常更新(它只影响标题栏百分比), 最终日志仍由 onCompleted 给全量。
+                    val now = System.currentTimeMillis()
+                    if (now - lastLogUiUpdate < 100) return
+                    lastLogUiUpdate = now
                     runOnUiThread {
                         log = progressLogHelper?.getDisplayText() ?: ""
                         if (progressLogHelper?.hasProgress() == true) {
@@ -730,7 +774,12 @@ class MainActivity : ComponentActivity() {
                                     checkSaveOutput()
                                 }
                             } else if (finalExportDir) {
-                                showSnackbar(getString(R.string.save_succeed) + "\n" + outputSavePath)
+                                // exportDir 分支会把 outputSavePath 清空(CLI 直接写到 savePath),
+                                // 提示里应显示真实导出目录, 而不是一个空行
+                                showSnackbar(
+                                    getString(R.string.save_succeed) + "\n" +
+                                        savePath.ifEmpty { galleryPath }
+                                )
                             }
 
                             if (!save && inputFile?.isDirectory == true) {
@@ -768,15 +817,21 @@ class MainActivity : ComponentActivity() {
                 }
 
                 override fun onError(error: String) {
+                    // 写进 helper(而不是直接拼 log): 紧接着到达的 onCompleted 会用 getFullLog()
+                    // 整体替换 log, 直接拼会被覆盖掉(目录不存在等异常只剩一句 "fail")。
+                    progressLogHelper?.appendLine("Error: $error")
                     runOnUiThread {
                         busy = false
                         shareEnabled = false
-                        log += "\nError: $error"
+                        log = progressLogHelper?.getFullLog() ?: (log + "\nError: $error")
                         sendNotification(this@MainActivity, getString(R.string.notification_fail), true)
                     }
                 }
             })
         } else {
+            // busy 在上面已置 true: 未绑定分支必须回滚, 否则"运行"永久禁用
+            busy = false
+            progressText = ""
             showSnackbar("Service not bound")
             return false
         }
@@ -828,8 +883,9 @@ class MainActivity : ComponentActivity() {
         internal const val SELECT_MULTI_IMAGE = 2
         private const val MY_PERMISSIONS_REQUEST = 100
         private val BENCH_MARK_COMMANDS = arrayOf(
-            "./mnnsr-ncnn -i img/PM5544.jpeg -o input.png  -m models-Real-ESRGAN/x4.mnn -P 10",
-            "./mnnsr-ncnn -i input.png -o output.png  -m models-Real-ESRGANv3-anime/x4.mnn -s 4 -P 10",
+            // 输出写到 img/ 下, 不覆盖用户已选的 input.png(旧实现会把基准图当输入留下)
+            "./mnnsr-ncnn -i img/PM5544.jpeg -o img/bench1.png  -m models-Real-ESRGAN/x4.mnn -P 10",
+            "./mnnsr-ncnn -i img/bench1.png -o img/bench2.png  -m models-Real-ESRGANv3-anime/x4.mnn -s 4 -P 10",
         )
         internal const val CMD_RESET_CACHE =
             ";rm -f *.cache;rm -f */*.cache;chmod +x *; echo Cache has been reset.;ls"

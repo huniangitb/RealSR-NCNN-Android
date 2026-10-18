@@ -435,6 +435,12 @@ internal fun MainActivity.HomeContent(isWideScreen: Boolean) {
 
                 // 日志卡片(无日志时隐藏; 文本可长按选择复制命令/错误信息)
                 if (log.isNotEmpty()) item(key = "log") {
+                        // 长日志只渲染尾部: Text 每次重组都要重排整段, 推理日志可到几百 KB(O(n²))。
+                        // 完整日志仍在内存里, 这里只影响显示; 尾部正好包含命令回显与最终结果。
+                        val shownLog = remember(log) {
+                            if (log.length <= 16000) log
+                            else "…(前略, 仅显示最后 16000 字符)\n" + log.takeLast(16000)
+                        }
                         Card(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -442,7 +448,7 @@ internal fun MainActivity.HomeContent(isWideScreen: Boolean) {
                         ) {
                             SelectionContainer {
                                 Text(
-                                    text = log,
+                                    text = shownLog,
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .padding(12.dp),
