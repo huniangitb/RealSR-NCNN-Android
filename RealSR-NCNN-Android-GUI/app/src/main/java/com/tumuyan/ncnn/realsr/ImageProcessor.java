@@ -5,12 +5,19 @@ import android.util.Log;
 
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileReader;
 import java.io.InterruptedIOException;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * 图像处理器类，负责管理后台任务和进程执行。
@@ -21,7 +28,15 @@ public class ImageProcessor {
     private final ExecutorService executorService;
     private Process currentProcess;
     private Future<?> currentTask;
-    private volatile boolean taskCancelled;
+    /**
+     * 任务令牌: 每次启动/取消都自增, 回调前比对。旧实现用单个 `taskCancelled` 布尔,
+     * "停止"后立刻重跑时新任务会把它清零, 旧任务随后的 onCompleted 会把 busy 改回 false、
+     * 日志覆盖成失败 —— 而新任务正跑着。
+     */
+    private final AtomicInteger taskSeq = new AtomicInteger(0);
+    private volatile int currentTaskId = 0;
+    /** 当前任务 sh 的 pid(由 shell 自己写 pidfile 得到), 用于杀整棵进程树 */
+    private volatile int currentPid = -1;
 
     public interface ProcessCallback {
         void onProgress(String line);
@@ -36,7 +51,10 @@ public class ImageProcessor {
 
     public void executeCommand(String command, String workingDir, ProcessCallback callback) {
         cancelCurrentTask();
-        taskCancelled = false;
+        final int myId = taskSeq.incrementAndGet();
+        currentTaskId = myId;
+        // 所有回调都经过令牌过滤: 被取消/被新任务取代的旧任务不再影响 UI 状态
+        final ProcessCallback guarded = guard(myId, callback);
 
         currentTask = executorService.submit(() -> {
             // 记录处理前 app 内存(PSS, kB), 完成后输出增量 = 运行期间内存变化
@@ -49,15 +67,35 @@ public class ImageProcessor {
                 startPss = mi.getTotalPss();
                 startOk = true;
             } catch (Exception ignored) {}
-            runProcess(command, workingDir, callback);
+            runProcess(command, workingDir, guarded);
             if (startOk) {
                 try {
                     Debug.getMemoryInfo(mi);
                     long deltaMB = Math.max(0L, (mi.getTotalPss() - startPss) / 1024L);
-                    callback.onProgress("内存峰值: 约 " + deltaMB + " MB");
+                    guarded.onProgress("内存峰值: 约 " + deltaMB + " MB");
                 } catch (Exception ignored) {}
             }
         });
+    }
+
+    /** 包一层令牌过滤: 令牌过期(被取消/被新任务取代)后所有回调静默丢弃。 */
+    private ProcessCallback guard(final int taskId, final ProcessCallback target) {
+        return new ProcessCallback() {
+            @Override
+            public void onProgress(String line) {
+                if (taskId == currentTaskId) target.onProgress(line);
+            }
+
+            @Override
+            public void onCompleted(String result, boolean success) {
+                if (taskId == currentTaskId) target.onCompleted(result, success);
+            }
+
+            @Override
+            public void onError(String error) {
+                if (taskId == currentTaskId) target.onError(error);
+            }
+        };
     }
 
     /**
@@ -170,16 +208,23 @@ public class ImageProcessor {
         try {
             Log.d(TAG, "Executing command: " + command);
             ProcessBuilder processBuilder = new ProcessBuilder("sh");
+            // 统一把工作目录交给子进程(此前只有 ./magick 前缀才 cd, 相对路径命令会落在 "/")
             processBuilder.directory(new File(workingDir));
             processBuilder.redirectErrorStream(true);
             
+            // 让 sh 把自己的 pid 写进工作目录下的临时文件: Android 的 java.lang.Process 没有
+            // pid()(Java 9 API 未实现), 而杀整棵进程树需要这个根 pid。$$ 即 sh 自身。
+            File pidFile = new File(workingDir, PID_FILE_NAME);
+            //noinspection ResultOfMethodCallIgnored
+            pidFile.delete();
             synchronized (this) {
                 currentProcess = processBuilder.start();
             }
 
             OutputStream os = currentProcess.getOutputStream();
             // workingDir 来自应用缓存目录（getCacheDir），参数来源可信
-            String setupCmd = "cd " + workingDir + "; chmod +x *ncnn nsrun 2>/dev/null; export LD_LIBRARY_PATH=" + workingDir + ";\n";
+            String setupCmd = "echo $$ > " + pidFile.getAbsolutePath()
+                    + "; cd " + workingDir + "; chmod +x *ncnn nsrun 2>/dev/null; export LD_LIBRARY_PATH=" + workingDir + ";\n";
             // mnnsr/realcugan 经 nsrun 包装执行(绕开 linker namespace 限制加载 vendor OpenCL/Vulkan 库)
             String execCmd = command.trim();
             if (execCmd.startsWith("./mnnsr-ncnn") || execCmd.startsWith("./realcugan-ncnn")) {
@@ -190,6 +235,7 @@ public class ImageProcessor {
             os.write("exit\n".getBytes());
             os.flush();
             os.close();
+            currentPid = readPidFile(pidFile);
 
             BufferedReader reader = new BufferedReader(new InputStreamReader(currentProcess.getInputStream()));
             String line;
@@ -227,31 +273,159 @@ public class ImageProcessor {
             Log.e(TAG, "Error executing process", e);
             callback.onError(e.getMessage());
         } finally {
-            synchronized (this) {
-                if (currentProcess != null) {
-                    currentProcess.destroy();
-                    currentProcess = null;
-                }
-            }
-            if (!taskCancelled) {
-                callback.onCompleted(resultBuilder.toString(), success);
-            }
+            // 结束/取消都要把整棵进程树清掉: 命令是写进 sh 的 stdin 执行的, CLI 是 sh 的子进程,
+            // 只 destroy() sh 会让 nsrun/mnnsr-ncnn 被 init 收养后继续占 GPU、继续写输出。
+            destroyProcessTree();
+            //noinspection ResultOfMethodCallIgnored
+            new File(workingDir, PID_FILE_NAME).delete();
+            // 被取消/被新任务取代时 guard 会丢弃这次回调, 不会把新任务的 busy 改回 false
+            callback.onCompleted(resultBuilder.toString(), success);
         }
     }
 
+    /**
+     * 取消当前任务。令牌先自增, 使在跑任务的后续回调全部失效(见 {@link #guard}),
+     * 再杀整棵进程树。
+     */
     public void cancelCurrentTask() {
-        taskCancelled = true;
+        currentTaskId = taskSeq.incrementAndGet();
         // JNI 推理无法用线程中断强行停止：置位 native 取消标志，tile 循环检查后提前退出
-        // (Anime4k JNI; mnnsr 已改为 CLI 子进程, 直接 destroy 进程即可)
+        // (Anime4k JNI; mnnsr 已改为 CLI 子进程, 直接 destroy 进程树即可)
         try { Anime4kProcessor.cancel(); } catch (Throwable ignored) {}
         if (currentTask != null && !currentTask.isDone()) {
             currentTask.cancel(true);
         }
+        destroyProcessTree();
+    }
+
+    /**
+     * 杀掉 currentProcess 及其所有后代进程(整棵进程树)。
+     *
+     * 只对 sh 调 destroy() 时, 命令里实际干活的 ./nsrun -> ./mnnsr-ncnn 会被 init 收养并继续
+     * 运行(实测: destroy 后 sh 退出、子进程存活), 停止按钮因此"停不掉"推理, 还会与下一次
+     * 运行抢显存、互相覆盖 output.png。这里先按 /proc 收集后代, 从叶子往上 SIGKILL,
+     * 再杀 shell 本身。不需要 root, 只能杀同一 uid 的进程(本来就是我们的)。
+     */
+    private void destroyProcessTree() {
+        final Process p;
         synchronized (this) {
-            if (currentProcess != null) {
-                currentProcess.destroy();
-                currentProcess = null;
+            p = currentProcess;
+            currentProcess = null;
+        }
+        if (p == null) return;
+        int pid = currentPid > 0 ? currentPid : pidOf(p);
+        currentPid = -1;
+        if (pid > 0) {
+            List<Integer> kids = collectDescendants(pid);
+            for (int i = kids.size() - 1; i >= 0; i--) killQuietly(kids.get(i));
+            killQuietly(pid);
+        }
+        try { p.destroy(); } catch (Throwable ignored) {}
+    }
+
+    private static final String PID_FILE_NAME = ".task-shell.pid";
+
+    /**
+     * 等 shell 把 `echo $$ > pidfile` 落盘后读出根 pid。
+     * 常规路径(<5ms)即可读到; 最多等 ~300ms, 取不到返回 -1(退化为只 destroy 外壳进程)。
+     */
+    private static int readPidFile(File pidFile) {
+        for (int i = 0; i < 30; i++) {
+            try (BufferedReader reader = new BufferedReader(new FileReader(pidFile))) {
+                String line = reader.readLine();
+                if (line != null) {
+                    int pid = Integer.parseInt(line.trim());
+                    if (pid > 0) return pid;
+                }
+            } catch (Exception ignored) {
+                // 文件还没创建/内容未写完: 短暂重试
             }
+            try {
+                Thread.sleep(10);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return -1;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * 兜底取 pid: Android 的 java.lang.Process 没有 pid()/toHandle()(API 26 的
+     * ProcessHandle 在 libcore 上也不可用), 只能反射 `java.lang.UNIXProcess#pid`。
+     * 取不到返回 -1(此时只能 destroy 外壳进程)。
+     */
+    private static int pidOf(Process p) {
+        try {
+            java.lang.reflect.Field field = p.getClass().getDeclaredField("pid");
+            field.setAccessible(true);
+            return field.getInt(p);
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
+    /** 按 /proc 的 ppid 关系收集 rootPid 的全部后代(不含自身)。 */
+    private static List<Integer> collectDescendants(int rootPid) {
+        List<Integer> result = new ArrayList<>();
+        File[] entries = new File("/proc").listFiles();
+        if (entries == null) return result;
+        Map<Integer, List<Integer>> children = new HashMap<>();
+        for (File e : entries) {
+            String name = e.getName();
+            if (name.isEmpty() || !Character.isDigit(name.charAt(0))) continue;
+            int pid;
+            try {
+                pid = Integer.parseInt(name);
+            } catch (NumberFormatException ex) {
+                continue;
+            }
+            int ppid = readParentPid(pid);
+            if (ppid <= 0) continue;
+            List<Integer> list = children.get(ppid);
+            if (list == null) {
+                list = new ArrayList<>();
+                children.put(ppid, list);
+            }
+            list.add(pid);
+        }
+        ArrayDeque<Integer> queue = new ArrayDeque<>();
+        queue.add(rootPid);
+        while (!queue.isEmpty()) {
+            List<Integer> list = children.get(queue.poll());
+            if (list == null) continue;
+            for (int child : list) {
+                result.add(child);
+                queue.add(child);
+            }
+        }
+        return result;
+    }
+
+    /** 读 /proc/<pid>/stat 的 ppid 字段(第 2 个 `)` 之后的第 2 列)。 */
+    private static int readParentPid(int pid) {
+        try (BufferedReader reader = new BufferedReader(new FileReader("/proc/" + pid + "/stat"))) {
+            String line = reader.readLine();
+            if (line == null) return -1;
+            int close = line.lastIndexOf(')');
+            if (close < 0 || close + 2 >= line.length()) return -1;
+            String[] rest = line.substring(close + 2).split(" ");
+            if (rest.length < 2) return -1;
+            return Integer.parseInt(rest[1]);
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
+    private static void killQuietly(int pid) {
+        try {
+            android.os.Process.sendSignal(pid, android.os.Process.SIGNAL_KILL);
+            return;
+        } catch (Throwable ignored) {
+        }
+        try {
+            Runtime.getRuntime().exec(new String[]{"kill", "-9", String.valueOf(pid)}).waitFor();
+        } catch (Throwable ignored) {
         }
     }
 

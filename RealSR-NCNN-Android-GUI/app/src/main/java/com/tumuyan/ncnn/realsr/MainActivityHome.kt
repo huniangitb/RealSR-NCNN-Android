@@ -183,8 +183,15 @@ internal fun MainActivity.HomeContent(isWideScreen: Boolean) {
                     ) {
                         val cmds = command
                         // 三维结构用"未备注"的原始标签解析(自定义备注只影响模型名称显示,
-                        // 不污染 x<数字> 锚点划分倍率/参数)
-                        val baseLabels = commandListManager?.getDisplayLabels(false) ?: displayLabels
+                        // 不污染 x<数字> 锚点划分倍率/参数)。
+                        // **必须与 cmds 同源过滤**: cmds 已按 hiddenPrograms 过滤, 而
+                        // getDisplayLabels() 返回的是全量列表, 两者按下标配对会整体错位
+                        // (隐藏任一程序后"选 A 跑 B")。remember 的键用 cmds/hiddenPrograms,
+                        // 避免每帧拿到新数组导致 dims 反复重算。
+                        val clm = commandListManager
+                        val baseLabels = remember(cmds, hiddenPrograms, clm) {
+                            clm?.getFilteredLabels(hiddenPrograms, false) ?: displayLabels
+                        }
                         val dims = remember(baseLabels, cmds) {
                             baseLabels.mapIndexed { i, l -> parseLabelDims(l, cmds?.getOrNull(i) ?: "") }
                         }
@@ -365,7 +372,7 @@ internal fun MainActivity.HomeContent(isWideScreen: Boolean) {
                             onClick = { runSelectedCommand() },
                             modifier = Modifier.weight(1f),
                             // 未选图时禁用: 没有输入图片时运行只会拿空 input.png 跑出错误结果
-                            enabled = !busy && hasInput,
+                            enabled = !busy && hasInput && assetsReady,
                             colors = ButtonDefaults.buttonColorsPrimary(),
                         ) { Text(getString(R.string.run)) }
                         Button(

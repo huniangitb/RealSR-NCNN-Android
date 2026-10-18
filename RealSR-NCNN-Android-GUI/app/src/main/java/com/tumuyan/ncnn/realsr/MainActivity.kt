@@ -65,6 +65,16 @@ class MainActivity : ComponentActivity() {
      */
     internal var hasInput by mutableStateOf(false)
 
+    /**
+     * assets 是否已释放完成(后台线程)。未完成时 CLI 二进制/模型还不存在, "运行"必须禁用。
+     * 首次安装/升级后要拷 369MB, 放主线程会 ANR。
+     */
+    internal var assetsReady by mutableStateOf(false)
+
+    /** 当前隐藏的程序集合与"使用自定义备注"开关(命令列表按它们过滤) */
+    internal var hiddenPrograms: Set<String> = emptySet()
+    internal var useCustomLabel = false
+
     /** 按 inputFile 的实际形态(文件/目录)刷新 [hasInput] */
     internal fun refreshHasInput() {
         val f = inputFile
@@ -112,6 +122,8 @@ class MainActivity : ComponentActivity() {
     internal var mnnAutoTile = 0
     // 自动择优的显存余量档(透传 -A): -1=自适应(默认)/0=不扣/1=扣1档/2=扣2档
     internal var mnnAutoTileMargin = -1
+    // 缩小插值核(透传 -I): 0=AREA(默认)/1=LANCZOS4/2=CUBIC; 仅"模型倍率 > 目标倍率"时生效
+    internal var mnnDownscaleInterp = 0
     internal var keepScreen = false
     internal var prePng = true
     internal var preFrame = true
@@ -160,19 +172,6 @@ class MainActivity : ComponentActivity() {
 
         val version = sp.getInt("version", 0)
         cache_dir = cacheDir.absolutePath
-        // 只有全部文件释放成功才记录版本号: 失败(存储空间不足/IO 错误)时下次启动会重新尝试。
-        // 重试仍是整包覆盖 —— 原子写(.tmp + rename)保证失败的文件保留旧版本而不是半截文件,
-        // 因此"只补缺失文件"会漏掉更新失败的文件, 故不做该优化。
-        // 遗留: 若某文件持续失败, 每次启动都会整包重试(ANR 风险见审查报告 P1-7 的异步化建议)。
-        val assetsReleased = AssetsCopyer.releaseAssets(
-            this, "realsr", cache_dir, version == BuildConfig.VERSION_CODE
-        )
-        if (assetsReleased) {
-            sp.edit().putInt("version", BuildConfig.VERSION_CODE).apply()
-        } else {
-            // 文案暂用字面量: 本次改动不新增 string 资源(超出 4 文件范围)
-            showSnackbar("资源释放失败,请检查存储空间后重启应用")
-        }
 
         val orientation = sp.getInt("ORIENTATION", 0)
         if (orientation == 1) {
@@ -188,11 +187,38 @@ class MainActivity : ComponentActivity() {
         outputGif = File(dir, "output.gif")
         inputFile = File(dir, "input.png")
         titleFile = File(dir, "img/realsr.png")
-        // 应用启动时清理上次残留的临时图片, 避免旧结果残留
-        deleteFile(outputFile)
-        deleteFile(outputGif)
-        deleteFile(inputFile)
-        showImage(titleFile, "")
+        // 只在真正冷启动时清理上次残留的临时图片: 转屏/小窗重建会走 destroy->create,
+        // 若无条件删 input.png, 转屏即丢已选图, 任务进行中还会删掉 CLI 正在读的输入。
+        if (savedInstanceState == null) {
+            deleteFile(outputFile)
+            deleteFile(outputGif)
+            deleteFile(inputFile)
+        }
+        refreshHasInput()
+        // 重建(转屏/小窗)时恢复已选图片的预览, 冷启动则显示内置横幅
+        val restoredInput = inputFile
+        if (savedInstanceState != null && hasInput && restoredInput?.isFile == true) {
+            showImage(restoredInput, "")
+        } else {
+            showImage(titleFile, "")
+        }
+
+        // 资源释放放后台: 首次安装/升级要拷 369MB(698 个文件), 主线程做必 ANR。
+        // 只有全部成功才记版本号; 失败则下次启动重试(原子写保证不会留半截文件)。
+        lifecycleScope.launch {
+            val released = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                AssetsCopyer.releaseAssets(
+                    this@MainActivity, "realsr", cache_dir, version == BuildConfig.VERSION_CODE
+                )
+            }
+            assetsReady = released
+            if (released) {
+                sp.edit().putInt("version", BuildConfig.VERSION_CODE).apply()
+            } else {
+                // 文案暂用字面量: 本次改动不新增 string 资源
+                showSnackbar("资源释放失败,请检查存储空间后重启应用")
+            }
+        }
 
         selectCommand = sp.getInt("selectCommand", 2)
         requirePermission()
@@ -215,6 +241,7 @@ class MainActivity : ComponentActivity() {
         mnnTuneMode = sp.getInt("mnnTuneMode", 0)
         mnnAutoTile = sp.getInt("mnnAutoTile", 0)
         mnnAutoTileMargin = sp.getInt("mnnAutoTileMargin", -1)
+        mnnDownscaleInterp = sp.getInt("mnnsrDownscaleInterp", 0)
         // 旧版按模型调优键已不适配全局档位, 直接清空
         if (sp.contains("tuneModels")) sp.edit().remove("tuneModels").apply()
         autoSave = sp.getBoolean("autoSave", false)
@@ -226,24 +253,7 @@ class MainActivity : ComponentActivity() {
         name2 = sp.getInt("name2", 0)
         name3 = sp.getInt("name3", 0)
 
-        val presetLabels = resources.getStringArray(R.array.style_array)
-        val useCustomLabel = sp.getBoolean("useCustomLabel", false)
-        commandListManager = CommandListManager(
-            presetLabels,
-            (sp.getString("extraPath", "") ?: "").trim(),
-            (sp.getString("extraCommand", "") ?: "").trim(),
-            (sp.getString("classicalFilters", getString(R.string.default_classical_filters)) ?: "")
-                .split(Regex("\\s+")).toTypedArray(),
-            (sp.getString("magickFilters", getString(R.string.default_magick_filters)) ?: "")
-                .split(Regex("\\s+")).toTypedArray(),
-        )
-        commandListManager?.loadCustomLabels(sp.getString("customLabels", ""))
-
-        val hiddenPrograms = sp.getStringSet("hiddenPrograms", HashSet())
-        command = commandListManager?.getFilteredCommands(hiddenPrograms)
-        displayLabels = commandListManager?.getFilteredLabels(hiddenPrograms, useCustomLabel) ?: emptyArray()
-        if (selectCommand >= (command?.size ?: 0))
-            selectCommand = Math.max(0, (command?.size ?: 1) - 1)
+        rebuildCommandList()
 
         savePath = sp.getString("savePath", "") ?: ""
         if (savePath.isEmpty()) savePath = galleryPath
@@ -256,16 +266,58 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /**
+     * 按当前的 [hiddenPrograms] / [useCustomLabel] 重建"过滤后的命令列表 + 标签列表"。
+     *
+     * 关键: [command] 与 [displayLabels] 必须是**同一套下标**(都经过 hiddenPrograms 过滤),
+     * 否则隐藏任一程序后, 三维下拉的"标签 i"会配到"命令 j", 选 A 跑 B。
+     * 重建时尽量保持用户当前选中的**命令**(按命令串找回下标), 而不是沿用旧下标
+     * —— 过滤规则变化会让同一个下标指向另一条命令。
+     */
+    internal fun rebuildCommandList() {
+        // 设置页勾选"隐藏程序"/切换自定义备注/改附加路径后不会触发 onResume(同一 Activity 内分页),
+        // 故这里直接从 sp 重读并重建命令列表, 供设置页改动后立即调用。
+        val sp = getSharedPreferences("config", Activity.MODE_PRIVATE)
+        hiddenPrograms = sp.getStringSet("hiddenPrograms", HashSet()) ?: emptySet()
+        useCustomLabel = sp.getBoolean("useCustomLabel", false)
+        val presetLabels = resources.getStringArray(R.array.style_array)
+        commandListManager = CommandListManager(
+            presetLabels,
+            (sp.getString("extraPath", "") ?: "").trim(),
+            (sp.getString("extraCommand", "") ?: "").trim(),
+            (sp.getString("classicalFilters", getString(R.string.default_classical_filters)) ?: "")
+                .split(Regex("\\s+")).toTypedArray(),
+            (sp.getString("magickFilters", getString(R.string.default_magick_filters)) ?: "")
+                .split(Regex("\\s+")).toTypedArray(),
+        ).also { it.loadCustomLabels(sp.getString("customLabels", "")) }
+
+        val previous = command?.getOrNull(selectCommand)
+        command = commandListManager?.getFilteredCommands(hiddenPrograms)
+        displayLabels = commandListManager?.getFilteredLabels(hiddenPrograms, useCustomLabel)
+            ?: emptyArray()
+        val list = command
+        val kept = if (previous != null && list != null) list.indexOf(previous) else -1
+        selectCommand = when {
+            kept >= 0 -> kept
+            list == null || list.isEmpty() -> 0
+            selectCommand >= list.size -> list.size - 1
+            else -> selectCommand
+        }
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         if (isBound) {
             unbindService(connection)
             isBound = false
         }
-        // 应用退出时清理临时文件,避免残留
-        deleteFile(outputFile)
-        deleteFile(outputGif)
-        deleteFile(inputFile)
+        // 只在真正退出时清理临时文件; 转屏/小窗重建(isChangingConfigurations)要保留已选图片,
+        // 否则旋转一次就得重新选图, 且会删掉正在处理的输入。
+        if (isFinishing && !isChangingConfigurations) {
+            deleteFile(outputFile)
+            deleteFile(outputGif)
+            deleteFile(inputFile)
+        }
     }
 
     /** 执行 More 菜单中的命令(兼容 runFakeCommand 伪命令) */
@@ -365,6 +417,7 @@ class MainActivity : ComponentActivity() {
         tuneMode = mnnTuneMode,
         autoTile = (mnnAutoTile == 1),
         autoTileMargin = mnnAutoTileMargin,
+        downscaleInterp = mnnDownscaleInterp,
     )
 
     /** 统一注入 mnnsr 公共参数(委托 CommandParams, 规则见该类文档) */
@@ -511,6 +564,12 @@ class MainActivity : ComponentActivity() {
     // 主要的运行命令的方式
     @Synchronized
     fun run20(cmd: String, benchMarkMode: Boolean, sr: Boolean): Boolean {
+        // 资源释放(369MB)在后台线程进行: 未完成时 CLI/模型还不存在, 直接跑只会得到
+        // "No such file" 一类误导性失败。主页按钮已置灰, 这里兜住菜单命令等其它入口。
+        if (!assetsReady) {
+            showSnackbar(getString(R.string.assets_preparing))
+            return false
+        }
         Log.i("run20", "cmd = $cmd")
         val timeStart = System.currentTimeMillis()
         var exportDir = false

@@ -77,36 +77,79 @@ internal fun MainActivity.saveOutput() {
         return
     }
     runCommand(saveOutputCmd())
-    if (format == 3) convertOutputToHeic(outputSavePath)
+    if (format == 3 && !convertOutputToHeic(outputSavePath)) {
+        // 转码未成功(图太大/设备不支持 HEIF/编码失败): 已保留同名 .png,
+        // 把 outputSavePath 指回真实文件, 让"保存成功"提示/媒体扫描/分享都对准它。
+        outputSavePath = outputSavePath.removeSuffix(".heic") + ".png"
+    }
     checkSaveOutput()
 }
 
+/** HEIF 转码允许的最大长边: 超过则整幅解码必然 OOM(8192² ARGB_8888 ≈ 268MB)。 */
+private const val MAX_HEIC_SIDE = 4096
+
 // HEIF 输出转码: 用 Android 原生 HEIF 编码(API 34+), 不支持时回退 PNG。
 // Bitmap.CompressFormat.valueOf("HEIF") 运行时获取, 避免 compileSdk 28 编译期依赖。
-private fun MainActivity.convertOutputToHeic(dst: String) {
-    val srcPng = dst.replace(".heic", ".png")
+//
+// 大图保护: 先用 inJustDecodeBounds 只读尺寸, 长边 > MAX_HEIC_SIDE 时**不整幅解码**,
+// 直接提示改用 PNG/JPG 并保留 PNG(审查 P1-6: 原先 decodeFile 无采样, 且
+// catch(Exception) 拦不住 OutOfMemoryError → 直接崩进程)。
+// 返回 true 表示已成功写出 .heic(临时 png 已删除), false 表示已回退为 PNG。
+private fun MainActivity.convertOutputToHeic(dst: String): Boolean {
+    // 临时 png 路径: 用 removeSuffix 而非 replace(目录名含 "heic" 时 replace 会算错)
+    val srcPng = dst.removeSuffix(".heic") + ".png"
     try {
-        val bmp = BitmapFactory.decodeFile(srcPng) ?: return
-        val heif = try {
-            Bitmap.CompressFormat.valueOf("HEIF")
-        } catch (e: Exception) {
-            null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(srcPng, bounds)
+        val w = bounds.outWidth
+        val h = bounds.outHeight
+        if (w <= 0 || h <= 0) {
+            showSnackbar("HEIF 导出失败: 读不到图片尺寸, 已保存为 PNG")
+            return false
         }
-        if (heif != null) {
+        if (maxOf(w, h) > MAX_HEIC_SIDE) {
+            // 保留 PNG, 不删除: 用户至少拿到可用的结果
+            showSnackbar("HEIF 导出仅支持长边 ≤ $MAX_HEIC_SIDE(当前 ${w}x$h), 已保存为 PNG")
+            return false
+        }
+        val bmp = BitmapFactory.decodeFile(srcPng)
+        if (bmp == null) {
+            showSnackbar("HEIF 导出失败: 解码为空, 已保存为 PNG")
+            return false
+        }
+        try {
+            val heif = try {
+                Bitmap.CompressFormat.valueOf("HEIF")
+            } catch (e: Exception) {
+                null
+            }
+            if (heif == null) {
+                showSnackbar("设备不支持 HEIF 编码, 已保存为 PNG")
+                return false
+            }
             FileOutputStream(dst).use { out ->
-                if (bmp.compress(heif, 95, out)) {
-                    File(srcPng).delete()   // 转码成功, 删除临时 png
-                } else {
+                if (!bmp.compress(heif, 95, out)) {
+                    File(dst).delete()   // 清掉可能写了一半的 .heic
                     showSnackbar("HEIF 编码失败, 已保存为 PNG")
+                    return false
                 }
             }
-        } else {
-            showSnackbar("设备不支持 HEIF 编码, 已保存为 PNG")
+            File(srcPng).delete()   // 转码成功, 删除临时 png
+            return true
+        } finally {
+            bmp.recycle()
         }
-        bmp.recycle()
+    } catch (e: OutOfMemoryError) {
+        // 尺寸已在上面拦过, 这里是兜底(压缩阶段也可能 OOM): 不崩进程
+        Log.e("convertOutputToHeic", "HEIF 转码 OOM, 回退 PNG", e)
+        File(dst).delete()
+        showSnackbar("图片过大, HEIF 导出失败, 已保存为 PNG")
+        return false
     } catch (e: Exception) {
         e.printStackTrace()
-        showSnackbar("HEIF 保存失败: ${e.message}")
+        File(dst).delete()   // 清掉可能写了一半的 .heic
+        showSnackbar("HEIF 保存失败: ${e.message}, 已保存为 PNG")
+        return false
     }
 }
 

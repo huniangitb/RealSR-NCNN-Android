@@ -109,6 +109,8 @@ internal fun MainActivity.SettingsContent(isWideScreen: Boolean) {
     var savePath by rememberSaveable { mutableStateOf(sp.getString("savePath", "") ?: "") }
     var mnnBackend by rememberSaveable { mutableStateOf(sp.getInt("mnnBackend", 3).toString()) }
     var mnnsrLoadOpt by rememberSaveable { mutableIntStateOf(sp.getInt("mnnsrLoadOpt", 0)) }
+    // 缩小插值 -I: 0=AREA(默认)/1=LANCZOS4/2=CUBIC(仅"模型倍率 > 目标倍率"时生效)
+    var mnnDownscaleInterp by rememberSaveable { mutableIntStateOf(sp.getInt("mnnsrDownscaleInterp", 0)) }
     // GPU 调优档位(全局): 0=关闭(默认, 保守)/1=普通档 NORMAL/2=最高档 WIDE
     var mnnTuneMode by rememberSaveable { mutableIntStateOf(sp.getInt("mnnTuneMode", 0)) }
     // 最大切块: 0=手动固定(用 maxTileSize 滑杆值)/1=自动择优(-a 探测, 需用户手动开启)
@@ -146,9 +148,12 @@ internal fun MainActivity.SettingsContent(isWideScreen: Boolean) {
             magickFilters.split(Regex("\\s+")).toTypedArray(),
         )
     }
-    val displayLabels = remember(clm, useCustomLabel) {
+    // 必须用**过滤后**的标签: 设置页"默认命令"下拉写入的是 selectCommand 下标, 而主页按
+    // hiddenPrograms 过滤后的列表解释该下标。若这里用未过滤的 getDisplayLabels(), 隐藏任一
+    // 程序后两页的下标空间就不一致 → 选 A 跑 B(审查 P1-1)。
+    val displayLabels = remember(clm, useCustomLabel, hiddenPrograms.toList()) {
         clm.loadCustomLabels(sp.getString("customLabels", ""))
-        clm.getDisplayLabels(useCustomLabel).toList()
+        clm.getFilteredLabels(hiddenPrograms.toSet(), useCustomLabel).toList()
     }
 
     val formatOptions = resources.getStringArray(R.array.format).toList()
@@ -350,6 +355,21 @@ internal fun MainActivity.SettingsContent(isWideScreen: Boolean) {
                             activity.mnnsrLoadOpt = mnnsrLoadOpt
                         },
                     )
+                    // 缩小插值(CLI -I): 仅在"模型输出倍率 > 目标倍率"时生效(x4 模型配 -s 2/3),
+                    // 放大恒用 CUBIC。AREA 是精确 2×2 面积平均(混叠最小), LANCZOS4 更锐但
+                    // 高对比边缘易振铃/摩尔纹。默认 AREA, 不注入 -I 以保持历史输出不变。
+                    val downscaleInterpItems = listOf("AREA(默认)", "LANCZOS4(更锐)", "CUBIC")
+                    OverlayDropdownPreference(
+                        items = downscaleInterpItems,
+                        selectedIndex = mnnDownscaleInterp.coerceIn(0, downscaleInterpItems.size - 1),
+                        title = "缩小插值",
+                        onSelectedIndexChange = {
+                            mnnDownscaleInterp = it
+                            sp.edit().putInt("mnnsrDownscaleInterp", it).apply()
+                            // 同步类级字段: 命令构建器读 this.mnnDownscaleInterp, 同前台会话内即时生效
+                            activity.mnnDownscaleInterp = it
+                        },
+                    )
                     // 最大切块模式(默认手动固定 256, 保守; 自动择优需用户手动开启):
                     // 自动 = CLI -a 探测最大可用 tile(结果按模型+后端缓存, 首跑有探测成本);
                     // 手动 = 固定用下方滑杆值。
@@ -538,6 +558,9 @@ internal fun MainActivity.SettingsContent(isWideScreen: Boolean) {
                             onCheckedChange = { checked ->
                                 if (checked) hiddenPrograms.add(program) else hiddenPrograms.remove(program)
                                 sp.edit().putStringSet("hiddenPrograms", hiddenPrograms.toSet()).apply()
+                                // 立即重建主页的命令/标签列表(分页切换不触发 onResume),
+                                // 否则主页下拉仍是旧列表, 且下标与新过滤规则错位
+                                activity.rebuildCommandList()
                             },
                         )
                     }
@@ -557,6 +580,8 @@ internal fun MainActivity.SettingsContent(isWideScreen: Boolean) {
                         onCheckedChange = {
                             useCustomLabel = it
                             sp.edit().putBoolean("useCustomLabel", it).apply()
+                            // 标签来源变了, 主页列表需立即重建(理由同"隐藏程序")
+                            activity.rebuildCommandList()
                         },
                     )
                     ArrowPreference(
@@ -610,6 +635,9 @@ internal fun MainActivity.SettingsContent(isWideScreen: Boolean) {
                         mnnAutoTile = 0
                         activity.mnnAutoTile = 0
                         sp.edit().putInt("mnnAutoTile", 0).apply()
+                        mnnDownscaleInterp = 0
+                        sp.edit().putInt("mnnsrDownscaleInterp", 0).apply()
+                        activity.mnnDownscaleInterp = 0
                         // 旧版按模型调优键已不适配全局档位, 直接清空
                         sp.edit().remove("tuneModels").apply()
                         defaultCommand = DEFAULT_COMMAND

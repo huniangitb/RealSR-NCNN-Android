@@ -132,4 +132,47 @@ class CommandParamsTest {
         // 自定义命令: 类名与模型都取不到 -> 用标签, 空格与斜杠替换为下划线
         assertEquals("my_model_v2", CommandParams.algorithmNameOf("./custom-tool -i input.png", "my model/v2"))
     }
+
+    /**
+     * 缩小插值 -I: 0=AREA 是 CLI 默认, **必须不注入**(否则默认路径命令串变化, 输出 md5 可能变);
+     * 1/2 显式注入; 命令里已写的 -I 不覆盖。
+     */
+    @Test
+    fun downscaleInterpOnlyInjectedWhenNonDefault() {
+        val area = CommandParams.buildMnnsrCommand(base, CommandParams.MnnsrOptions(downscaleInterp = 0))
+        assertFalse("AREA(默认) 不得注入 -I: $area", Regex("\\s-I(\\s|$)").containsMatchIn(area))
+
+        val lanczos = CommandParams.buildMnnsrCommand(base, CommandParams.MnnsrOptions(downscaleInterp = 1))
+        assertTrue("LANCZOS4 应注入 -I 1: $lanczos", lanczos.contains(" -I 1"))
+
+        val cubic = CommandParams.buildMnnsrCommand(base, CommandParams.MnnsrOptions(downscaleInterp = 2))
+        assertTrue("CUBIC 应注入 -I 2: $cubic", cubic.contains(" -I 2"))
+
+        // 越界值(3/-1)不注入, 避免把非法值传给 CLI
+        val invalid = CommandParams.buildMnnsrCommand(base, CommandParams.MnnsrOptions(downscaleInterp = 3))
+        assertFalse("越界值不得注入 -I: $invalid", Regex("\\s-I(\\s|$)").containsMatchIn(invalid))
+
+        // 自定义参数优先: 命令里已有 -I 1 时, downscaleInterp=2 不覆盖
+        val custom = CommandParams.buildMnnsrCommand(
+            "$base -I 1",
+            CommandParams.MnnsrOptions(downscaleInterp = 2),
+        )
+        assertEquals("只应有一个 -I: $custom", 1, Regex("\\s-I(\\s|$)").findAll(custom).count())
+        assertTrue("自定义 -I 1 必须保留: $custom", custom.contains(" -I 1"))
+        assertFalse("不得改写成 -I 2: $custom", custom.contains(" -I 2"))
+    }
+
+    /** 接缝混合 -B: 1=交叉溶解是 CLI 默认(不注入), 只有显式 0(硬拼)才注入。 */
+    @Test
+    fun blendModeOnlyInjectedForHardSeam() {
+        val blend = CommandParams.buildMnnsrCommand(base, CommandParams.MnnsrOptions(blendMode = 1))
+        assertFalse("默认混合不得注入 -B: $blend", Regex("\\s-B(\\s|$)").containsMatchIn(blend))
+
+        val hard = CommandParams.buildMnnsrCommand(base, CommandParams.MnnsrOptions(blendMode = 0))
+        assertTrue("硬拼应注入 -B 0: $hard", hard.contains(" -B 0"))
+
+        // 自定义 -B 0 已存在时不重复注入
+        val custom = CommandParams.buildMnnsrCommand("$base -B 0", CommandParams.MnnsrOptions(blendMode = 0))
+        assertEquals("只应有一个 -B: $custom", 1, Regex("\\s-B(\\s|$)").findAll(custom).count())
+    }
 }

@@ -66,6 +66,7 @@
         </string>
     <string name="input_command">输入shell命令,如 ./mnnsr-ncnn -i input.png -o output.png -m models-Real-ESRGAN/x4.mnn</string>
     <string name="open">选图</string>
+    <string name="assets_preparing">正在准备模型文件,请稍候…</string>
     <string name="select_image_first">请先选择图片</string>
     <string name="save">保存</string>
     <string name="run">运行</string>

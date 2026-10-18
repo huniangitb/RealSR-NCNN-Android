@@ -436,8 +436,18 @@ public class CommandListManager {
         }
 
         if (!extraCommand.isEmpty()) {
-            String[] cmds = extraCommand.split("\n");
-            cmdLabel.addAll(Arrays.asList(cmds));
+            // 每行一条自定义命令: 命令与标签必须**成对**写入。
+            // 历史缺陷: 这里只 cmdLabel.addAll(...) 从不 cmdList.add(...), 于是命令永远不出现在
+            // 下拉里、也永远不会执行; 多出来的标签还会被 getFilteredLabels 按 commandList.length
+            // 截断丢弃(审查 crosscut.md P1-1)。
+            // 标签用 commandFingerprint(去掉 -i/-o)与"标签缺失"的兜底路径一致, 避免下拉里显示
+            // 整串命令; 用户仍可在"标签编辑器"里按同一指纹改备注。
+            for (String line : extraCommand.split("\n")) {
+                String cmd = line.trim();
+                if (cmd.isEmpty()) continue;
+                cmdList.add(cmd);
+                cmdLabel.add(commandFingerprint(cmd));
+            }
         }
 
         return cmdLabel;

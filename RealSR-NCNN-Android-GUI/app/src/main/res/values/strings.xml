@@ -46,6 +46,7 @@ https://upscale.wiki/wiki/Model_Database There are many models here. Download th
     </string>
     <string name="input_command">Input console command, for example: ./mnnsr-ncnn -i input.png -o output.png -m models-Real-ESRGAN/x4.mnn</string>
     <string name="open">Open</string>
+    <string name="assets_preparing">Preparing models, please wait…</string>
     <string name="select_image_first">Select an image first</string>
     <string name="run">Run</string>
     <string name="save">Save</string>

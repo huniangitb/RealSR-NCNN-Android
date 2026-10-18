@@ -32,6 +32,20 @@ object CommandParams {
          * 自适应默认已真机验收; 个别机型探测值不稳/偶发 CL 分配失败时加大档数换稳健性。
          */
         val autoTileMargin: Int = -1,
+        /**
+         * 缩小插值核(CLI `-I`), 仅在"模型输出倍率 > 目标倍率"(`interp_scale < 1`, 如 x4 模型
+         * 配 `-s 2`)时生效, 放大恒用 CUBIC:
+         *  0 = AREA(默认, 精确 2×2 面积平均, 混叠最小) / 1 = LANCZOS4(更锐, 高对比边缘易振铃)
+         *  / 2 = CUBIC。
+         * **只在非 0 时注入**, 保证默认路径的命令串与历史逐字节一致(输出 md5 不变)。
+         */
+        val downscaleInterp: Int = 0,
+        /**
+         * 接缝混合模式(CLI `-B`): 0 = 硬拼 / 1 = 交叉溶解(CLI 默认)。
+         * 目前只保留参数位: GUI 暂无入口(避免影响已验证的接缝行为), 只有调用方显式传 0
+         * 才会注入 `-B 0`; 传 1(默认)不注入, 命令串与历史一致。
+         */
+        val blendMode: Int = 1,
     )
 
     /** 从命令中提取人类可读的模型名(用于日志/完成摘要显示) */
@@ -82,7 +96,8 @@ object CommandParams {
 
     /**
      * 统一为 mnnsr 命令注入公共参数(与 CLI/JNI 解析对齐):
-     *  -b 后端、-t 最大切块、-l 切块加载优化、-d 去马赛克、-T/-u GPU 调优档位、-a 自动择优、-A 探测余量。
+     *  -b 后端、-t 最大切块、-l 切块加载优化、-d 去马赛克、-T/-u GPU 调优档位、-a 自动择优、-A 探测余量、
+     *  -I 缩小插值(非 0 才注入)、-B 接缝混合(非默认 1 才注入)。
      * 自定义参数优先: 命令中已存在的参数一律不覆盖、不剥离(例如 tuneMode=0 不剥离自定义 -T,
      * tuneMode=2 不剥离自定义 -u 1)。
      * tuneMode: 0=关闭(默认, 不注入调优参数); 1=普通档(-T -u 1 NORMAL);
@@ -110,6 +125,12 @@ object CommandParams {
         // 余量仅在自动择优下有意义: 默认 -1=自适应(不注入, 用 CLI 默认), >=0 固定档位透传
         if (o.autoTile && o.autoTileMargin >= 0 && !hasFlag(b, "-A"))
             b.append(" -A ").append(o.autoTileMargin)
+        // 缩小插值 -I: 0=AREA 是 CLI 默认, 不注入以保持历史命令串/输出 md5 不变
+        if (o.downscaleInterp in 1..2 && !hasFlag(b, "-I"))
+            b.append(" -I ").append(o.downscaleInterp)
+        // 接缝混合 -B: 1=交叉溶解是 CLI 默认, 不注入; 仅显式 0(硬拼)时注入
+        if (o.blendMode == 0 && !hasFlag(b, "-B"))
+            b.append(" -B 0")
         return b.toString()
     }
 
