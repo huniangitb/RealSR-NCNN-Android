@@ -5,6 +5,7 @@
 #include <vector>
 #include <string>
 #include <algorithm>
+#include <cstring>   // strrchr(get_executable_directory 用) —— 本头必须自洽, 不能靠调用方先包含
 
 #if _WIN32
 #include <windows.h>
@@ -96,9 +97,22 @@ static int list_directory(const path_t& dirpath, std::vector<path_t>& imagepaths
 }
 #endif // _WIN32
 
+// 只在**最后一个路径分隔符之后**找 '.': 否则 "dir.v2/out" 会把目录名里的点当扩展名
+// (旧实现 rfind('.') 扫整串, get_file_extension 返回 "v2/out", 于是无扩展名的输出路径
+//  被误判成"有扩展名", 既不补默认扩展名也过不了 is_supported_encode_format)。
+static size_t last_dot_in_basename(const path_t& path)
+{
+    size_t sep = path.find_last_of(PATHSTR("/\\"));
+    size_t start = (sep == path_t::npos) ? 0 : sep + 1;
+    size_t dot = path.rfind(PATHSTR('.'));
+    if (dot == path_t::npos || dot < start)
+        return path_t::npos;
+    return dot;
+}
+
 static path_t get_file_name_without_extension(const path_t& path)
 {
-    size_t dot = path.rfind(PATHSTR('.'));
+    size_t dot = last_dot_in_basename(path);
     if (dot == path_t::npos)
         return path;
 
@@ -107,7 +121,7 @@ static path_t get_file_name_without_extension(const path_t& path)
 
 static path_t get_file_extension(const path_t& path)
 {
-    size_t dot = path.rfind(PATHSTR('.'));
+    size_t dot = last_dot_in_basename(path);
     if (dot == path_t::npos)
         return path_t();
 

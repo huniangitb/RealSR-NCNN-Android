@@ -133,6 +133,17 @@ public:
      */
     bool autoTile = false;
     int autoTileCap = 1024;   // 探测上限(-a N 可改), 64 倍数
+    /**
+     * 用户显式 -t 的切块边长上限(0 = 未显式给)。
+     * 为什么需要单独一个成员: main.cpp 里 tilesize 在 -t 缺省时也会被赋成 256(默认值),
+     * 所以"tilesize 是多少"无法区分"用户要求 ≤256"与"用户没要求"。而 -a 的语义是
+     * "在用户允许的上限内自动择优"(见上面 autoTile 注释的 min(用户 -t, cap)), 故必须
+     * 用本成员单独携带"用户真的给了 -t"这一信息; 0 表示没给, 此时只受 autoTileCap 约束
+     * (与历史行为一致, 保证 -a 单独使用时探测/选择结果不变)。
+     * 生效上限 = min(autoTileCap, userTileCap>0 ? userTileCap : autoTileCap),
+     * 缓存命中(读 .tile)与现场探测(probeMaxTileSize)两条路径都必须遵守。
+     */
+    int userTileCap = 0;
     // 阶梯探针验证通过的正方形边长(升序, 64 倍数)。切块时 inW/inH 取 max 后 snap
     // 到其中最小的 ≥v 者, 真跑形状恒为其子集 —— 探针结论按构造传递, 无覆盖缺口。
     // 为空(未探针/手动 -t)时退化为 64 倍数上取整(形状卫生, 无验证保证)。
@@ -237,8 +248,12 @@ private:
      */
     int probeMaxTileSize(const MNN::ScheduleConfig &probeCfg, int capTile, bool nchw);
 
-    // <model>.tile<backendtag> 探测结果缓存读写(v3: "v3 <tile> <rung,...>"); 读失败返回 0
-    int readTileCache(const std::string &modelpath);
+    // <model>.tile<backendtag> 探测结果缓存读写(v5: "v5 <maxSafe> <margin> <rung:ms,...>");
+    // 读失败/被拒绝返回 0(调用方重探)。
+    // @param capLimit 生效 tile 上限(调用方 -t / -aN 的较小者; <=0 表示不限制)。
+    //                 缓存里的 rung 表可能来自更大的 -aN 或没有 -t 的运行, 生效值必须再
+    //                 按它裁剪, 否则"缓存命中时 -aN/-t 被忽略"(旧实现的问题)。
+    int readTileCache(const std::string &modelpath, int capLimit = 0);
     void writeTileCache(const std::string &modelpath) const;
     std::string modelpath_;        // load 时的模型路径(UTF-8), 用于写调优标记文件
 

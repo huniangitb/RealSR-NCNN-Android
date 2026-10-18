@@ -679,6 +679,7 @@ int main(int argc, char **argv)
     path_t outputpath;
     int scale = 4;
     int tilesize = 0;
+    bool tilesize_set = false;   // 是否显式传 -t(区分"用户要求 ≤N"与"-t 缺省时的默认 256")
     int color_type = UnSet;
     int decensor_mode = -1;
     path_t model = optarg_mo;
@@ -720,6 +721,7 @@ int main(int argc, char **argv)
             break;
         case L't':
             tilesize = _wtoi(optarg);
+            tilesize_set = true;   // 与 POSIX 分支一致: 显式 -t 也是 -a 的生效上限
             break;
         case L'm':
             model = optarg;
@@ -782,6 +784,7 @@ int main(int argc, char **argv)
                 break;
             case 't':
                 tilesize = atoi(optarg);
+                tilesize_set = true;   // 显式 -t: 同时作为 -a 的生效上限(见 mnnsr.h userTileCap)
                 break;
             case 'm':
                 model = optarg;
@@ -846,6 +849,14 @@ int main(int argc, char **argv)
                 break;
             case 'P':
                 prepadding = atoi(optarg);   // 切块边界填充
+                // 范围校验: 负数会让 tile 的输入 ROI/输出裁剪算出负坐标(实测 cv::Rect 断言
+                // -> uncaught cv::Exception -> SIGABRT / rc=134); 过大(>=tile/2)则"有效区+
+                // 上下文"装不进推理形状, 同样越界。上限 64 覆盖 Real-ESRGAN(10)/Real-CUGAN
+                // (18/19) 等全部已知模型并留余量。
+                if (prepadding < 0 || prepadding > 64) {
+                    fprintf(stderr, "[err] invalid -P %d (allowed 0..64)\n", prepadding);
+                    return -1;
+                }
                 prepadding_set = true;
                 break;
             case 'l':
@@ -1135,6 +1146,9 @@ int main(int argc, char **argv)
         mnnsr.tuneLevel = tuneLevel; // -u 1: NORMAL 档(仅 -T 时生效)
         mnnsr.autoTile = (autoTile != 0);   // -a 自动探测最大 tile
         mnnsr.autoTileCap = autoTileCap;
+        // -a 的生效上限 = min(-aN, 用户显式 -t): 只传"用户真的给了 -t"的值,
+        // 否则缺省 256 会被误当成用户要求的上限, 让 -a 单独使用时探测不到更大档。
+        mnnsr.userTileCap = tilesize_set ? tilesize : 0;
         mnnsr.autoTileMargin = autoTileMargin;
 
         //fprintf(stderr, "model loaded, %d MB, %s\n", modelsize, modelsize > 10 ? "cache" : "not cache");

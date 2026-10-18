@@ -22,9 +22,13 @@
 #include <functional>   // std::function (forkRun 隔离执行的判定闭包参数)
 #include <cstring>      // strstr (探测子进程 CL ERROR 快速扫描)
 #include <ctime>        // clock_gettime (探测 CPU 时间测量)
+#include <fstream>      // std::ifstream + getline (切块缓存整行读取, 不再用固定 char[1024])
+#include <filesystem>   // std::filesystem::rename (缓存原子替换)
+#include <cerrno>       // errno / EINTR (waitpid 轮询)
 #ifndef _WIN32
 #include <unistd.h>
 #include <sys/wait.h>
+#include <signal.h>     // kill / SIGKILL (探测子进程超时)
 #include <fcntl.h>
 #endif
 #include <algorithm>
@@ -291,10 +295,15 @@ int MNNSR::load(const std::string &modelpath, bool cachemodel,const bool nchw)
     // 探测用 TUNING_NONE 的临时 session: 开 WIDE 时二分每步都会触发整轮调优(分钟级),
     // 而 tile 上限由显存决定、与调优档位无关, 故探测与调优解耦。
     if (autoTile) {
-        int cached = readTileCache(modelpath_);
+        // 生效上限 = min(-aN, 用户显式 -t)。缓存命中与现场探测两条路径都必须遵守:
+        // 旧实现里缓存命中直接用缓存值、探测只用 -aN, 于是 "-a256" 命中 -a1024 留下的缓存
+        // 仍然用 1024、"-a -t256" 也会探到 1024 —— 用户显式给的内存上限被静默突破。
+        // 未显式给 -t 时 userTileCap=0, 上限仍只是 autoTileCap(-a 单独使用的行为不变)。
+        const int capLimit = (userTileCap > 0) ? std::min(userTileCap, autoTileCap) : autoTileCap;
+        int cached = readTileCache(modelpath_, capLimit);
         if (cached > 0) {
-            fprintf(stderr, "probe: tile %d (cached, margin %d%s)\n", cached, marginRungsUsed_,
-                    autoTileMargin < 0 ? ", adaptive" : "");
+            fprintf(stderr, "probe: tile %d (cached, margin %d%s, cap %d)\n", cached,
+                    marginRungsUsed_, autoTileMargin < 0 ? ", adaptive" : "", capLimit);
             tilesize = (uint)cached;
         } else {
             MNN::ScheduleConfig probeCfg = config;
@@ -302,7 +311,7 @@ int MNNSR::load(const std::string &modelpath, bool cachemodel,const bool nchw)
                 probeCfg.numThread = (MNN_GPU_MEMORY_IMAGE | MNN_GPU_TUNING_NONE);
             const auto pstart = std::chrono::high_resolution_clock::now();
             // 余量(-A)在 probeMaxTileSize 内部扣除(含空洞跳过), 返回即生效值
-            int probed = probeMaxTileSize(probeCfg, autoTileCap, nchw);
+            int probed = probeMaxTileSize(probeCfg, capLimit, nchw);
             const auto pdur = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::high_resolution_clock::now() - pstart);
             if (probed > 0) {
@@ -409,26 +418,39 @@ int MNNSR::load(const std::string &modelpath, bool cachemodel,const bool nchw)
 // 未算出(-1)而调用方又请求自适应, 则缓存无效 -> 重探。
 // 旧格式(裸数字 v1 / 两步模拟 v2 / v3 最终值)一律视为无效强制重探。
 // readTileCache 同时恢复 safeRungs_(按余量裁剪, 供 snap)与 marginRungsUsed_, 故取消 const。
-int MNNSR::readTileCache(const std::string &modelpath) {
+int MNNSR::readTileCache(const std::string &modelpath, int capLimit) {
     safeRungs_.clear();
     rungInferMs_.clear();
     std::string f = modelpath + ".tile" + gpuBackendTag(backend_type);
-    FILE *fp = fopen(f.c_str(), "r");
-    if (!fp)
+    // 整行读取用 ifstream + getline, 不用 fgets(char[1024]):
+    // 实测 -a8192 时 rung 表最多 128 项、整行 >1KB, 固定缓冲会把行截断 -> 末尾 rung != maxSafe
+    // -> 缓存每次都被判无效、每次启动都重探(白花 7~10s); 更糟的是截断点可能落在 "64:62"
+    // 中间, 若 maxSafe 恰好等于最后一个完整 rung 还能"解析成功"并记入错误的单块耗时。
+    std::ifstream ifs(f.c_str());
+    if (!ifs)
         return 0;
-    char line[1024];
-    if (!fgets(line, sizeof(line), fp)) {
-        fclose(fp);
+    std::string line;
+    if (!std::getline(ifs, line))
+        return 0;
+    ifs.close();
+    // 防御: 被写坏/伪造的缓存可能是一整行垃圾, 不给 getline 无上限增长的机会
+    if (line.size() > 64 * 1024) {
+        fprintf(stderr, "[warn] tile cache line too long (%zu bytes), ignored: %s\n",
+                line.size(), f.c_str());
         return 0;
     }
-    fclose(fp);
+    if (line.size() < 3) {
+        fprintf(stderr, "[warn] tile cache too short, ignored: %s\n", f.c_str());
+        return 0;
+    }
     // 头: "v5 <maxSafe> <adaptiveMargin>"(rung 项带实测单块耗时)
     //     "v4 <maxSafe> <adaptiveMargin>"(旧格式, 无耗时 → 形状选择退回最大安全档)
-    const bool v5 = (line[0] == 'v' && line[1] == '5' && line[2] == ' ');
-    const bool v4 = (line[0] == 'v' && line[1] == '4' && line[2] == ' ');
+    char *linebuf = &line[0];   // strtol/strtod 需要非 const 的 endptr
+    const bool v5 = (linebuf[0] == 'v' && linebuf[1] == '5' && linebuf[2] == ' ');
+    const bool v4 = (linebuf[0] == 'v' && linebuf[1] == '4' && linebuf[2] == ' ');
     if (!v5 && !v4)
         return 0;
-    char *p = line + 3;
+    char *p = linebuf + 3;
     char *end = nullptr;
     long maxSafe = strtol(p, &end, 10);
     if (end == p)
@@ -469,8 +491,11 @@ int MNNSR::readTileCache(const std::string &modelpath) {
             p = e2;
         }
     }
-    if (rungs.empty() || rungs.back() != (int)maxSafe)
+    if (rungs.empty() || rungs.back() != (int)maxSafe) {
+        fprintf(stderr, "[warn] tile cache rung table invalid (last=%d, maxSafe=%ld), re-probe: %s\n",
+                rungs.empty() ? -1 : rungs.back(), maxSafe, f.c_str());
         return 0;
+    }
     // 按调用方当前 -A 现算生效值(改余量无需重探)
     int eff = (autoTileMargin >= 0) ? autoTileMargin : (int)adaptive;
     if (eff < 0)
@@ -482,6 +507,22 @@ int MNNSR::readTileCache(const std::string &modelpath) {
             best = r;
     if (best < 64)
         return 0;   // 余量扣完无可用 rung -> 重探
+    // 再按调用方上限裁剪: 缓存可能来自更大的 -aN 或没有 -t 的运行, 生效值必须服从
+    // 本次的 min(用户 -t, -aN)。旧实现直接用缓存值, 于是 "-a256" 命中 -a1024 留下的
+    // 缓存时仍然用 1024, 用户显式给的内存上限被静默突破。
+    if (capLimit > 0 && best > capLimit) {
+        int capped = 0;
+        for (int r : rungs)
+            if (r <= capLimit)
+                capped = r;
+        if (capped < 64) {
+            fprintf(stderr, "[warn] tile cache %s: no rung <= cap %d (cached %d), re-probe\n",
+                    f.c_str(), capLimit, best);
+            return 0;
+        }
+        fprintf(stderr, "probe: cached tile %d limited to %d by cap %d\n", best, capped, capLimit);
+        best = capped;
+    }
     // safeRungs_ 裁剪到 ≤best: 切块形状恒 ≤tilesize, snap 不得越界
     for (int r : rungs)
         if (r <= best)
@@ -497,10 +538,25 @@ int MNNSR::readTileCache(const std::string &modelpath) {
 }
 
 void MNNSR::writeTileCache(const std::string &modelpath) const {
+    // 没有探测结果(探测失败 / 未走 -a)时不写: 旧实现会落盘 "v5 0 -1" 这种空 rung 表的垃圾
+    // 文件, 下次启动读到后必然判无效再重探, 只是噪声。
+    if (probedRungs_.empty() || probedMaxRung_ < 64) {
+        fprintf(stderr, "[warn] skip writing tile cache: no probed rungs\n");
+        return;
+    }
     std::string f = modelpath + ".tile" + gpuBackendTag(backend_type);
-    FILE *fp = fopen(f.c_str(), "w");
+    // 原子替换: 直接 fopen(f, "w") 会先截断目标, 写到一半被杀(GUI 停止 / 低内存 / 掉电)就留下
+    // 半截缓存。读取端多数能靠"末尾 rung != maxSafe"拒绝, 但 maxSafe=64 时被截断的 "64:62"
+    // 仍可能通过校验并记入错误的单块耗时。这里写同目录临时文件, flush+fsync 后 rename 原子替换。
+    // 临时文件名带 pid: 两个 CLI 并发跑同一模型时不会互相踩对方的 tmp。
+#if _WIN32
+    const std::string tmp = f + ".tmp";
+#else
+    const std::string tmp = f + ".tmp." + std::to_string((long)getpid());
+#endif
+    FILE *fp = fopen(tmp.c_str(), "w");
     if (!fp) {
-        fprintf(stderr, "[warn] write tile cache failed: %s\n", f.c_str());
+        fprintf(stderr, "[warn] write tile cache failed (open %s)\n", tmp.c_str());
         return;
     }
     // v5: rung 表带实测单块墙钟(ms), 供 process() 做吞吐感知形状选择。
@@ -515,7 +571,27 @@ void MNNSR::writeTileCache(const std::string &modelpath) const {
             fprintf(fp, "%s%d:-1", i ? "," : "", r);
     }
     fprintf(fp, "\n");
-    fclose(fp);
+    bool ok = (fflush(fp) == 0) && !ferror(fp);
+#ifndef _WIN32
+    if (ok)
+        ok = (fsync(fileno(fp)) == 0);
+#endif
+    if (fclose(fp) != 0)
+        ok = false;
+    if (!ok) {
+        fprintf(stderr, "[warn] write tile cache failed (write %s)\n", tmp.c_str());
+        std::error_code rmec;
+        std::filesystem::remove(tmp, rmec);
+        return;
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, f, ec);
+    if (ec) {
+        fprintf(stderr, "[warn] write tile cache failed (rename %s -> %s: %s)\n", tmp.c_str(),
+                f.c_str(), ec.message().c_str());
+        std::error_code rmec;
+        std::filesystem::remove(tmp, rmec);
+    }
 }
 
 // 切块边长 snap 到安全 rung(见 mnnsr.h safeRungs_ 注释)
@@ -910,9 +986,35 @@ int MNNSR::probeMaxTileSize(const MNN::ScheduleConfig &probeCfg, int capTile, bo
             // _exit: 不跑 atexit/不 flush 父进程继承来的缓冲区
             _exit(st);
         }
+        // 超时保护: 子进程可能卡死在驱动里(自旋 / 等 GPU fence), 阻塞式 waitpid 会让整个 CLI
+        // 永久挂起(GUI 表现为"探测中"永不结束, 只能杀进程)。改为 WNOHANG 轮询 + 超时;
+        // 超时 SIGKILL 并回收子进程(不留僵尸), 该 rung 按 fail 处理 —— 卡死的形状不能当可用。
+        const long long timeoutMs = (r <= 512) ? 60000 : 180000;
+        const auto tw0 = std::chrono::steady_clock::now();
         int st = 0;
-        if (waitpid(pid, &st, 0) < 0)
-            return 1;
+        for (;;) {
+            const pid_t w = waitpid(pid, &st, WNOHANG);
+            if (w == pid)
+                break;
+            if (w < 0) {
+                if (errno == EINTR)
+                    continue;
+                return 1;
+            }
+            // w == 0: 子进程还在跑
+            const long long elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - tw0).count();
+            if (elapsedMs > timeoutMs) {
+                fprintf(stderr,
+                        "probe: shape %d TIMEOUT after %.1fs (limit %.0fs), killing child pid %d\n",
+                        r, (double)elapsedMs / 1000.0, (double)timeoutMs / 1000.0, (int)pid);
+                kill(pid, SIGKILL);
+                while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+                }
+                return 1;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
         if (!WIFEXITED(st))
             return 1;
         return WEXITSTATUS(st);   // 0=可用, 1=失败
@@ -1561,7 +1663,7 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
                 }
             }
             // 每侧上下文由方案给定: 图像外侧边用(可降级的) pxe/pye, 接缝侧恒用 p
-            const int cl = rc.cl, cr = rc.cr, ct = rc.ct, cb = rc.cb;
+            int cl = rc.cl, cr = rc.cr, ct = rc.ct, cb = rc.cb;
             tj.inW = fixedShape ? (int)tilesize : tj.w + cl + cr;
             tj.inH = fixedShape ? (int)tilesize : tj.h + ct + cb;
             if (!fixedShape) {
@@ -1572,6 +1674,22 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
                 // 多出部分进 rpad/bpad 零填充(已有机制), 有效区与接缝位置不变。
                 int sn = snapRung(std::max(tj.inW, tj.inH));
                 if (sn > shapeTile) sn = shapeTile;   // 防御: 方案枚举已保证不越界
+                // 防御(prepadding 与 tile 形状不匹配): 有效区 + 两侧上下文必须装得进 sn。
+                // 例: -P 64 -t 64 时 capOf() 被钳到 32, 内容 32 + 上下文 2*64 = 160 > 64,
+                // 后面 cropRect 会越过 outputTile 边界抛 cv::Exception, 而 proc 线程没有
+                // try/catch -> std::terminate(实测 SIGABRT / rc=134)。这里按可用空间对称收缩
+                // 上下文: 只降级接缝附近的画质(模型看到的上下文变少), 覆盖范围、接缝位置与
+                // 输出尺寸都不变; cl 收缩后 inX0 随之右移, 偏移公式自洽(不会错位)。
+                const int roomW = sn - tj.w;
+                if (roomW >= 0 && cl + cr > roomW) {
+                    cl = std::min(cl, roomW / 2);
+                    cr = std::min(cr, roomW - cl);   // 保证 cl + cr <= roomW
+                }
+                const int roomH = sn - tj.h;
+                if (roomH >= 0 && ct + cb > roomH) {
+                    ct = std::min(ct, roomH / 2);
+                    cb = std::min(cb, roomH - ct);   // 保证 ct + cb <= roomH
+                }
                 tj.inW = sn;
                 tj.inH = sn;
             }
