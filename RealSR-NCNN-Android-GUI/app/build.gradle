@@ -80,3 +80,48 @@ dependencies {
     implementation(libs.miuix.preference)
     implementation(libs.miuix.icons)
 }
+
+// ==================== 运行期产物齐全断言 ====================
+// app/src/main/assets/ 被 GUI/.gitignore 忽略(CLI 二进制与模型不入库), 于是 fresh clone 或
+// "忘记构建 CLI" 时 assemble 仍会成功 —— 产出一个能装能开、点"运行"必失败的 APK
+// (缺 mnnsr-ncnn 时 GUI 只会看到 "sh: ./mnnsr-ncnn: not found")。
+// 这里在 preBuild 之前断言这些文件都在, 缺失即让构建失败并给出修复指引。
+//
+// 注: nsrun / libnspatch.so 也是运行期必需(GUI 用 "./nsrun -l ." 包装 mnnsr/realcugan),
+// 但当前 CI 用的 assets.zip(1.11.1)里没有它们, 故暂不纳入致命断言 —— 见 android.yml 的 warning 步骤。
+// 只编译 UI 时可跳过: ./gradlew assembleDebug -PskipAssetCheck
+tasks.register('verifyBundledAssets') {
+    group = 'verification'
+    description = '断言 assets/realsr 下的 CLI 二进制与运行库齐全(缺失时提示先构建 CLI)'
+
+    def assetsDir = file('src/main/assets/realsr')
+    def required = [
+            'mnnsr-ncnn',                                        // 主力后端(MNN-SR CLI)
+            'libMNN.so', 'libMNN_CL.so', 'libMNN_Vulkan.so',      // mnnsr 运行期依赖
+            'libc++_shared.so',                                  // mnnsr / magick 的 C++ 运行时
+            'realsr-ncnn', 'srmd-ncnn', 'realcugan-ncnn', 'resize-ncnn',  // ncnn 后端
+            'magick',                                            // 格式转换 / GIF 拆帧 / 预处理
+    ]
+
+    onlyIf { !project.hasProperty('skipAssetCheck') }
+
+    doLast {
+        def missing = required.findAll { !new File(assetsDir, it).exists() }
+        if (!missing.isEmpty()) {
+            throw new GradleException(
+                    "assets 缺少运行期必需文件: ${missing.join(', ')}\n" +
+                    "  期望目录: ${assetsDir}\n" +
+                    "  修复(任选其一):\n" +
+                    "   1) 先构建 CLI —— 见 CLAUDE.md「本地构建」, CMake POST_BUILD 会自动拷进 assets;\n" +
+                    "   2) 解压 release 的 assets.zip 到 app/src/main/assets/;\n" +
+                    "   3) 只想编译 UI: ./gradlew <task> -PskipAssetCheck")
+        }
+        logger.lifecycle("verifyBundledAssets: ${required.size()} 个必需文件齐全 (${assetsDir})")
+    }
+}
+
+// 挂到 preBuild: AGP 各 variant 的 preBuild 都会依赖它。
+// 用 matching+configureEach 而不是 named, 避免在 task 尚未创建时报 UnknownTaskException。
+tasks.matching { it.name == 'preBuild' }.configureEach {
+    dependsOn 'verifyBundledAssets'
+}

@@ -2,14 +2,21 @@ name: Compile RealSR-NCNN-Android-GUI
 
 on:
   push:
-    branches: [main]
+    # 仓库默认分支是 master(origin/HEAD -> master)。原先是 [main] —— 该分支不存在,
+    # 所以 GUI 的 CI 从来没有被 push 触发过(只剩手动 workflow_dispatch)。
+    branches: [master, 'feat/**']
     paths:
       - 'RealSR-NCNN-Android-GUI/**'
-      - '.github/workflows/android.yml'  
+      - 'RealSR-NCNN-Android-CLI/CMake/**'      # assets.cmake 决定产物怎么进 assets
+      - '.github/workflows/android.yml'
   workflow_dispatch:
-  
+
 env:
-  # CI_NAME: Custom CI
+  # 注意: 这是 2025-03-29 的资产包(1.11.1), 里面的 mnnsr-ncnn / libMNN*.so / 模型都比仓库现状旧
+  # (模型还是 ncnn 的 .bin/.param, 缺 models-*/x2.mnn, 也缺 nsrun / libnspatch.so)。
+  # 故 CI 产物只用于"能编译/能打包"的回归, 不能当可交付 APK; 发布包仍按 CLAUDE.md 本地构建。
+  # 资产包更新后, 把下面两个 URL 一起 bump, 并把"Warn on stale assets bundle"步骤里的条目
+  # 并入前面的致命断言。
   ASSETS_URL: https://github.com/tumuyan/RealSR-NCNN-Android/releases/download/1.11.1/assets.zip
   NCNN_URL: https://github.com/Tencent/ncnn/releases/download/20250503/ncnn-20250503-android-vulkan-shared.zip
 
@@ -32,7 +39,7 @@ jobs:
         ls
         unzip  -o  assets.zip -d RealSR-NCNN-Android-GUI/app/src/main/assets
         unzip  -o  ncnn-android-vulkan-shared.zip -d 3rdparty/ncnn-android-vulkan-shared
-        
+
 
     - name: Setup Java
       uses: actions/setup-java@v3
@@ -45,10 +52,44 @@ jobs:
     - name: Setup Android SDK
       uses: android-actions/setup-android@v3
 
-
-    - name: Build Gui
+    # 产物齐全断言: 与 app/build.gradle 的 verifyBundledAssets 同一份清单。
+    # 单独成一步是为了 ① 失败信息直接指向缺哪个文件; ② 不必等 Gradle 启动就能定位。
+    - name: Verify bundled assets
       run: |
-        cd RealSR-NCNN-Android-GUI && chmod +x gradlew && ./gradlew assembleDebug
+        set -u
+        A=RealSR-NCNN-Android-GUI/app/src/main/assets/realsr
+        required="mnnsr-ncnn libMNN.so libMNN_CL.so libMNN_Vulkan.so libc++_shared.so realsr-ncnn srmd-ncnn realcugan-ncnn resize-ncnn magick"
+        missing=0
+        for f in $required; do
+          if [ ! -f "$A/$f" ]; then
+            echo "::error title=缺少运行期产物::$A/$f 不存在(GUI 点运行会直接失败)"
+            missing=$((missing+1))
+          fi
+        done
+        if [ "$missing" -ne 0 ]; then
+          echo "assets 不完整: $missing 个必需文件缺失, 详见上方 error 注释。"
+          echo "修复: 解压的 assets.zip 应含这些文件; 或先构建 CLI(CMake POST_BUILD 会拷进 assets)。"
+          exit 1
+        fi
+        echo "assets 齐全:"
+        ls -la "$A"
+
+    # 已知缺口(不致命): 1.11.1 资产包比仓库现状旧。这里只打 warning, 避免 CI 长期红着没人看;
+    # 资产包 bump 之后应把这些并入上面的致命断言。
+    - name: Warn on stale assets bundle
+      run: |
+        A=RealSR-NCNN-Android-GUI/app/src/main/assets/realsr
+        for f in nsrun libnspatch.so; do
+          [ -f "$A/$f" ] || echo "::warning title=assets.zip 过期::$A/$f 缺失 —— GUI 用 './nsrun -l .' 包装 mnnsr/realcugan, 缺它则这两个后端点运行即失败"
+        done
+        for m in models-Real-ESRGAN/x2.mnn models-MNN/ESRGAN-MoeSR-jp_Illustration-x4.mnn; do
+          [ -f "$A/$m" ] || echo "::warning title=assets.zip 过期::$A/$m 缺失 —— 该模型的命令在 CI 产物里不可用"
+        done
+        echo "提示: 上述 warning 属资产包版本落后(见 workflow 顶部 ASSETS_URL 注释), 不影响编译。"
+
+    - name: Build Gui and run unit tests
+      run: |
+        cd RealSR-NCNN-Android-GUI && chmod +x gradlew && ./gradlew --no-daemon assembleDebug testDebugUnitTest
 
     - name: Upload Apk artifact
       uses: actions/upload-artifact@v4
@@ -57,3 +98,11 @@ jobs:
         path: RealSR-NCNN-Android-GUI/app/build/outputs/apk/**/*.apk
         # keep 90 days
         retention-days: 90
+
+    - name: Upload unit test report
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: unit-test-report
+        path: RealSR-NCNN-Android-GUI/app/build/reports/tests/**
+        retention-days: 14
