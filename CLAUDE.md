@@ -511,127 +511,75 @@
   `models-ESRGAN-MangaJPEGHQ-fp16`(去 JPEG 伪影)与 3 个 1x 去噪/修补模型,OpenModelDB 有
   107 个 ESRGAN 系 1x。**每个 mnn ≈ 33MB,全量入库会让 APK 明显变大**,故本次只补 x2,其余按需再加。
 
-### 审查修复批次 1(2026-10-18,前后端只读审查后的第一批修复)
-- 审查明细:`.review/REVIEW.md`(汇总)+ frontend.md / backend.md / crosscut.md。去重后 P0=1、P1=18、P2≈27。
-- 本批修的是"数据正确性 + 崩溃"六类(全部离线/真机可验证,不含 UI 交互改造):
-  1. **P0 推理失败被吞**(mnnsr.cpp):`runGroup` 的 `return -1` 原先只退出 lambda、两个调用点丢弃返回值、
-     `process()` 末尾无条件 `return 0` → 失败后剩余组继续跑, 未初始化像素被当成功写盘。现改为
-     `if (runGroup(x) != 0) break;` + 组循环后 `if (anyGroupFailed || runFailed_) return -1;`;
-     进度回调取消同样按失败处理。另修 `waitPfIdle`/`postJob` 死锁(谓词加 `cancelFlag_/pfQuit`,
-     取消处 `pfCv.notify_all()`,取消后不再投递)。
-  2. **load 失败空指针**:MNNSR/DCP 的 interpreter/session/tensor 全部 `= nullptr` 初值, 析构判空,
-     `main.cpp` 检查 `mnnsr.load()` 返回值;DCP 的 `backend_type` 由 `MNNSR::load` 经 `setBackend()` 转发
-     (此前是未初始化成员);DCP 用 `delete` 取代 `dcp->~DCP()`(只析构不释放)。
-  3. **栈溢出/注入**:5 个模块的 `char modelpath[256] + sprintf` 改 `path_t` 拼接;
-     `common/image_processor.h` 的 `create_directory_recursive` 去掉 `system("mkdir -p ...")`,
-     C++17 走 `std::filesystem::create_directories`,更早标准退回逐级 `mkdir`。
-  4. **退出码契约**:MNN-SR 补解码失败/通道不支持/写盘失败计数;RealSR/RealCUGAN/SRMD/Waifu2x 同样加
-     `g_failed_results`,末尾 `return >0 ? 1 : 0`(GUI 以 exitCode==0 判成功)。
-  5. **GUI 崩溃与数据**:`file_paths.xml` 增加 `<external-path path="."/>` + `<root-path path="/"/>`,
-     `shareImage` 的 `getUriForFile` 包 try/catch(失败复制到 cache 再分享);`AssetsCopyer` 改
-     `.tmp + rename` 原子写、`releaseAssets` 返回 boolean,`onCreate` 仅成功才记 version;
-     "重置缓存"只删 `*.tile*/*.cache*/*.tuned*/*.probed*/mnnsr-probe-water-*`,保留二进制与模型。
-- **真机 A/B 证据**(64a4bad0,注入故障二进制 vs 同一注入点的旧代码, 同机同参):
-  - 旧代码 tile 失败 → **exit 0 且写出 1280×960 全黑图**(mean 0/std 0,`[err] invalid result` 不出现);
-    新代码 → **exit 1、不写输出、打印 `[err] invalid result`**;`-l 0` 与 `-l 1` 表现一致。
-  - 坏模型:`head -c 1M x4.mnn > bad.mnn` → 旧代码 **SIGSEGV(139)**;新代码 `interpreter null` +
-    `[err] load model failed` + **RC=255**,无崩溃、无输出。
-  - 成功路径无回归:CPU 与 OpenCL 下 新旧二进制输出 **md5 完全相同**(CPU `6013dd27…`、
-    GPU `e740cc68…`);`-l 0` 与 `-l 1` 输出 md5 相同。
-  - GUI:debug 包首次启动 369MB assets 释放成功(0 个 .tmp 残留, version=54 落盘);
-    新二进制经 `nsrun` 在 app uid 下 GPU 跑通;重置缓存谓词在真实目录树上的命中集合恰为
-    `x4.mnn.tile.cl`/`x4.mnn.cache.cl`(二进制/模型/输入均不命中)。
-- **注意(发布流程)**:assets 释放只在 `version != VERSION_CODE` 时覆盖, **只换 assets 里的二进制而不 bump
-  versionCode, 已安装用户不会拿到新 CLI**(skipExistFile 跳过)。发布含 CLI/模型变更时必须递增 versionCode。
-- **NDK 现状**:本机只装了 NDK 30(工作区 7 个 `build.gradle` 的 29→30 改动尚未提交), 新 `mnnsr-ncnn`
-  即 NDK 30 产物(6529544B / `a3c57f82…`)。已核对:它的 **99 个 `__ndk1` 未定义符号全部由随包 r29 的
-  `libc++_shared.so` 导出**, 故暂不需要替换 libc++;但"NDK 30 编译 + r29 libc++"这层隐含约束需在
-  CI 加断言(见 .review/REVIEW.md E1), 或整体切到 NDK 30 的 libc++。
-- 未做(留待批次 2/3):停止杀进程树、任务 token、转屏清理、extraCommand 失效、隐藏程序下标错位、
-  资产拷贝异步化、HEIF 尺寸保护、EXIF 摆正、`-I/-B` 入口、CI 修正、assets 构建垃圾(32MB)。
+### 审查修复批次 1-3(2026-10-18~19,详见 .review/FIXES-batch1/2/3.md)
+- 起因:前后端只读审查(明细见 .review 下的 REVIEW/frontend/backend/crosscut),去重后 P0=1、P1=18、P2≈27、P3≈19。
+- **批次 1(数据正确性 + 崩溃)**:`runGroup` 失败传播(此前失败仍写半成品并 exit 0)/预取死锁;
+  MNNSR+DCP 指针初值与 `load()` 返回值检查(坏模型从 SIGSEGV 变 rc=255);5 个模块的
+  `char modelpath[256]+sprintf` 改 `path_t`;`system("mkdir -p")` 改 `std::filesystem`;
+  退出码契约(解码/写盘失败计 `g_failed_results`);FileProvider root + 分享兜底;资产 `.tmp+rename`;
+  "重置缓存"只删探测/调优缓存。真机 A/B:注入 tile 失败时旧代码 exit 0 + 全黑图,新代码 exit 1 不写输出。
+- **批次 2(GUI 生命周期 + 功能静默失效 + 构建)**:停止按钮杀整棵进程树(shell 自报 pid → /proc 收后代 → SIGKILL),
+  任务令牌取代共享 `taskCancelled`;转屏不再删 input/output;369MB 资产释放异步化 + `assetsReady` 门禁;
+  隐藏程序下标错位(命令/标签同源过滤)+ `rebuildCommandList()`;`extraCommand` 成对写入(此前只写标签);
+  HEIF 4096 尺寸保护;`-I` GUI 入口;JPEG EXIF 摆正(**TIFF 已被 OpenCV 摆正,再解析会转两次**);
+  `assets.cmake` 不再 `copy_directory` 整个构建目录(assets 瘦身 −38.4MB/687 文件);CI 触发修正 + 产物断言。
+- **批次 3(健壮性/交互/工程化)**:`-P` 0..64 校验 + tile 几何防御;缓存 `ifstream+getline` + 原子写;
+  `-a` 尊重显式 `-t`(`userTileCap`);探测 `waitpid` 超时;`runCommand` 补 cwd/退出码;`onError` 不再被
+  `onCompleted` 覆盖;基准测试可停止且不覆盖输入;`onNewIntent`;"保持屏幕常亮"生效;
+  CI libc++ ABI 断言;proguard 死规则清理。versionCode 54→55。
+- 真机关键数据:停止后 1s 内无 CLI 进程;转屏保留输入;隐藏程序后命令与显示一致;
+  EXIF=6 的 480×640 JPEG 输出 1920×1440(旧 1440×1920),无 EXIF 图 md5 不变。
 
-### 审查修复批次 2(2026-10-19,GUI 生命周期 + 功能静默失效 + 构建/CI)
-- 对应 .review/REVIEW.md 的 A1/A2/A3、D1/D2/D4、C5/C7、D3、E3/P2-1(assets 垃圾)。
-- **停止按钮真正停住推理(A1)**:命令是写进 `sh` 的 stdin 执行的,CLI 是 sh 的子进程,`Process.destroy()`
-  只杀外壳 → `nsrun/mnnsr-ncnn` 被 init 收养后继续占 GPU。现在 setup 里先 `echo $$ > .task-shell.pid`,
-  由 shell 自己报根 pid(Android 的 `java.lang.Process` 没有 `pid()`),按 `/proc/*/stat` 的 ppid 收集后代,
-  从叶子往上 `SIGKILL`(反射 `UNIXProcess#pid` 兜底),结束后删 pidfile。
-- **任务令牌(A2)**:旧的实例级 `taskCancelled` 在"停止后立刻重跑"时被新任务清零,旧任务的
-  `onCompleted` 会把 `busy` 改回 false、日志覆盖成失败。改为 `taskSeq` 自增 + 回调 guard(令牌过期即丢弃),
-  `cancelCurrentTask` 先失效令牌再杀进程树。
-- **转屏/小窗不再丢输入(A3)**:`onCreate` 只在 `savedInstanceState == null` 时删残留文件,
-  `onDestroy` 只在 `isFinishing && !isChangingConfigurations` 时清理;重建时按文件存在性恢复预览。
-- **assets 释放异步化(C7)**:369MB 拷贝移到 `lifecycleScope + Dispatchers.IO`,新增 `assetsReady`
-  (未就绪时"运行"置灰、`run20` 兜底拒绝,文案 `assets_preparing`),仅全部成功才记 versionCode。
-- **隐藏程序下标错位(D1)**:`command` 与 `displayLabels` 统一走 `getFilteredCommands/getFilteredLabels`
-  (home 的 baseLabels、设置页默认命令下拉都是);新增 `rebuildCommandList()` 从 sp 重读并重建,
-  设置页勾选隐藏/切备注后立即调用;重建按"命令串"保持当前选择(过滤会移动下标)。
-- **extraCommand 失效(D2)**:`buildExtraCommands` 原先只 `cmdLabel.addAll` 从不 `cmdList.add`,
-  写了命令也不执行;现在成对写入(标签用 `commandFingerprint`),新增 `CommandListManagerTest` 5 例。
-- **HEIF 尺寸保护(C5)**:保存 HEIF 前先用 `inJustDecodeBounds` 判尺寸,长边 >4096 不解码、
-  提示并保留 PNG;补 `catch (OutOfMemoryError)`;临时路径 `removeSuffix`;失败时不留半截 .heic。
-- **`-I`(缩小插值)GUI 入口(D4)**:设置页 MNN 分组新增下拉,写 sp `mnnsrDownscaleInterp`;
-  `buildMnnsrCommand` 仅非 0 时注入 `-I n`(默认路径命令串与历史逐字节一致,输出 md5 不变)。
-- **EXIF 方向(D3)**:`IMREAD_UNCHANGED` 忽略 EXIF,手机竖拍会被横向推理。MNN-SR 的 load() 在 imread 后
-  按 JPEG APP1 的 tag 0x0112 做 `cv::rotate/flip`(只处理 JPEG)。**踩坑**:本 OpenCV 对 TIFF
-  **即使 IMREAD_UNCHANGED 也已应用方向**,再解析会转两次(实测旧二进制读 orientation=6 的 TIFF 已是正向),
-  故 TIFF/PNG/WebP 一律交给 OpenCV,扩展前必须先做同样的 A/B。
-- **构建/CI(E3/P2-1)**:`CMake/assets.cmake` 的 Linux/Android 分支由 `copy_directory $<TARGET_FILE_DIR>`
-  (整个构建目录!)改为只拷 `$<TARGET_FILE>`,并在 configure 期断言 assets 里没有
-  CMakeCache.txt/CMakeFiles/cmake_install.cmake/Makefile/libwebp;GUI `app/build.gradle` 新增
-  `verifyBundledAssets`(挂 preBuild,缺 10 个运行期文件即失败,`-PskipAssetCheck` 可跳过);
-  CI workflow 分支 `[main]`→`[master, 'feat/**']`(原来从未触发)、加跑 `testDebugUnitTest`、
-  加"产物齐全"致命断言与"资产包过期"warning。
-- **assets 瘦身**:清掉 `CMakeFiles/`、`libwebp/`(含 .a/.o)、CMakeCache.txt/Makefile/cmake_install.cmake,
-  356,294,587B/752 文件 → 317,832,784B/65 文件(−38.4MB/687 文件);真产物与 46 个模型 md5 逐一比对不变。
-- **真机验证(64a4bad0)**:
-  - 停止:点"停止"后 **1s 内 `ps` 里 mnnsr-ncnn/nsrun 均为空**(修复前只杀 sh),pidfile 已清理,UI 回到"运行"可用。
-  - 停止后立刻重跑:仍只有 **1 个** mnnsr-ncnn 进程,标题栏保持"停止"(旧任务的完成回调没再翻转 busy)。
-  - 转屏(2000×1500 输入):横竖两次旋转后仍显示该图、运行可用(修复前会被删掉)。
-  - 隐藏 Anime4K 后再运行:实际命令仍是 `models-Real-ESRGAN-anime/x4.mnn -s 3`,与界面显示一致。
-  - EXIF:orientation=6 的 480×640 JPEG → `exif: orientation 6, 480x640 -> 640x480`,输出 **1920×1440**
-    (旧二进制是 1440×1920);无 EXIF 的 in.jpg 输出 md5 `6013dd27…` 与改动前逐字节相同。
-  - `-I 1`:`[downscale] model x4.00 -> target x3 (interp x0.75, LANCZOS4)`(说明 GUI 设置真的进了命令)。
-  - 清数据重装:assets 后台释放完成(304MB/65 文件、0 个 .tmp、version=54),**无 ANR**。
-  - 单测 20 例全绿(CommandListManagerTest 5 / CommandParamsTest 10 / StyleArray 4 / Example 1)。
-
-### 审查修复批次 3(2026-10-19,健壮性/交互 + 工程化收口)
-- 对应 REVIEW 的 P2-1(后端 -P)、P2-2/P2-6(缓存)、P2-3(-a 与 -t)、P2-7(探测超时)、
-  P2-4(runCommand cwd)、P2-2~P2-13(GUI 交互)以及 P3 的工程化项。
-- **后端**:
-  - `-P` 校验 0..64(越界 `[err] invalid -P` + 非零退出);tile 几何处加防御:上下文装不进
-    推理形状时按可用空间对称收缩(只降接缝画质,覆盖/输出尺寸不变)。实测 `-P -5`/`-P 250`
-    从 rc=134(cv::Rect 断言)变 rc=255;`-P 64 -t 64`(范围内但装不下)旧二进制崩、新二进制正常出图。
-  - 探测缓存:`ifstream+getline` 取代 `char[1024]`(`-a8192` 的 1038B rung 表不再被截断 →
-    旧二进制每次重探 14.5s,新二进制 0 次探测);写盘改 `<file>.tmp.<pid>` + fsync + rename,
-    且 `probedRungs_` 为空不再写 `v5 0 -1` 垃圾。
-  - `-a` 的生效上限 = `min(-aN, 用户显式 -t)`(新增 `userTileCap`,0 表示没给),
-    缓存命中与现场探测两条路径都遵守;实测 `cached tile 1024 limited to 128 by cap 128`。
-  - 探测子进程 `waitpid` 改 WNOHANG 轮询 + 超时(≤512 用 60s,更大 180s),超时 SIGKILL 并按 fail
-    处理。CPU(`-b 0`)下 fork 子进程会卡死(既有问题):修复前永久挂起,现在 60s 超时后回落 `-t`。
-- **GUI**:
-  - `runCommand` 显式 `ProcessBuilder.directory(dir)` 且统一 `cd $dir`、返回 `exitCode==0`
-    ("输出→输入"等相对路径命令不再静默失败);服务未绑定分支回滚 `busy`(不再永久"处理中")。
-  - `onError` 改写入 `ProgressLogHelper`(此前直接被随后的 `onCompleted` 覆盖,错误只剩 "fail");
-    `ProgressLogHelper` 方法加 `synchronized`;日志 UI 刷新限流 100ms、只渲染最后 16000 字符。
-  - 基准测试:置 `busy` 可按停止中断、输出改 `img/bench1.png`(不再覆盖用户 input.png)。
-  - 新增 `onNewIntent`(应用在前台时再次分享不再被忽略);"保持屏幕常亮"真正生效
-    (`FLAG_KEEP_SCREEN_ON`,dumpsys 已见 `fl=KEEP_SCREEN_ON`)。
-  - 多图导出完成提示显示真实导出目录(此前是空行)。
-- **工程化**:
-  - CI 新增 libc++ ABI 断言(libc++ 命名空间锚定的 `comm -23`,0 个符号也 fail 防空断言;
-    实测仓库资产 120/0、assets.zip 1.11.1 的 130/0 均 PASS,冒充库 FAIL,缺文件跳过)。
-  - `filesystem_utils.h` 补 `<cstring>`(可单独 include),修 `get_file_extension` 对
-    `dir.v2/out` 返回假扩展名的问题(同一 bug 的 `get_file_name_without_extension` 一并修)。
-  - proguard 删掉指向已不存在的 `MnnsrProcessor` 的两段规则(R8 mapping 确认类消失,构建不变)。
-  - 根 `.gitignore` 增加 `/.atomcode/`。
-- **版本**:versionCode 54 → **55**。assets 释放只在 `version != VERSION_CODE` 时覆盖,
-  不递增版本号时已装用户升级后仍用旧 CLI(本批第一次真正执行该规则)。
-- **真机(64a4bad0,release 包 versionCode=55)**:覆盖安装后启动即后台刷新 65 个 assets 文件、
-  无 ANR;分享 orientation=6 的 JPEG 运行,日志 `exif: orientation 6, 480x640 -> 640x480`、
-  输出 1280×960、exit 0 —— 说明安装包里的新 CLI/新 GUI 都在生效。
-- 遗留:CPU 后端 `-a` 的 fork 卡死(建议进程内探测或缩短 CPU 超时);`Resize-CLI` 里还有一份
-  旧的 `filesystem_utils.h` 副本(已与 common 分叉);GUI 的 P2 里"对比层不重绘"等未做。
+### 审查修复批次 4(2026-10-22,CPU 探测/运行时一致性/GUI 收尾)
+- **CPU 后端的 `-a` 探测改进程内**(mnnsr.cpp):fork 出的探测子进程在 CPU 后端会卡死(继承 MNN CPU 线程池),
+  批次 3 只能靠 60s 超时兜底 → 白等。现在按"会话实际解析出的后端"二分:
+  GPU 保持 fork 隔离(已验收的安全边界,逐字未改),CPU 直接进程内 `runRung`。
+  配套三点必须一起改(否则进程内探测拿不到结果):① `cpu/infer` 回退判据只对 GPU 生效
+  (CPU 上该比值 ≈ 线程数,实测 7.06,第一档就误判"算子回退"→ `no rung usable`);
+  ② CPU 的余量恒 0(LIVE/PEAK 在 CPU 恒 0,余量语义无对象,也省掉一次进程内重跑);
+  ③ CPU 探测加 20s 时间预算(`kCpuProbeBudgetMs`,按上一档墙钟 × r² 外推预判;跑满 64..1024 要 16 分钟)。
+- **真机 A/B**(同一命令 `-b 0 -s 4 -P 10 -a -i in.jpg`):
+  | | 批次 3 | 批次 4 |
+  |---|---|---|
+  | 探测 | `shape 64 TIMEOUT after 60.0s` → give up | 64/128/192/256 全 ok,**16.46s** |
+  | 结果 | 回落 `-t` 256,无 rung 表 | `use tile 256` + 代价表 → 选 **shape 192**(12 块) |
+  | 总耗时 | **106.1s** | **52.2s(−51%)** |
+  缓存 `v5 256 0 64:388,128:1395,192:2698,256:5483`;`-a` 输出 md5 == `-t 192` 输出(**逐字节相同**);
+  `-t 128` 仍 `6013dd27…`;GPU `-b 3 -a -t 256` 的 rung/水位/margin/最终 tile 与批次 3 逐行一致。
+- **随包 ncnn 运行时与链接期对齐**(这是批次 3 遗留的真问题,根因比预期严重):
+  assets 里的 `libncnn.so` 是 **ncnn 1.0.20250503**(10,223,936B),而所有 ncnn 二进制实际链接的是
+  3rdparty 的 **1.0.20260526**(9,968,704B) —— 等于 APK 一直在跑一年前的 ncnn;没炸只因
+  5 个二进制需要的符号两库都齐(实测 54/54)。
+  修复:新增 `RealSR-NCNN-Android-CLI/CMake/sync-runtime-libs.cmake`
+  (同步 `libncnn.so`/`libc++_shared.so`;`-DCHECK=ON` 只检查漂移),并挂到 `assets.cmake` 的 POST_BUILD,
+  以后构建 ncnn 模块会自动把**本次链接的**库同步进 assets。`libomp.so` 刻意不同步
+  (只有预编译 magick 需要,仓库无权威来源,只告警)。
+  真机 A/B(4 后端 × CPU/GPU,LD_LIBRARY_PATH 切库,含空库负向对照):`resize` 与 `srmd-gpu` **逐字节相同**;
+  `realsr` 52.31/55.85dB、`realcugan` 93.29/61.92dB(maxdiff ≤15/255)—— 均**小于同一库内 CPU↔GPU 的差异**
+  (realsr 50.4dB、realcugan 7.05dB),属 ncnn 跨版本 kernel 舍入量级,判定无质量回归。
+  **副作用**:realsr/realcugan 的输出 md5 会与旧版本不同(像素级差异,P SNP ≥52dB);srmd/resize 不变。
+- **GUI 收尾**:
+  - 全屏对比层改由状态订阅驱动重绘:绘制 lambda **读取** `bottomScale/bottomCenter`(读取即订阅),
+    回调里的 `PointF` 一律**拷贝**再存(库会复用实例,直接赋值 Compose 认为没变),初值 0 表示"未上报"。
+    注:本机**未能复现**"对比层冻住"(旧代码靠 `onDescendantInvalidated` 传播恰好也能重绘,属实现细节),
+    故这是"把实现细节换成契约"的加固,不是可复现 bug 的修复。
+  - 预览 `SubsamplingScaleImageView` 加 `onRelease = { recycle() }`(退出全屏/换图不等 GC)。
+  - `LabelEditorActivity`:`items(..., key = { it.model })`、删私有 `Int.dp`/`Float.sp` 与未用 import。
+  - `values-zh` 补 `format` 数组(此前中文界面"保存格式"回退英文)。
+  - **删掉死设置"输入命令"输入框**(`defaultCommand`):只写 sp、全仓库无读取方,与
+    "在命令列表中添加命令"(`extraCommand`,批次 2 已修好)重复。
+  - 通知 id 冲突:结果通知与前台服务通知都用 1 → 结果通知会顶掉"处理中"通知;改为 2。
+  - `UriUntils.queryAbsolutePath` 改 try-with-resources(此前成功返回时 Cursor 泄漏)。
+- **Resize-CLI 头文件副本**:确认该工程**当前无法构建**(cmake_minimum_required 3.4.1 被 CMake 4.x 拒、
+  缺 `libwebp` 子模块、`main.cpp` 的 `stbi_write_jpg` 传了 7 个参数),故不能"删副本改 include";
+  改为让副本与公共头**逐字节一致**(补 `<cstring>`/`__APPLE__` 分支/扩展名修复),两处加"镜像/同步"注释
+  与同步时公共头 md5,便于漂移检查。**建议后续整个删掉 `Resize-CLI/`**。
+- **版本**:versionCode 55 → **56**(assets 的 `libncnn.so` 变了,不递增则已装用户拿不到)。
+  真机:覆盖安装后启动即刷新 65 个 assets 文件、无 ANR;分享 orientation=6 的 JPEG 运行正常
+  (`exif: orientation 6, 480x640 -> 640x480`,exit 0)。
+- 已知遗留:① SRMD 的 `-g -1` 未转 CPU(`invalid gpu device`,GUI 本来就把 srmd 排除在 `-g -1` 之外);
+  ② CI 的 `NCNN_URL` 仍钉 `ncnn-20250503`,与 3rdparty(2026-05-26)不一致,若将来 CI 自建 CLI 会链接旧库;
+  ③ 全屏对比层的"缓慢 pinch 缩放"路径未覆盖(adb 注入不了双指,只能用双击验)。
 
 ### 设备与工具
 - 真机 adb(USB):`64a4bad0`(OPD2404,骁龙 8 Gen3,横屏 3000×2120);测试环境 `/data/local/tmp/mnnsr_test/`(mnnsr-diag=已验收二进制、mnnsr-v4=v4 验证二进制、模型、测试图)。旧记录 192.168.6.106:46115 已不适用。
