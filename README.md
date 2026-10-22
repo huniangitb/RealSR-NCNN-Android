@@ -2,21 +2,23 @@
 
 [中文说明](https://github.com/tumuyan/RealSR-NCNN-Android/blob/master/README_CHS.md)  
 
-RealSR-NCNN-Android is a simple Android application that based on [Waifu2x-NCNN](https://github.com/nihui/waifu2x-ncnn-vulkan), [SRMD-NCNN](https://github.com/nihui/srmd-ncnn-vulkan), [RealCUGAN-NCNN](https://github.com/nihui/realcugan-ncnn-vulkan), [RealSR-NCNN](https://github.com/nihui/realsr-ncnn-vulkan), [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN), [Anime4KCPP](https://github.com/TianZerL/Anime4KCPP).  
+RealSR-NCNN-Android is a simple Android application for super resolution. It started from the achievements of [Waifu2x-NCNN](https://github.com/nihui/waifu2x-ncnn-vulkan), [SRMD-NCNN](https://github.com/nihui/srmd-ncnn-vulkan), [RealCUGAN-NCNN](https://github.com/nihui/realcugan-ncnn-vulkan), [RealSR-NCNN](https://github.com/nihui/realsr-ncnn-vulkan), [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) and [Anime4KCPP](https://github.com/TianZerL/Anime4KCPP); the neural-network super resolution is now carried by the [MNN](https://github.com/alibaba/MNN) backend.  
 The application does not collect any private information from your device.  
 Download: Github [Release](https://github.com/tumuyan/RealSR-NCNN-Android/releases) 
 
 This repository contains 2 projects:  
 
-1. RealSR-NCNN-Android-CLI can build programs that can be used by the console (for example, Termux) for Android. It contains 6 modules (Anime4k, MNN-SR, RealSR, RealCUGAN, SRMD and Resize)   
-   - The RealSR program could use realsr models and real-esrgan models with ncnn format.  
-   - The MNN-SR program could use mnn format models.
+1. RealSR-NCNN-Android-CLI can build programs that can be used by the console (for example, Termux) for Android. It contains 4 modules (Anime4k, MNN-SR, RealCUGAN and Resize)   
+   - The MNN-SR program could use mnn format models (including Real-ESRGAN / ESRGAN models converted to mnn).  
+   - The RealCUGAN program could use realcugan models with ncnn format.
    - The Resize program contains classical interpolation mode `nearest` `bilinear` `bicubic` and `avir` `lancir`.
 2. RealSR-NCNN-Android-GUI can build a APK (has a GUI and easy to use). Actually it is a shell for the programs build from RealSR-NCNN-Android-CLI.
-(The Waifu2x module and the old Resize-CLI demo project were removed in 2026-10: the GUI never
-wired waifu2x up (no preset command, no hide toggle) and waifu2x models can be used through MNN-SR
-in .mnn form; Resize-CLI had been unbuildable for a long time and RealSR-NCNN-Android-CLI/Resize
-covers the same functionality. Use git history if you still need either.)
+(The Waifu2x, RealSR and SRMD modules, their `waifu2x-ncnn` / `realsr-ncnn` / `srmd-ncnn` binaries and the old Resize-CLI demo project were removed in 2026-10: the GUI never
+wired waifu2x up (no preset command, no hide toggle), it had no RealSR/SRMD models and custom model
+directories now only produce `.mnn` (MNN-SR) commands, so those two binaries were unreachable;
+waifu2x and Real-ESRGAN models can still be used through MNN-SR in .mnn form; Resize-CLI had been
+unbuildable for a long time and RealSR-NCNN-Android-CLI/Resize covers the same functionality.
+Use git history if you still need any of them.)
 
 ### How to use RealSR-NCNN-Android-GUI
 
@@ -53,35 +55,6 @@ refer to https://mnn-docs.readthedocs.io/en/latest/tools/convert.html , you coul
 2. (for example, convert onnx to mnn) `MNNConvert -f ONNX  --modelFile "{onnx_path}" --MNNModel "{mnn_path}"  --bizCode biz --fp16  --info  --detectSparseSpeedUp`
 3. modify mnn model filename, contains scale info just like`4xabcdefg.mnn` `abc-x4-def.mnn` or `abc_4x_def.mnn`, copy to your custom model folder. If the filename contains `Grayscale` `Gray2YCbCr` `Gray2YUV` `YCbCr` `YUV`, the App will apply these color space.
 
-### Convert pth models to ncnn format by yourself
-
-Also you could convert ESRGAN pth models by yourself.
-
-1. Download ESRGAN pytorch models from [OpenModelDB](https://openmodeldb.info/) and unzip it to somewhere.
-
-2. Download [cupscale](https://github.com/n00mkrad/cupscale) and unzip it in your PC.
-
-3. Convert pytorch models to ncnn. Open CupscaleData\bin\pth2ncnn, use pth2ncnn.exe to convert pth files to ncnn file.
-
-4. Rename models, just like this:
-   
-   ```
-   models-Real-ESRGAN-AnimeSharp  // directory should have a suffix of models-Real- or models-ESRGAN-
-   ├─x4.bin                       // models name as x[n], n is scale
-   ├─x4.param
-   ```
-* This tool can only convert ESRGAN models, not Real-ESRGAN models. If there are Real-ESRGAN models with perfect effect that need to be converted, I can help you convert them manually.
-
-Another way to convert models:
-
-1. Download the model from [OpenModelDB](https://openmodeldb.info/).
-2. Download and install [chaiNNer](https://chainner.app/) (this requires a good internet connection).
-3. Open chaiNNer, link the nodes, or use the project I provided: https://github.com/tumuyan/RealSR-NCNN-Android/raw/main/chainner-pth2ncnn.chn
-4. Drag the model onto the leftmost node, click the run button, and wait. Note that not every model can be converted to an ncnn model.
-5. Rename the file (same as the previous method). If you used the project file I provided, this step is unnecessary.
-
-![](chainner-pth2ncnn.png)
-
 ## How to build RealSR-NCNN-Android-GUI
 
 Build `RealSR-NCNN-Android-CLI` by yourself or download `assets.zip` from github release page, the zip file contains models & ELF files. Unzip and put them to this folder, then build it with Android Studio. 
@@ -94,14 +67,21 @@ RealSR-NCNN-Android-GUI\app\src\main\assets\
     │  colors.xml
     │  delegates.xml
     │  libc++_shared.so
+    │  libMNN.so
+    │  libMNN_CL.so
+    │  libMNN_Vulkan.so
     │  libncnn.so
+    │  libnspatch.so
     │  libomp.so
     │  magick
+    │  mnnsr-ncnn
+    │  nsrun
     │  realcugan-ncnn
-    │  realsr-ncnn
     │  resize-ncnn
-    │  srmd-ncnn
     │  
+    ├─models-MNN
+    │      ESRGAN-MoeSR-jp_Illustration-x4.mnn
+    │      
     ├─models-nose
     │      up2x-no-denoise.bin
     │      up2x-no-denoise.param
@@ -121,30 +101,27 @@ RealSR-NCNN-Android-GUI\app\src\main\assets\
     │      up3x-no-denoise.param
     │      
     ├─models-Real-ESRGAN
-    │      x4.bin
-    │      x4.param
+    │      x2.mnn
+    │      x4.mnn
     │      
     ├─models-Real-ESRGAN-anime
-    │      x4.bin
-    │      x4.param
+    │      x4.mnn
+    │      
+    ├─models-Real-ESRGAN-SourceBook
+    │      x2.mnn
     │      
     ├─models-Real-ESRGANv2-anime
-    │      x2.bin
-    │      x2.param
-    │      x4.bin
-    │      x4.param
+    │      x2.mnn
+    │      x4.mnn
     │      
     ├─models-Real-ESRGANv3-anime
-    │      x2.bin
-    │      x2.param
-    │      x3.bin
-    │      x3.param
-    │      x4.bin
-    │      x4.param
+    │      x4.mnn
     │      
     ├─models-ESRGAN-Nomos8kSC
-    │      x4.bin
-    │      x4.param
+    │      x4.mnn
+    │      
+    ├─models-RealeSR-general-v3
+    │      x4.mnn
     |
     └─models-se
            up2x-conservative.bin

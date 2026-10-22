@@ -7,7 +7,7 @@
 为了获得更加高质量的视觉体验，或者出于更为基本的目的看清楚图片，图像恢复/超分辨率算法应运而生。而手机作为目前我们生活中最常使用的智能设备，显然有使用这一技术的迫切需求。  
 
 这个仓库正是为安卓设备构建的一个图像超分辨率的应用。具有如下特点：
-  ✅ 内置超分算法和模型多。最初使用了[RealSR-NCNN](https://github.com/nihui/realsr-ncnn-vulkan)和[Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN)的成果，后来又添加了[SRMD-NCNN](https://github.com/nihui/srmd-ncnn-vulkan)和[RealCUGAN-NCNN](https://github.com/nihui/realcugan-ncnn-vulkan), [Anime4KCPP](https://github.com/TianZerL/Anime4KCPP)。同时也内置了[waifu2x-ncnn](https://github.com/nihui/waifu2x-ncnn-vulkan)（但是没有内置模型和预设命令，如有需求自行下载并添加）  
+  ✅ 内置超分算法和模型多。最初基于[RealSR-NCNN](https://github.com/nihui/realsr-ncnn-vulkan)、[SRMD-NCNN](https://github.com/nihui/srmd-ncnn-vulkan)和[waifu2x-ncnn](https://github.com/nihui/waifu2x-ncnn-vulkan)的成果，后来添加了[RealCUGAN-NCNN](https://github.com/nihui/realcugan-ncnn-vulkan)、[Anime4KCPP](https://github.com/TianZerL/Anime4KCPP)和[Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN)的模型；现在神经网络超分统一由 [MNN](https://github.com/alibaba/MNN) 后端承载。  
   ✅ 兼顾传统插值算法。包括常见的nearest、bilinear、bicubic算法，以及imagemagick的二十多种filter。  
   ✅ 内置缩小算法。除使用用户指定倍率和算法的缩小方式外，resize-ncnn设计了一种自动缩小的算法de-nearest。参见[笔记](https://note.youdao.com/s/6XlIFbWt)  
   ✅ 支持图形界面和命令行两种操作方式使用。  
@@ -23,12 +23,12 @@
 
 ### 仓库结构
 
-1. RealSR-NCNN-Android-CLI 包含RealSR、MNNSR、RealCUGAN、SRMD、Resize和Anime4k共6个模块，可以分别编译出对应的命令行程序，编译结果可以在安卓设备的Termux等虚拟终端中使用。其中:
-   - RealSR 可以使用ncnn格式的RealSR和Real-ESRGAN的模型。
-   - MNN-SR 可以使用 mnn 格式的模型。
+1. RealSR-NCNN-Android-CLI 包含MNN-SR、RealCUGAN、Resize和Anime4k共4个模块，可以分别编译出对应的命令行程序，编译结果可以在安卓设备的Termux等虚拟终端中使用。其中:
+   - MNN-SR 可以使用 mnn 格式的模型（包括转换成 mnn 的 Real-ESRGAN / ESRGAN 模型）。
+   - RealCUGAN 可以使用ncnn格式的RealCUGAN模型。
    - Resize 可以使用了`nearest/最邻近`、`bilinear/两次线性`、`bicubic/两次立方`三种经典放大（interpolation/插值）算法，以及Lanczos插值算法相似的`avir/lancir`。特别的，nearest和bilinear可以通过`-n`参数，不使用ncnn进行运算，得到点对点放大的结果;当不使用`-n`。参数时，`-s`参数可以使用小数。
 2. RealSR-NCNN-Android-GUI 可以编译出APK文件，这样用户可以在图形环境下操作。（不过他的本质就是在给上述命令行程序套壳，而不是通过JNI调用库文件）
-3. Resize-CLI 可以编译出resize命令行程序，包含`nearest/最邻近`、`bilinear/两次线性`两种算法，不需要ncnn，编译体积较大。此工程除Android使用外，也可使用VS2019编译，在PC端快速验证。
+（2026-10 已移除 Waifu2x、RealSR、SRMD 三个模块及其 `waifu2x-ncnn` / `realsr-ncnn` / `srmd-ncnn` 二进制，以及旧的 Resize-CLI 演示工程：GUI 从未接入 waifu2x（没有预设命令、没有隐藏开关），assets 里也没有 RealSR/SRMD 的模型目录，而自定义模型目录现在只扫描 `.mnn` 并只生成 MNN-SR 命令，因此这两个二进制在应用里不可达；waifu2x 与 Real-ESRGAN 模型仍可通过 MNN-SR 以 `.mnn` 形式使用；Resize-CLI 长期无法构建，功能已由 RealSR-NCNN-Android-CLI/Resize 覆盖。如仍需要这些程序，请查阅 git 历史。）
 
 ## 如何使用 RealSR-NCNN-Android-GUI
 
@@ -63,50 +63,6 @@
 https://huggingface.co/spaces/tumuyan2/model2mnn
 2. 这个仓库同时也提供了Windows版本的bat，这需要一些Python的使用经验。简单讲打包下载仓库文件，在python环境中安装必要的依赖，然后打开`pth2onnx.bat`并拖入pth文件即可转换pth到onnx，同理可以用`onnx2mnn.bat`转换onnx到mnn。
 
-## 为 RealSR-NCNN-Android-GUI 增加更多ncnn模型
-
-RealSR-NCNN-Android-GUI 在 ver 1.7.6 以上的版本可以自动加载自定义模型。
-你可以从 https://huggingface.co/tumuyan2/realsr-models 下载更多模型：
-
-1. 在文件管理器里新建一个目录
-2. 在App的设置中，自定义模型路径的选项里填入刚才新建目录的路径，点击保存
-3. 下载模型并复制到刚才新建的目录里
-4. 返回App，可以看到下拉菜单增加了新的模型
-
-![目录结构](Screenshot_models.jpg)
-
-你自己也可以把pth格式的ESRGAN模型转换为本应用可用的ncnn模型。
-
-1. 从 [OpenModelDB](https://openmodeldb.info/) 下载模型
-
-2. 下载  [cupscale](https://github.com/n00mkrad/cupscale) 并解压
-
-3. 打开 CupscaleData\bin\pth2ncnn, 用 pth2ncnn.exe 转换 pth 文件为 ncnn 模型文件
-
-4. 重命名文件，举例：
-   
-   ```
-   models-Real-ESRGAN-AnimeSharp  // 目录需要用 models- 开头
-   ├─x4.bin                       // 模型名称为 x[n], n 是放大倍率
-   ├─x4.param
-   ```
-   
-   另一种转换模型的方式可以转换更多种类的模型，但是更加复杂
-
-5. 从 [OpenModelDB](https://openmodeldb.info/) 下载模型
-
-6. 下载 [chaiNNer](https://chainner.app/) 并安装（这需要很好的网络）
-
-7. 打开 chaiNNer，链接节点或者使用我提供的已经链接好的工程 https://github.com/tumuyan/RealSR-NCNN-Android/raw/main/chainner-pth2ncnn.chn
-
-8. 把模型拖到最左侧的节点上，点击运行按钮，等待 chaiNNer 转换模型为 ncnn 模型。需要注意的是，并非每一个模型都能够转换为ncnn模型。
-
-9. 重命名文件（与上一种方式相同）。如果使用了我提供的工程文件，无需此步骤。
-
-实际上只要你使用过 chaiNNer ，就会被 chaiNNer 的强大所吸引 —— 一方面是他支持了太多的模型（当然不是、也不可能是所有的优秀模型）和传统图像的处理方法，链接节点就像堆积木一样实现各种各样的功能。
-
-![](chainner-pth2ncnn.png)
-
 ## 如何编译 RealSR-NCNN-Android-GUI
 
 从 github release 页面下载 `assets.zip` , 其中包含了模型和CLI程序, 解压并放置到如下路径, 然后使用 Android Studio 进行编译。
@@ -119,14 +75,21 @@ RealSR-NCNN-Android-GUI\app\src\main\assets\
     │  colors.xml
     │  delegates.xml
     │  libc++_shared.so
+    │  libMNN.so
+    │  libMNN_CL.so
+    │  libMNN_Vulkan.so
     │  libncnn.so
+    │  libnspatch.so
     │  libomp.so
     │  magick
+    │  mnnsr-ncnn
+    │  nsrun
     │  realcugan-ncnn
-    │  realsr-ncnn
     │  resize-ncnn
-    │  srmd-ncnn
     │  
+    ├─models-MNN
+    │      ESRGAN-MoeSR-jp_Illustration-x4.mnn
+    │      
     ├─models-nose
     │      up2x-no-denoise.bin
     │      up2x-no-denoise.param
@@ -146,30 +109,27 @@ RealSR-NCNN-Android-GUI\app\src\main\assets\
     │      up3x-no-denoise.param
     │      
     ├─models-Real-ESRGAN
-    │      x4.bin
-    │      x4.param
+    │      x2.mnn
+    │      x4.mnn
     │      
     ├─models-Real-ESRGAN-anime
-    │      x4.bin
-    │      x4.param
+    │      x4.mnn
+    │      
+    ├─models-Real-ESRGAN-SourceBook
+    │      x2.mnn
     │      
     ├─models-Real-ESRGANv2-anime
-    │      x2.bin
-    │      x2.param
-    │      x4.bin
-    │      x4.param
+    │      x2.mnn
+    │      x4.mnn
     │      
     ├─models-Real-ESRGANv3-anime
-    │      x2.bin
-    │      x2.param
-    │      x3.bin
-    │      x3.param
-    │      x4.bin
-    │      x4.param
+    │      x4.mnn
     │      
     ├─models-ESRGAN-Nomos8kSC
-    │      x4.bin
-    │      x4.param
+    │      x4.mnn
+    │      
+    ├─models-RealeSR-general-v3
+    │      x4.mnn
     |
     └─models-se
            up2x-conservative.bin

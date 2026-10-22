@@ -43,14 +43,13 @@ Android GPU 在 FP16 模式下对非标准行数的外部指针 Mat 执行 `reco
 
 | 模块 | 模式1 (输入 tile 上传) | 模式2a (输出 tile 下载) | 状态 |
 |------|----------------------|------------------------|------|
-| `RealSR/src/main/jni/realsr.cpp` | 行 ~248 | 行 ~587 | ✅ 已修复 |
-| `Waifu2x/src/main/jni/waifu2x.cpp` | 行 ~185 | 行 ~470 | ⏳ 模式1已修复, 模式2a待修复 |
-| `SRMD/src/main/jni/srmd.cpp` | 行 ~235 | 行 ~553 | ⏳ 模式1已修复, 模式2a待修复 |
 | `RealCUGAN/src/main/jni/realcugan.cpp` | 行 321, 1417, 1704, 2329 (4处) | 行 725, 2125 (2处) | ⏳ 模式1已修复, 模式2a待修复 |
+
+> 注：本表最初还列出 RealSR / Waifu2x / SRMD 三个模块，它们已从仓库移除（见 git 历史），此处只保留仍在维护的模块。
 
 ### 模式1: 输入 tile — 非标准尺寸使用 memcpy
 
-**RealSR** (标准尺寸 = `TILE_SIZE_Y + 2 * prepadding`):
+**通用模式** (标准尺寸 = `TILE_SIZE_Y + 2 * prepadding`):
 ```cpp
 if ((opt.use_fp16_storage || opt.use_fp16_packed) && opt.use_int8_storage)
 {
@@ -67,8 +66,6 @@ if ((opt.use_fp16_storage || opt.use_fp16_packed) && opt.use_int8_storage)
     }
 }
 ```
-
-**Waifu2x / SRMD** — 同上模式，条件为 `opt.use_fp16_storage && opt.use_int8_storage`。
 
 **RealCUGAN** — 标准尺寸判断使用 `TILE_SIZE_Y + prepadding + prepadding_bottom`（因 `prepadding_bottom` 根据 `scale` 和实际 tile 高度做额外对齐填充，与 `prepadding` 不同）。
 

@@ -145,31 +145,21 @@ else
    - `resize_alpha_bicubic()` — 双三次缩放alpha
    - `merge_rgb_alpha()` — 合并RGB和alpha通道
 
-## 5. 与SRMD修复的对比
+## 5. 其他模块适配
 
-| 项目 | SRMD | RealCUGAN |
-|------|------|-----------|
-| 加载方式 | 使用`utils.hpp`的`imread()` | 保留原始webp/stb加载，alpha分离后转RGB |
-| Alpha分离 | load中直接从OpenCV Mat分离 | load中从原始pixeldata逐像素提取 |
-| NCNN输入 | 3通道 | 3通道 |
-| Alpha缩放 | `cv::resize` | `resize_alpha_bicubic()`（封装了`cv::resize`） |
-| 内存管理 | 全部malloc | 需区分stbi/malloc来源 |
-
-## 6. 其他模块适配
-
-其他模块（Waifu2x、RealSR、SRMD等）如存在相同的alpha边缘问题，均可采用相同策略修复：
+其他模块如存在相同的alpha边缘问题，均可采用相同策略修复：
 
 1. 在load阶段分离alpha，只将RGB送入NCNN
 2. 在save阶段用`resize_alpha_bicubic()` + `merge_rgb_alpha()`合并
 3. 注意内存释放方式的区分
 
-## 7. 修复CPU模式下vkCreateInstance错误
+## 6. 修复CPU模式下vkCreateInstance错误
 
-### 7.1 问题描述
+### 6.1 问题描述
 
 在无GPU环境中使用 `-g -1`（CPU模式）运行时，仍然输出 `vkCreateInstance failed -9` 错误信息。不影响功能（程序正常回退到CPU），但输出干扰测试结果。
 
-### 7.2 根因
+### 6.2 根因
 
 原始代码中 `ncnn::create_gpu_instance()` 在参数解析之后无条件调用：
 
@@ -182,7 +172,7 @@ if (gpuid.empty())
 
 即使指定了 `-g -1`，Vulkan实例仍被创建，在无GPU驱动环境下产生错误。
 
-### 7.3 关键发现：ncnn GPU函数的隐式初始化
+### 6.3 关键发现：ncnn GPU函数的隐式初始化
 
 ncnn的部分函数会**隐式调用** `create_gpu_instance()`，包括：
 - `ncnn::get_gpu_count()`
@@ -190,7 +180,7 @@ ncnn的部分函数会**隐式调用** `create_gpu_instance()`，包括：
 
 因此在CPU模式下，不能调用这些函数，否则仍会触发Vulkan初始化。
 
-### 7.4 解决方案
+### 6.4 解决方案
 
 将Vulkan初始化改为**按需创建**，并根据是否实际使用GPU决定后续逻辑：
 
@@ -249,7 +239,7 @@ if (use_gpu)
     ncnn::destroy_gpu_instance();
 ```
 
-### 7.5 原始代码的另一个Bug
+### 6.5 原始代码的另一个Bug
 
 原始的GPU设备校验逻辑有误：
 
@@ -269,7 +259,7 @@ if (gpuid[i] == -1) continue;
 if (gpuid[i] < 0 || gpuid[i] >= gpu_count)  // 注意改为 < 0
 ```
 
-### 7.6 测试脚本配置
+### 6.6 测试脚本配置
 
 在 `test-all.sh` 的 `block_realcugan` 中添加 `-g -1`，避免测试时触发Vulkan初始化：
 
@@ -279,9 +269,9 @@ run_test "$prog" "-g -1 -m models-se -s 2 -n -1" 2
 # ...
 ```
 
-### 7.7 其他模块适配
+### 6.7 其他模块适配
 
-此模式适用于所有基于ncnn的模块（Waifu2x、RealSR、SRMD、Anime4k等），统一处理原则：
+此模式适用于所有基于ncnn的模块（如 Anime4k 等），统一处理原则：
 1. `create_gpu_instance()` 按需调用，CPU模式下不调用
 2. `get_gpu_count()` / `get_default_gpu_index()` 只在GPU模式下调用
 3. 测试脚本通过 `-g -1` 显式指定CPU模式

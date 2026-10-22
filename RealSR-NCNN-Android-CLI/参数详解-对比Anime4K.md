@@ -1,6 +1,6 @@
 # Anime4K 参数详解与跨程序对比
 
-> **适用程序**：Anime4K vs RealSR / Waifu2x / SRMD / RealCUGAN / MNN-SR / Resize
+> **适用程序**：Anime4K vs RealCUGAN / MNN-SR / Resize
 
 ---
 
@@ -47,7 +47,7 @@
 |------|------|------|--------|------|
 | `-w` | CNNMode | 标志 | 关闭 | 启用ACNet深度学习模型（替代传统Anime4K09算法） |
 | `-H` | HDN | 标志 | 关闭 | 启用HDN模式（High-Denoise，强去噪） |
-| `-L` | HDNLevel | 整数 | 1 | 1\~3 | HDN去噪等级（1=轻，3=重） |
+| `-L` | HDNLevel | 整数 | 1 | 1\~3（HDN去噪等级，1=轻，3=重） |
 | `-N` | ncnn | 标志 | 关闭 | 强制使用NCNN后端+ACNet模型 |
 | `-Z` | ncnnModelPath | 字符串 | `./ncnn-models` | NCNN自定义模型文件路径 |
 
@@ -138,12 +138,12 @@
 
 ### 2.1 必备参数（所有程序都有）
 
-| 功能 | Anime4K | RealSR | Waifu2x | SRMD | RealCUGAN | MNN-SR | Resize |
-|------|---------|--------|--------|------|-----------|--------|--------|
-| **输入路径** | `-i` ✅ | `-i` ✅ | `-i` ✅ | `-i` ✅ | `-i` ✅ | `-i` ✅ | `-i` ✅ |
-| **输出路径** | `-o` ✅ | `-o` ✅ | `-o` ✅ | `-o` ✅ | `-o` ✅ | `-o` ✅ | `-o` ✅ |
-| **帮助信息** | ❌ 无独立参数 | `-h` ✅ | `-h` ✅ | `-h` ✅ | `-h` ✅ | ❌ | `-h` ✅ |
-| **详细输出** | ❌ | `-v` ✅ | `-v` ✅ | `-v` ✅ | `-v` ✅ | `-v` ✅ | `-v` ✅ |
+| 功能 | Anime4K | RealCUGAN | MNN-SR | Resize |
+|------|---------|-----------|--------|--------|
+| **输入路径** | `-i` ✅ | `-i` ✅ | `-i` ✅ | `-i` ✅ |
+| **输出路径** | `-o` ✅ | `-o` ✅ | `-o` ✅ | `-o` ✅ |
+| **帮助信息** | ❌ 无独立参数 | `-h` ✅ | ❌ | `-h` ✅ |
+| **详细输出** | ❌ | `-v` ✅ | `-v` ✅ | `-v` ✅ |
 
 **差异说明**：
 - ❌ Anime4K **没有** `-h` 帮助参数和 `-v` 详细输出参数
@@ -154,7 +154,7 @@
 
 ### 2.2 格式控制参数对比
 
-| 功能 | Anime4K | 其他6个程序 |
+| 功能 | Anime4K | 其他3个程序 |
 |------|---------|------------|
 | **强制格式** | ❌ **无直接对应** | `-f` (force format) |
 | **建议格式** | ❌ **无直接对应** | `-e` (expected format) |
@@ -168,8 +168,8 @@
 anime4k -i photo.png -o result -E .jpg
 
 # 其他程序: 通过 -f/-e 控制格式
-realsr -i photo.png -o result -f jpg     # 强制JPG
-waifu2x -i photo.png -o result -e jpg    # 建议JPG（智能alpha处理）
+realcugan -i photo.png -o result -f jpg   # 强制JPG
+mnnsr -i photo.png -o result -e jpg      # 建议JPG（智能alpha处理）
 ```
 
 **⚠️ 注意**：Anime4K的 `-E` 参数行为与其他程序的 `-f/-e` 不同！
@@ -185,9 +185,6 @@ waifu2x -i photo.png -o result -e jpg    # 建议JPG（智能alpha处理）
 | 程序 | 参数 | 默认值 | 支持范围 | 特色 |
 |------|------|--------|---------|------|
 | **Anime4K** | `-z` zoomFactor | 2.0 | **任意浮点数** | ✨ 最灵活（如2.5、3.7） |
-| RealSR | `-s` scale | 4 | 2, 4 | 固定整数倍 |
-| Waifu2x | `-s` scale | 2 | 1, 2, 4, 8, 16, 32 | 多种整数倍 |
-| SRMD | `-s` scale | 2 | 2, 3, 4 | 固定整数倍 |
 | RealCUGAN | `-s` scale | 2 | 1, 2, 3, 4 | 包含1倍（仅增强） |
 | MNN-SR | `-s` scale | 4 | 固定4倍 | 不可调整 |
 | Resize | `-s` scale | 4 | **任意浮点数** | 与Anime4K相同 |
@@ -197,9 +194,7 @@ waifu2x -i photo.png -o result -e jpg    # 建议JPG（智能alpha处理）
 ```
 灵活性排名：
 🥇 Anime4K / Resize  → 任意浮点数（最灵活）
-🥈 Waifu2x            → 6种整数倍可选
 🉑 RealCUGAN          → 4种整数倍（含1倍）
-📊 RealSR/SRMD        → 2-3种固定倍数
 ❄️ MNN-SR             → 固定4倍（不可调）
 ```
 
@@ -212,8 +207,8 @@ anime4k -i image.png -o output.png -z 2.5
 # Resize: 同样支持2.5倍
 resize-ncnn -i image.png -o output.png -s 2.5
 
-# 其他程序: 只能选固定倍数
-waifu2x -i image.png -o output.png -s 2   # 只能2倍或4倍
+# 其他程序: 只能选整数倍
+realcugan -i image.png -o output.png -s 2   # 1/2/3/4 倍
 ```
 
 ---
@@ -223,10 +218,8 @@ waifu2x -i image.png -o output.png -s 2   # 只能2倍或4倍
 | 程序 | 参数 | 默认值 | 可选值 | 控制粒度 |
 |------|------|--------|--------|---------|
 | **Anime4K** | `-H` + `-L` | 关闭 | HDN等级1\~3 | **粗粒度**（3级） |
-| Waifu2x | `-n` noise | 0 | -1, 0, 1, 2, 3 | 中等（5级） |
-| SRMD | `-n` noise | 3 | -1\~10 | **最细**（12级） |
 | RealCUGAN | `-n` noise | -1 | -1, 0, 1, 2, 3 | 中等（5级） |
-| 其他 | ❌ 无 | - | - | 不支持 |
+| MNN-SR / Resize | ❌ 无 | - | - | 不支持 |
 
 **Anime4K的去噪机制**：
 
@@ -235,8 +228,7 @@ waifu2x -i image.png -o output.png -s 2   # 只能2倍或4倍
 anime4k -i noisy.png -o clean.png -H -L 2  # HDN等级2（中等去噪）
 
 # 对比其他程序:
-srmd-ncnn -i noisy.png -o clean.png -n 5    # SRMD第5级去噪
-waifu2x-ncnn -i noisy.png -o clean.png -n 2 # Waifu2x第2级去噪
+realcugan-ncnn -i noisy.png -o clean.png -n 2   # RealCUGAN第2级去噪（-n -1/0/1/2/3）
 ```
 
 **关键区别**：
@@ -276,14 +268,14 @@ anime4k -i anime.png -o preview.png -f -p 1
 
 ### 4.1 GPU后端支持矩阵
 
-| GPU后端 | Anime4K | RealSR | Waifu2x | SRMD | RealCUGAN | MNN-SR | Resize |
-|---------|---------|--------|--------|------|-----------|--------|--------|
-| **CPU** | ✅ 默认 | ✅ (-1) | ✅ (-1) | ✅ (默认) | ✅ (-1) | ✅ (b=0) | ✅ (-n) |
-| **OpenCL** | ✅ (-q -M opencl) | ✅ (-g 0) | ✅ (-g 0) | ✅ (-g 0) | ✅ (-g 0) | ✅ (b=3) | ❌ |
-| **CUDA** | ✅ (-q -M cuda) | ❌ | ❌ | ❌ | ❌ | ✅ (b=2) | ❌ |
-| **NCNN/Vulkan** | ✅ (-q -M ncnn) | ❌ | ❌ | ❌ | ❌ | ✅ (b=7) | ❌ |
-| **OpenGL** | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ (b=6) | ❌ |
-| **TensorRT** | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ (b=9) | ❌ |
+| GPU后端 | Anime4K | RealCUGAN | MNN-SR | Resize |
+|---------|---------|-----------|--------|--------|
+| **CPU** | ✅ 默认 | ✅ (-1) | ✅ (b=0) | ✅ (-n) |
+| **OpenCL** | ✅ (-q -M opencl) | ✅ (-g 0) | ✅ (b=3) | ❌ |
+| **CUDA** | ✅ (-q -M cuda) | ❌ | ✅ (b=2) | ❌ |
+| **NCNN/Vulkan** | ✅ (-q -M ncnn) | ❌ | ✅ (b=7) | ❌ |
+| **OpenGL** | ❌ | ❌ | ✅ (b=6) | ❌ |
+| **TensorRT** | ❌ | ❌ | ✅ (b=9) | ❌ |
 
 **Anime4K的GPU优势**：
 - 🏆 **唯一同时支持3种GPU后端的程序**
@@ -306,8 +298,8 @@ anime4k -N -d 0                   # NCNN GPU模式
 #### 其他程序方式：
 ```bash
 # 直接通过-g参数指定（部分支持多GPU）
-realsr-ncnn -g 0                  # GPU 0
-realsr-ncnn -g 0,1,2              # 多GPU并行
+realcugan-ncnn -g 0               # GPU 0
+realcugan-ncnn -g 0,1,2           # 多GPU并行
 mnnsr -b 7                        # Vulkan后端
 mnnsr -g -1                       # CPU模式
 ```
@@ -316,7 +308,7 @@ mnnsr -g -1                       # CPU模式
 
 | 特性 | Anime4K | 其他程序 |
 |------|---------|---------|
-| **多GPU并行** | ❌ 不支持 | ✅ RealSR/Waifu2x/SRMD/RealCUGAN支持 |
+| **多GPU并行** | ❌ 不支持 | ✅ RealCUGAN支持 |
 | **后端切换** | ✅ 运行时切换 | ❌ 编译时确定（除MNN-SR） |
 | **设备枚举** | ✅ `-l` 列出所有GPU | ❌ 需手动尝试 |
 | **平台概念** | ✅ 有platformID | ❌ 无（OpenCL特有）|
@@ -329,10 +321,7 @@ mnnsr -g -1                       # CPU模式
 |------|---------|--------|--------|------|
 | **Anime4K** | `-t` threads | 自动检测(CPU核心数) | 32×核心数 | **视频处理**线程 |
 | **Anime4K** | `-T` ncnnThreads | 4 | CPU核心数 | **NCNN推理**线程 |
-| RealSR | `-j load:proc:save` | 1:2:2 | - | 三阶段线程分离 |
-| Waifu2x | `-j load:proc:save` | 1:2:2 | - | 同上 |
-| SRMD | `-j load:proc:save` | 1:2:2 | - | 同上 |
-| RealCUGAN | `-j load:proc:save` | 1:2:2 | - | 同上 |
+| RealCUGAN | `-j load:proc:save` | 1:2:2 | - | 三阶段线程分离 |
 
 **Anime4K的独特性**：
 - ✅ **区分两种线程**：视频IO线程(`-t`) vs AI推理线程(`-T`)
@@ -352,7 +341,7 @@ mnnsr -g -1                       # CPU模式
 | 程序 | 参数 | 行为 | 说明 |
 |------|------|------|------|
 | **Anime4K** | `-A` alpha | **显式开关** | 用户主动决定是否保留 |
-| 其他6个程序 | **自动检测** | **隐式处理** | 有alpha时自动转PNG（除非`-f`强制） |
+| 其他3个程序 | **自动检测** | **隐式处理** | 有alpha时自动转PNG（除非`-f`强制） |
 
 **代码逻辑对比**：
 
@@ -361,7 +350,7 @@ mnnsr -g -1                       # CPU模式
 auto alpha = config.exist("alpha");
 // 如果用户没加-A，就不保留alpha
 
-// 其他程序: 自动检测（以RealSR为例）
+// 其他程序: 自动检测（以RealCUGAN为例）
 if (v.has_alpha && format.empty()) {
     // 有alpha且未强制格式 → 自动转PNG
 }
@@ -410,7 +399,7 @@ if (defaultOutputName) {  // 用户未指定-o
 | 程序 | 未指定-o时的行为 | 命名规则 |
 |------|------------------|---------|
 | **Anime4K** | ✅ 自动生成 | `{原名}_{算法}_x{倍数}{后缀}` |
-| 其他6个程序 | ❌ 报错退出 | 要求必须指定`-o` |
+| 其他3个程序 | ❌ 报错退出 | 要求必须指定`-o` |
 
 **Anime4K优势**：✅ 更方便快速测试，不需要每次都写输出路径
 
@@ -572,7 +561,7 @@ anime4k -W -v -i "https://example.com/video.mp4" -o enhanced.mp4
 
 ### 7.1 参数功能对照表
 
-| 目标功能 | Anime4K | RealSR/Waifu2x/SRMD/RealCUGAN/MNN-SR/Resize |
+| 目标功能 | Anime4K | RealCUGAN/MNN-SR/Resize |
 |----------|---------|-----------------------------------------------|
 | **输入文件** | `-i` | `-i` |
 | **输出文件** | `-o` | `-i` |
@@ -611,7 +600,6 @@ anime4k -W -v -i "https://example.com/video.mp4" -o enhanced.mp4
 anime4k -i photo.png -o output.png -z 2
 
 # 等效的其他程序
-waifu2x-ncnn -i photo.png -o output.png -s 2
 realcugan-ncnn -i photo.png -o output.png -s 2
 resize-ncnn -i photo.png -o output.png -s 2
 ```
@@ -623,7 +611,7 @@ resize-ncnn -i photo.png -o output.png -s 2
 anime4k -i photos/ -o output/
 
 # 等效的其他程序
-realsr-ncnn -i photos/ -o output/ -e png -v
+realcugan-ncnn -i photos/ -o output/ -e png -v
 ```
 
 **差异**：
@@ -638,11 +626,11 @@ realsr-ncnn -i photos/ -o output/ -e png -v
 anime4k -i transparent.png -o output.png -A
 
 # 其他程序: 智能处理
-waifu2x-ncnn -i transparent.png -o output.png -e png
+realcugan-ncnn -i transparent.png -o output.png -e png
 # 自动检测到alpha → 保持PNG格式
 
 # 强制丢弃alpha
-realsr-ncnn -i transparent.png -o output.jpg -f jpg
+realcugan-ncnn -i transparent.png -o output.jpg -f jpg
 ```
 
 #### 场景D：视频放大（Anime4K独家）
@@ -656,7 +644,7 @@ anime4k -i video.mp4 -o hd_video.mp4 -v -z 2 -C avc1
 ffmpeg -i video.mp4 frames/%04d.png
 
 # 2. 逐帧处理
-waifu2x-ncnn -i frames/ -o frames_hd/ -s 2 -e png
+realcugan-ncnn -i frames/ -o frames_hd/ -s 2 -e png
 
 # 3. 合成视频
 ffmpeg -i frames_hd/%04d.png -i video.mp4 \
@@ -678,21 +666,19 @@ ffmpeg -i frames_hd/%04d.png -i video.mp4 \
     ├─🖼️ 图片 → 继续判断
     │
     │   ├─ 动漫/插画？
-    │   │   ├─ 是 → Anime4K 或 Waifu2x 或 RealCUGAN
+    │   │   ├─ 是 → Anime4K 或 RealCUGAN
     │   │   │   ├─ 需要2.5倍等非整数？→ Anime4K / Resize
     │   │   │   ├─ 需要精细滤镜控制？→ ⭐ Anime4K
-    │   │   │   ├─ 需要最高32倍？→ ⭐ Waifu2x
     │   │   │   └─ 通用高质量？→ RealCUGAN
     │   │   │
     │   │   └─ 否（照片/真实图像）→ 继续
-    │   │       ├─ JPEG压缩损伤？→ ⭐ RealSR
-    │   │       ├─ 老旧照片/强噪声？→ ⭐ SRMD
     │   │       ├─ 仅需简单缩放？→ Resize
+    │   │       ├─ 需要去噪/增强？→ RealCUGAN
     │   │       └─ 移动端部署？→ MNN-SR
     │   │
     │   └─ 特殊需求？
     │       ├─ 需要CUDA加速？→ Anime4K / MNN-SR
-    │       ├─ 需要多GPU并行？→ RealSR / Waifu2x / SRMD / RealCUGAN
+    │       ├─ 需要多GPU并行？→ RealCUGAN
     │       ├─ 需要从URL处理？→ ⭐ Anime4K
     │       ├─ 需要断点续传？→ 其他程序（-k参数）
     │       └─ 需要自定义命名？→ 其他程序（-p参数）
@@ -703,10 +689,7 @@ ffmpeg -i frames_hd/%04d.png -i video.mp4 \
 | 程序 | 核心定位 | 最佳场景 | 独家优势 |
 |------|---------|---------|---------|
 | **Anime4K** | 🎬 **全能型**（图片+视频） | 动漫/插画增强、视频 upscale | 视频处理、滤镜系统、URL支持 |
-| **RealSR** | 📷 **JPEG修复专家** | 压缩损伤恢复、真实照片 | JPEG artifact专门优化 |
-| **Waifu2x** | 🎨 **动漫超分专家** | 二次元图像、高倍放大 | 最高32倍、多种噪声级别 |
-| **SRMD** | 🔧 **专业去噪工具** | 老照片修复、噪点抑制 | 12级细粒度去噪 |
-| **RealCUGAN** | ⚖️ **平衡之选** | 通用场景、速度质量兼顾 | 1-4倍灵活、同步优化 |
+| **RealCUGAN** | ⚖️ **平衡之选** | 通用场景、动漫超分 | 1-4倍灵活、去噪等级可调、同步优化 |
 | **MNN-SR** | 📱 **移动端方案** | Android/iOS部署、多后端 | 跨平台、码赛克去除 |
 | **Resize** | 🔧 **纯缩放工具** | 快速尺寸调整、非整数倍 | 无AI依赖、最快速度 |
 
@@ -722,7 +705,7 @@ anime4k -v -i raw_video.mp4 -o upscaled.mkv \
   -z 2 -w -H -L 1 -C avc1 -x -X
 
 # 步骤2: 如需进一步处理截图
-waifu2x-ncnn -i screenshots/ -o final/ -s 2 -e png -k 5000
+realcugan-ncnn -i screenshots/ -o final/ -s 2 -e png -k 5000
 ```
 
 #### 策略2：混合图片批处理
@@ -731,8 +714,8 @@ waifu2x-ncnn -i screenshots/ -o final/ -s 2 -e png -k 5000
 # 动漫插图用 Anime4K（更好的滤镜控制）
 anime4k -i anime_art/ -o anime_hd/ -z 2 -b -r 40 -a -e 72
 
-# 真实照片用 RealSR（JPEG优化）
-realsr-ncnn -i photos/ -o photos_enhanced/ -s 4 -e png
+# 真实照片用 RealCUGAN
+realcugan-ncnn -i photos/ -o photos_enhanced/ -s 4 -e png
 
 # 简单图标用 Resize（最快）
 resize-ncnn -i icons/ -o icons_2x/ -s 2 -m bicubic
@@ -744,8 +727,8 @@ resize-ncnn -i icons/ -o icons_2x/ -s 2 -m bicubic
 # 第一遍: Anime4K 2倍（利用其优秀的滤镜系统）
 anime4k -i original.png -o pass1.png -z 2 -w -H -L 2 -b -r 48 -a -e 80
 
-# 第二遍: Waifu2x 再2倍（达到4倍总放大）
-waifu2x-ncnn -i pass1.png -o final.png -s 2 -n -1 -f png
+# 第二遍: RealCUGAN 再2倍（达到4倍总放大）
+realcugan-ncnn -i pass1.png -o final.png -s 2 -n -1 -f png
 ```
 
 ---
@@ -790,11 +773,11 @@ waifu2x-ncnn -i pass1.png -o final.png -s 2 -n -1 -f png
 
 - **文档版本**：v1.0
 - **创建日期**：2026-04-24
-- **适用范围**：Anime4KCPP CLI 及其与项目中其他6个程序的对比
+- **适用范围**：Anime4KCPP CLI 及其与项目中其他3个程序（RealCUGAN、MNN-SR、Resize）的对比
 - **数据来源**：源代码分析（[Anime4K/main.cpp](Anime4k/src/main/jni/CLI/src/main.cpp)）
 
 ---
 
 > 💡 **提示**：本文档专注于**参数级别的技术对比**。关于各程序的内部实现细节、算法原理、性能基准测试等内容，请参阅[参数与输出规则详解.md](./参数与输出规则详解.md)。
 >
-> 🎯 **核心结论**：Anime4K是一个**功能全面且独特**的工具，特别是在**视频处理、滤镜系统、GPU后端灵活性**方面具有不可替代的优势。但对于**纯静态图片批处理**场景，其他程序在某些特定领域（如多GPU、断点续传、JPEG优化）仍有其存在价值。
+> 🎯 **核心结论**：Anime4K是一个**功能全面且独特**的工具，特别是在**视频处理、滤镜系统、GPU后端灵活性**方面具有不可替代的优势。但对于**纯静态图片批处理**场景，其他程序在某些特定领域（如多GPU、断点续传、去噪控制）仍有其存在价值。
