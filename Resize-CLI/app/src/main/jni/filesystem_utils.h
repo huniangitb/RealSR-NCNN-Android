@@ -1,3 +1,20 @@
+// ===========================================================================
+// ⚠️ 副本 —— 不要只在这里改行为。
+//
+// 本文件 = RealSR-NCNN-Android-CLI/common/filesystem_utils.h(公共头)的副本。
+// Resize-CLI 是一个独立老工程(自带 stb/webp/win32dirent), 刻意保留自己的一份头文件,
+// 但行为必须与公共头一致 —— 两份曾经分叉过(少了 <cstring>、少了 __APPLE__ 分支、
+// get_file_extension 仍是按整串 rfind('.') 的旧实现)。
+//
+// 同步时公共头的 md5: 82dccfdfb05446e3c6da64b4b8bf39ee   (同步日期 2026-10-22)
+// 漂移检查:  md5sum RealSR-NCNN-Android-CLI/common/filesystem_utils.h
+//            与上面的值不同 = 公共头已改, 需要重新同步本副本:
+//              { cat <本注释块> ; cat RealSR-NCNN-Android-CLI/common/filesystem_utils.h; } \
+//                > Resize-CLI/app/src/main/jni/filesystem_utils.h
+// ===========================================================================
+// ⚠️ 本文件是 CLI 的公共头(RealSR/RealCUGAN/SRMD/Waifu2x/Resize/MNN-SR 共用)。
+// Resize-CLI/app/src/main/jni/filesystem_utils.h 是它的**副本**(那个独立老工程刻意自带一份),
+// 改这里的任何行为都必须同步过去; 副本顶部记录了同步时本文件的 md5, 可据此判断是否漂移。
 #ifndef FILESYSTEM_UTILS_H
 #define FILESYSTEM_UTILS_H
 
@@ -5,6 +22,7 @@
 #include <vector>
 #include <string>
 #include <algorithm>
+#include <cstring>   // strrchr(get_executable_directory 用) —— 本头必须自洽, 不能靠调用方先包含
 
 #if _WIN32
 #include <windows.h>
@@ -15,6 +33,10 @@
 #include <unistd.h>
 #include <dirent.h>
 #endif // _WIN32
+
+#if __APPLE__
+#include <mach-o/dyld.h>
+#endif
 
 #if _WIN32
 typedef std::wstring path_t;
@@ -92,9 +114,22 @@ static int list_directory(const path_t& dirpath, std::vector<path_t>& imagepaths
 }
 #endif // _WIN32
 
+// 只在**最后一个路径分隔符之后**找 '.': 否则 "dir.v2/out" 会把目录名里的点当扩展名
+// (旧实现 rfind('.') 扫整串, get_file_extension 返回 "v2/out", 于是无扩展名的输出路径
+//  被误判成"有扩展名", 既不补默认扩展名也过不了 is_supported_encode_format)。
+static size_t last_dot_in_basename(const path_t& path)
+{
+    size_t sep = path.find_last_of(PATHSTR("/\\"));
+    size_t start = (sep == path_t::npos) ? 0 : sep + 1;
+    size_t dot = path.rfind(PATHSTR('.'));
+    if (dot == path_t::npos || dot < start)
+        return path_t::npos;
+    return dot;
+}
+
 static path_t get_file_name_without_extension(const path_t& path)
 {
-    size_t dot = path.rfind(PATHSTR('.'));
+    size_t dot = last_dot_in_basename(path);
     if (dot == path_t::npos)
         return path;
 
@@ -103,11 +138,18 @@ static path_t get_file_name_without_extension(const path_t& path)
 
 static path_t get_file_extension(const path_t& path)
 {
-    size_t dot = path.rfind(PATHSTR('.'));
+    size_t dot = last_dot_in_basename(path);
     if (dot == path_t::npos)
         return path_t();
 
     return path.substr(dot + 1);
+}
+
+static path_t get_lowcase_extension(const path_t& path)
+{
+    path_t ext = get_file_extension(path);
+    std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+    return ext;
 }
 
 #if _WIN32
@@ -121,18 +163,38 @@ static path_t get_executable_directory()
 
     return path_t(filepath);
 }
-#else // _WIN32
+#elif __APPLE__
 static path_t get_executable_directory()
 {
     char filepath[256];
-    readlink("/proc/self/exe", filepath, 256);
+    uint32_t size = sizeof(filepath);
+    _NSGetExecutablePath(filepath, &size);
 
     char* slash = strrchr(filepath, '/');
-    slash[1] = '\0';
+    if (slash) {
+        slash[1] = '\0';
+    }
 
     return path_t(filepath);
 }
-#endif // _WIN32
+#else // Linux
+static path_t get_executable_directory()
+{
+    char filepath[256];
+    ssize_t ret = readlink("/proc/self/exe", filepath, sizeof(filepath)-1);
+    if (ret == -1) {
+        return ".";
+    }
+    filepath[ret] = '\0';
+
+    char* last_slash = strrchr(filepath, '/');
+    if (last_slash) {
+        last_slash[1] = '\0';
+    }
+
+    return path_t(filepath);
+}
+#endif
 
 static bool filepath_is_readable(const path_t& path)
 {

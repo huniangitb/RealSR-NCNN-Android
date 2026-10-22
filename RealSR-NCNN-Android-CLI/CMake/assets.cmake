@@ -65,6 +65,23 @@ else()
     )
 endif()
 
+# Android: 顺手把"随包运行库"对齐到本次构建实际链接的那份(见 sync-runtime-libs.cmake 的注释)。
+# 之前 assets 里的 libncnn.so 与二进制链接的 libncnn.so 不是同一个文件, 靠符号恰好覆盖才没出事。
+if(CMAKE_SYSTEM_NAME STREQUAL "Android")
+    set(_sync_args -DASSETS_DIR=${ASSETS_DIR})
+    if(NCNN_LIB)
+        list(APPEND _sync_args -DNCNN_LIB_SRC=${NCNN_LIB})
+    endif()
+    if(MNN_CXX_SHARED)
+        list(APPEND _sync_args -DLIBCXX_SRC=${MNN_CXX_SHARED})
+    endif()
+    add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} ${_sync_args}
+                -P ${CMAKE_CURRENT_LIST_DIR}/sync-runtime-libs.cmake
+        COMMENT "sync runtime libs (libncnn.so / libc++_shared.so) into assets"
+    )
+endif()
+
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Android")
     # 获取 Android 构建根目录
