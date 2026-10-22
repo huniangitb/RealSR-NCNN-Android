@@ -587,6 +587,23 @@
 - CI 的 `NCNN_URL` 已从 `ncnn-20250503` 更新到 `ncnn-20260526`(与 3rdparty 一致)。
 - 仍未覆盖:全屏对比层的"缓慢 pinch 缩放"路径(adb 注入不了双指,只能用双击验)。
 
+### 死代码清理(2026-10-22)
+- **删除 `Resize-CLI/`**:它是 `RealSR-NCNN-Android-CLI/Resize` 的旧 demo 副本,长期无法构建
+  (cmake_minimum 3.4.1 被 CMake 4.x 拒、缺 `app/src/main/jni/libwebp` 子模块、
+  `main.cpp` 的 `stbi_write_jpg()` 传了 7 个参数而 API 是 6 个);功能已由 Resize 模块覆盖。
+- **删除 `RealSR-NCNN-Android-CLI/Waifu2x` 模块 + `waifu2x-ncnn` 资产**:GUI 从未接入它
+  (无预设命令、无"隐藏程序"项、`buildExtraCommands` 也不会生成),5.3MB 二进制白躺在 assets 里。
+  waifu2x 模型仍可通过 MNN-SR 的 `.mnn` 使用(应用内文案本来就这么写)。
+  连带删除 `settings.gradle` 条目、`assets/scripts/build-waifu2x.sh`、`test-waifu2x.bat`、
+  `test-all.{bat,sh}` 的 waifu2x 分支;README 的"7 个模块"与 assets 树同步更新。
+  **保留** RealSR / SRMD 模块:它们仍出现在"隐藏程序"里,且用户可在"添加命令"里手写调用。
+- GUI 死代码:15 条无引用字符串(旧线程设置、旧菜单项,以及上一批删掉的"输入命令"框残留)、
+  `name3`/`previewHeight` 两个只写不读的字段、`CommandListManager.genCmdFromModel()`(ncnn 模型
+  扫描遗留)、`CommandBuilder.buildArray()`、`Theme.kt` 的 `isInDarkTheme/KeyColors/keyColorFor`、
+  未引用的 drawable。**`command_warn` 没删**:"添加命令"框确实是原样交给 sh 执行的,现在把这条
+  风险提示显示在该输入框下方。
+- 结果:release APK 258MB → 256MB;单测 20/20;真机 share→run 仍 exit 0。
+
 ### 设备与工具
 - 真机 adb(USB):`64a4bad0`(OPD2404,骁龙 8 Gen3,横屏 3000×2120);测试环境 `/data/local/tmp/mnnsr_test/`(mnnsr-diag=已验收二进制、mnnsr-v4=v4 验证二进制、模型、测试图)。旧记录 192.168.6.106:46115 已不适用。
 - 本地构建:CLI 交叉编译(NDK 29)`cmake -G "Unix Makefiles" -DCMAKE_TOOLCHAIN_FILE=<ndk>/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DCMAKE_BUILD_TYPE=Release -S RealSR-NCNN-Android-CLI/MNN-SR/src/main/jni -B .dl-tmp/mnnsr-build-mainline && make -j4`(产物 mnnsr-ncnn;POST_BUILD 自动把 mnnsr-ncnn + libMNN*.so 拷进 GUI assets,无需手动);MNN 运行时重建见 `MNN-SR/mnn/build-mnn-android.sh`;GUI `./gradlew :app:assembleRelease`;单元测试 `./gradlew :app:testDebugUnitTest`。GUI 资源目录 `app/src/main/assets/` 仍为 gitignore。
