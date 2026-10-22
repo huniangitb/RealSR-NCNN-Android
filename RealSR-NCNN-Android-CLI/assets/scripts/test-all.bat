@@ -82,16 +82,6 @@ if /i "%1"=="realcugan-ncnn.exe" (
     shift
     goto parse_args
 )
-if /i "%1"=="realsr-ncnn.exe" (
-    set "target_program=%~1"
-    shift
-    goto parse_args
-)
-if /i "%1"=="srmd-ncnn.exe" (
-    set "target_program=%~1"
-    shift
-    goto parse_args
-)
 if /i "%1"=="mnnsr-ncnn.exe" (
     set "target_program=%~1"
     shift
@@ -107,8 +97,6 @@ if "%target_program%"=="" goto test_all
 REM Program name already validated in parse_args, now jump to appropriate section
 if /i "%target_program%"=="resize-ncnn.exe" goto test_resize_only
 if /i "%target_program%"=="realcugan-ncnn.exe" goto test_realcugan_only
-if /i "%target_program%"=="realsr-ncnn.exe" goto test_realsr_only
-if /i "%target_program%"=="srmd-ncnn.exe" goto test_srmd_only
 if /i "%target_program%"=="mnnsr-ncnn.exe" goto test_mnnsr_only
 
 echo Program not found: %target_program%
@@ -120,8 +108,6 @@ echo Testing all programs...
 echo.
 call :block_resize
 call :block_realcugan
-call :block_realsr_ncnn
-call :block_srmd
 call :block_mnnsr
 goto summary
 
@@ -135,18 +121,6 @@ goto summary
 echo Testing single program: realcugan-ncnn.exe
 echo.
 call :block_realcugan
-goto summary
-
-:test_realsr_only
-echo Testing single program: realsr-ncnn.exe
-echo.
-call :block_realsr_ncnn
-goto summary
-
-:test_srmd_only
-echo Testing single program: srmd-ncnn.exe
-echo.
-call :block_srmd
 goto summary
 
 :test_mnnsr_only
@@ -284,32 +258,6 @@ call :run_test "%prog_name%" "-m models-se -s 2 -n -1" 2
 call :run_test "%prog_name%" "-m models-se -s 2 -n 0" 3
 call :run_test "%prog_name%" "-m models-pro -s 2 -n -1" 4
 call :run_test "%prog_name%" "-m models-pro -s 2 -n 0" 5
-echo.
-exit /b
-
-:block_realsr_ncnn
-set "prog_name=realsr-ncnn.exe"
-if not exist "%WIN_X64_DIR%\%prog_name%" (
-    echo Program %prog_name% does not exist, skipping.
-    exit /b
-)
-echo Testing program: %prog_name%
-call :run_test "%prog_name%" "-m models-Real-ESRGAN-anime" 1
-call :run_test "%prog_name%" "-m models-Real-ESRGANv3-general -s 4" 2
-call :run_test "%prog_name%" "-m models-Real-ESRGANv3-anime -s 3" 3
-echo.
-exit /b
-
-:block_srmd
-set "prog_name=srmd-ncnn.exe"
-if not exist "%WIN_X64_DIR%\%prog_name%" (
-    echo Program %prog_name% does not exist, skipping.
-    exit /b
-)
-echo Testing program: %prog_name%
-call :run_test "%prog_name%" "-s 2" 1
-call :run_test "%prog_name%" "-s 3" 2
-call :run_test "%prog_name%" "-s 4" 3
 echo.
 exit /b
 

@@ -1,6 +1,5 @@
-// ⚠️ 本文件是 CLI 的公共头(RealSR/RealCUGAN/SRMD/Waifu2x/Resize/MNN-SR 共用)。
-// Resize-CLI/app/src/main/jni/filesystem_utils.h 是它的**副本**(那个独立老工程刻意自带一份),
-// 改这里的任何行为都必须同步过去; 副本顶部记录了同步时本文件的 md5, 可据此判断是否漂移。
+// ⚠️ 本文件是 CLI 的公共头(RealCUGAN/Resize/Anime4k/MNN-SR 共用)。
+// (旧注释提到的 Resize-CLI/ 副本随该老工程于 2026-10-22 一并删除, 不再需要同步。)
 #ifndef FILESYSTEM_UTILS_H
 #define FILESYSTEM_UTILS_H
 

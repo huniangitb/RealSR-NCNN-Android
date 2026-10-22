@@ -23,18 +23,14 @@ import java.util.Set;
  */
 public class CommandListManager {
 
-    public static final String PROGRAM_REALSR = "realsr";
-    public static final String PROGRAM_SRMD = "srmd";
+    // RealSR / SRMD 后端已移除(2026-10-22): GUI 的 COMMAND_0 里从来没有它们的预设命令,
+    // assets 也没有 models-RealSR / models-SRMD 模型目录, 自定义模型目录扫描只认 .mnn 并只生成
+    // mnnsr 命令 —— 两个二进制在应用内完全不可达, 故连同程序键/隐藏开关一并删除。
     public static final String PROGRAM_REALCUGAN = "realcugan";
     public static final String PROGRAM_MNNSR = "mnnsr";
     public static final String PROGRAM_RESIZE = "resize";
     public static final String PROGRAM_MAGICK = "magick";
     public static final String PROGRAM_ANIME4K = "anime4k";
-
-    public static final String[] ALL_PROGRAMS = {
-            PROGRAM_REALSR, PROGRAM_SRMD, PROGRAM_REALCUGAN,
-            PROGRAM_MNNSR, PROGRAM_RESIZE, PROGRAM_MAGICK, PROGRAM_ANIME4K
-    };
 
     public static final String[] COMMAND_0 = new String[] {
             "./mnnsr-ncnn -i input.png -o output.png  -m models-Real-ESRGAN-anime/x4.mnn -s 4 -P 10",
@@ -411,7 +407,7 @@ public class CommandListManager {
                     String name = folder.getName();
                     if (folder.isDirectory()) {
                         // 全 MNN: 目录内扫描 .mnn 模型(ncnn 模型不再支持, 用户自定义
-                        // SRMD 等目录放 .mnn 即可自动生成 mnnsr 命令)
+                        // 模型目录放 .mnn 即可自动生成 mnnsr 命令)
                         File[] files = folder.listFiles();
                         if (files != null && files.length > 0) {
                             Arrays.sort(files, Comparator.comparing(File::getName));
@@ -506,8 +502,6 @@ public class CommandListManager {
     public static String getProgramType(String command) {
         if (command == null || command.isEmpty()) return "";
         String cmd = command.trim().toLowerCase();
-        if (cmd.startsWith("./realsr-ncnn")) return PROGRAM_REALSR;
-        if (cmd.startsWith("./srmd-ncnn")) return PROGRAM_SRMD;
         if (cmd.startsWith("./realcugan-ncnn")) return PROGRAM_REALCUGAN;
         if (cmd.startsWith("./mnnsr-ncnn")) return PROGRAM_MNNSR;
         if (cmd.startsWith("./resize-ncnn")) return PROGRAM_RESIZE;

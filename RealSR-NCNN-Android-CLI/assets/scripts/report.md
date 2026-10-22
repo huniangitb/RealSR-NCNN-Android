@@ -12,16 +12,16 @@ assets/scripts/
 ├── report_viewer.html              # 查看器模板
 ├── report_viewer2.html             # 增强版查看器（支持漂移放大效果）
 ├── drift-zoom-demo.html            # drift 放大效果演示
-├── test-all.bat                    # 测试所有模型的批处理文件
-├── test-all-new.bat                # 测试所有模型的批处理文件（新版）
-├── test-realsr.bat                 # 测试 RealSR 模型的批处理文件
+├── build-anime4k.sh                # 构建 Anime4k
+├── build-mnnsr.sh                  # 构建 mnnsr-ncnn
+├── build-realcugan.sh              # 构建 realcugan-ncnn
+├── build-resize.sh                 # 构建 resize-ncnn
+├── test-all.bat / test-all.sh      # 测试所有程序的脚本(Windows / Linux)
 ├── test-realcugan.bat              # 测试 RealCUGAN 模型的批处理文件
-├── test-srmd.bat                   # 测试 SRMD 模型的批处理文件
-├── test-waifu2x.bat                # 测试 Waifu2x 模型的批处理文件
 ├── test-mnnsr.bat                  # 测试 MNNSR 模型的批处理文件
 ├── test-resize.bat                 # 测试调整大小的批处理文件
+├── evaluation_metrics.md           # 评估指标说明
 ├── test-windows.md                 # Windows 测试说明
-└── waifu2xreference.cpp            # Waifu2x 参考代码
 ```
 
 ## 使用方法
@@ -58,10 +58,7 @@ cd assets/scripts
 ./test-all.bat
 
 # 测试特定模型
-./test-realsr.bat
 ./test-realcugan.bat
-./test-srmd.bat
-./test-waifu2x.bat
 ./test-mnnsr.bat
 ./test-resize.bat
 ```
@@ -96,10 +93,7 @@ cd assets/scripts
 ### 测试批处理文件
 
 - **test-all.bat**：测试所有模型
-- **test-realsr.bat**：测试 RealSR 模型
 - **test-realcugan.bat**：测试 RealCUGAN 模型
-- **test-srmd.bat**：测试 SRMD 模型
-- **test-waifu2x.bat**：测试 Waifu2x 模型
 - **test-mnnsr.bat**：测试 MNNSR 模型
 - **test-resize.bat**：测试调整大小
 

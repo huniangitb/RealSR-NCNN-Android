@@ -6,7 +6,7 @@
 
 ## 功能特性
 
-- **自动测试所有程序**：支持测试 resize-ncnn、realcugan-ncnn、realsr-ncnn、srmd-ncnn、waifu2x-ncnn、mnnsr-ncnn 等
+- **自动测试所有程序**：支持测试 resize-ncnn、realcugan-ncnn、mnnsr-ncnn
 - **彩色输出显示**：使用 emoji 符号（✅/❌）和彩色文本标识测试结果
 - **智能文件名生成**：输出文件名包含模型名称、缩放倍数（x2/x4等）和降噪等级（n0/n2等）
 - **单程序测试模式**：可以单独测试指定程序
@@ -29,9 +29,6 @@ test-all.bat <程序名>
 支持的程序名：
 - `resize-ncnn.exe`
 - `realcugan-ncnn.exe`
-- `realsr-ncnn.exe`
-- `srmd-ncnn.exe`
-- `waifu2x-ncnn.exe`
 - `mnnsr-ncnn.exe`
 
 ### 显示帮助
@@ -77,9 +74,6 @@ RealSR-NCNN-Android-CLI/
 ├── Win-x64/            # 程序目录
 │   ├── resize-ncnn.exe
 │   ├── realcugan-ncnn.exe
-│   ├── realsr-ncnn.exe
-│   ├── srmd-ncnn.exe
-│   ├── waifu2x-ncnn.exe
 │   └── mnnsr-ncnn.exe
 ```
 
@@ -108,33 +102,6 @@ RealSR-NCNN-Android-CLI/
 | 3 | `-m models-se -s 2 -n 0` | SE模型，放大2倍，无降噪 |
 | 4 | `-m models-pro -s 2 -n -1` | Pro模型，放大2倍，保守降噪 |
 | 5 | `-m models-pro -s 2 -n 0` | Pro模型，放大2倍，无降噪 |
-
-### realsr-ncnn.exe
-
-| 参数组 | 参数 | 说明 |
-|--------|------|------|
-| 1 | `-m models-Real-ESRGAN-anime` | Real-ESRGAN动漫模型 |
-| 2 | `-m models-Real-ESRGANv3-general -s 4` | Real-ESRGANv3通用模型，放大4倍 |
-| 3 | `-m models-Real-ESRGANv3-anime -s 3` | Real-ESRGANv3动漫模型，放大3倍 |
-
-### srmd-ncnn.exe
-
-| 参数组 | 参数 | 说明 |
-|--------|------|------|
-| 1 | `-s 2` | 放大2倍 |
-| 2 | `-s 3` | 放大3倍 |
-| 3 | `-s 4` | 放大4倍 |
-
-### waifu2x-ncnn.exe
-
-| 参数组 | 参数 | 说明 |
-|--------|------|------|
-| 1 | `-m models-cunet -n 0` | CUNet模型，无降噪 |
-| 2 | `-m models-cunet -n 2` | CUNet模型，降噪等级2 |
-| 3 | `-m models-upconv_7_anime_style_art_rgb -n 0` | Upconv7动漫模型，无降噪 |
-| 4 | `-m models-upconv_7_anime_style_art_rgb -n 2` | Upconv7动漫模型，降噪等级2 |
-| 5 | `-m models-upconv_7_photo -n 0` | Upconv7照片模型，无降噪 |
-| 6 | `-m models-upconv_7_photo -n 2` | Upconv7照片模型，降噪等级2 |
 
 ### mnnsr-ncnn.exe
 

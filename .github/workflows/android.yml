@@ -60,7 +60,7 @@ jobs:
       run: |
         set -u
         A=RealSR-NCNN-Android-GUI/app/src/main/assets/realsr
-        required="mnnsr-ncnn libMNN.so libMNN_CL.so libMNN_Vulkan.so libc++_shared.so realsr-ncnn srmd-ncnn realcugan-ncnn resize-ncnn magick"
+        required="mnnsr-ncnn libMNN.so libMNN_CL.so libMNN_Vulkan.so libc++_shared.so realcugan-ncnn resize-ncnn magick"
         missing=0
         for f in $required; do
           if [ ! -f "$A/$f" ]; then

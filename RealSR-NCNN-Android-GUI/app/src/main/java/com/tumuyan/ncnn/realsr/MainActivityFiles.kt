@@ -554,7 +554,7 @@ internal fun MainActivity.saveInputImage(inputStream: InputStream, path: String)
 /** 选中图片后立即估算预计内存消耗(仅 MNN 显示: 模型文件 + 输入 + 输出 + 混合缓冲 + 推理峰值) */
 private fun MainActivity.estimateMemorySuffix(file: File): String {
     try {
-        // 仅 mnnsr 命令显示内存估算, 其他程序(realsr 等)不显示
+        // 仅 mnnsr 命令显示内存估算, 其他程序(realcugan / resize / Anime4k 等)不显示
         val cur = command?.getOrNull(selectCommand) ?: return ""
         if (!cur.trim().startsWith("./mnnsr-ncnn")) return ""
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }

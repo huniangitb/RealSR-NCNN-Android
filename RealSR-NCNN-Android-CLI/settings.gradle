@@ -30,10 +30,12 @@ if (sdkDir) {
 }
 
 include ':RealCUGAN'
-include ':RealSR'
 include ':Resize'
-include ':SRMD'
 // Waifu2x 模块已移除(2026-10-22): GUI 从未接入它(无预设命令、无"隐藏程序"项),
 // 且 waifu2x 模型可通过 MNN-SR 的 .mnn 形式使用。CLI 侧如需 waifu2x 请用 git 历史。
+// RealSR / SRMD 模块已移除(2026-10-22): GUI 的 COMMAND_0 里没有它们的预设命令,
+// assets 也没有 models-RealSR / models-SRMD 模型目录, 自定义模型目录扫描只认 .mnn 并只
+// 生成 mnnsr 命令 —— 两个二进制在应用内不可达(5.37MB+5.43MB,解压后白占 10.8MB)。需要时请用 git 历史,
+// 或把对应模型转成 .mnn 交给 MNN-SR。
 include ':Anime4k'
 include ':MNN-SR'

@@ -40,7 +40,7 @@ for arg in "$@"; do
             echo "  -h, --help   Show this help message"
             echo ""
             echo "Programs:"
-            echo "  resize-ncnn  realcugan-ncnn  realsr-ncnn  srmd-ncnn  mnnsr-ncnn"
+            echo "  resize-ncnn  realcugan-ncnn  mnnsr-ncnn"
             echo ""
             echo "Examples:"
             echo "  test-all.sh                     Test all programs"
@@ -51,7 +51,7 @@ for arg in "$@"; do
         --no-html)
             generate_html=0
             ;;
-        resize-ncnn|realcugan-ncnn|realsr-ncnn|srmd-ncnn|mnnsr-ncnn)
+        resize-ncnn|realcugan-ncnn|mnnsr-ncnn)
             target_program="$arg"
             ;;
     esac
@@ -202,32 +202,6 @@ block_realcugan() {
     echo ""
 }
 
-block_realsr() {
-    local prog="realsr-ncnn"
-    if [[ ! -x "$BIN_DIR/$prog" ]]; then
-        echo "Program $prog does not exist, skipping."
-        return
-    fi
-    echo "Testing program: $prog"
-    run_test "$prog" "-m models-Real-ESRGAN-anime" 1
-    run_test "$prog" "-m models-Real-ESRGANv3-general -s 4" 2
-    run_test "$prog" "-m models-Real-ESRGANv3-anime -s 3" 3
-    echo ""
-}
-
-block_srmd() {
-    local prog="srmd-ncnn"
-    if [[ ! -x "$BIN_DIR/$prog" ]]; then
-        echo "Program $prog does not exist, skipping."
-        return
-    fi
-    echo "Testing program: $prog"
-    run_test "$prog" "-s 2" 1
-    run_test "$prog" "-s 3" 2
-    run_test "$prog" "-s 4" 3
-    echo ""
-}
-
 block_mnnsr() {
     local prog="mnnsr-ncnn"
     if [[ ! -x "$BIN_DIR/$prog" ]]; then
@@ -247,8 +221,6 @@ if [[ -z "$target_program" ]]; then
     echo ""
     block_resize
     block_realcugan
-    block_realsr
-    block_srmd
     block_mnnsr
 else
     echo "Testing single program: $target_program"
@@ -256,8 +228,6 @@ else
     case "$target_program" in
         resize-ncnn)    block_resize ;;
         realcugan-ncnn) block_realcugan ;;
-        realsr-ncnn)    block_realsr ;;
-        srmd-ncnn)      block_srmd ;;
         mnnsr-ncnn)     block_mnnsr ;;
         *)
             echo "Program not found: $target_program"

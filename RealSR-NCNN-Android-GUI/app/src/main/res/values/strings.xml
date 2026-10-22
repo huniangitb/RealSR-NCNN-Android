@@ -238,8 +238,6 @@ https://upscale.wiki/wiki/Model_Database There are many models here. Download th
     </string-array>
 
     <string name="hide_programs_title">Hide programs in command list</string>
-    <string name="hide_realsr">Hide RealSR/ESRGAN (realsr-ncnn)</string>
-    <string name="hide_srmd">Hide SRMD (srmd-ncnn)</string>
     <string name="hide_realcugan">Hide Real-CUGAN (realcugan-ncnn)</string>
     <string name="hide_mnnsr">Hide MNNSR (mnnsr-ncnn)</string>
     <string name="hide_resize">Hide Classical Interpolation (resize-ncnn)</string>

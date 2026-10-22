@@ -145,7 +145,7 @@ object CommandParams {
         mnnsr: MnnsrOptions?,
     ): String {
         return when {
-            baseCommand.matches("./(realsr|srmd|realcugan|mnnsr)-ncnn.+".toRegex()) -> {
+            baseCommand.matches("./(realcugan|mnnsr)-ncnn.+".toRegex()) -> {
                 if (baseCommand.startsWith("./mnnsr") && mnnsr != null) {
                     buildMnnsrCommand(baseCommand, mnnsr)
                 } else {
@@ -153,7 +153,7 @@ object CommandParams {
                         append(baseCommand)
                         if (tileSize > 0 && !hasFlag(baseCommand, "-t"))
                             append(" -t ").append(tileSize)
-                        if (useCPU && !baseCommand.startsWith("./srmd") && !hasFlag(baseCommand, "-g"))
+                        if (useCPU && !hasFlag(baseCommand, "-g"))
                             append(" -g -1")
                     }
                 }

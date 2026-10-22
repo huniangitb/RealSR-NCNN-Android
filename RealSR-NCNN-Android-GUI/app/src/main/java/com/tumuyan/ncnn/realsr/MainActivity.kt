@@ -612,9 +612,7 @@ class MainActivity : ComponentActivity() {
         var exportDir = false
 
         var finalCmd = cmd
-        if (cmd.startsWith("./realsr-ncnn")
-            || cmd.startsWith("./mnnsr-ncnn")
-            || cmd.startsWith("./srmd-ncnn")
+        if (cmd.startsWith("./mnnsr-ncnn")
             || cmd.startsWith("./realcugan-ncnn")
             || cmd.startsWith("./resize-ncnn")
             || cmd.startsWith("./magick input")
@@ -628,7 +626,7 @@ class MainActivity : ComponentActivity() {
                     val dirFormats = resources.getStringArray(R.array.dir_output_format)
                     if (dirOutputFormat > 0 && dirOutputFormat < dirFormats.size) {
                         if (!finalCmd.contains(" -f ") &&
-                            finalCmd.matches("./(realsr|srmd|realcugan|mnnsr)-ncnn.*".toRegex())
+                            finalCmd.matches("./(realcugan|mnnsr)-ncnn.*".toRegex())
                         ) {
                             finalCmd += " -f " + dirFormats[dirOutputFormat]
                         }
