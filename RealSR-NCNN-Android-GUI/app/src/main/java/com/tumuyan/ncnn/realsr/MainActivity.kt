@@ -889,7 +889,9 @@ class MainActivity : ComponentActivity() {
         )
         internal const val CMD_RESET_CACHE =
             ";rm -f *.cache;rm -f */*.cache;chmod +x *; echo Cache has been reset.;ls"
-        private const val NOTIFY_ID = 1
+        // 必须与 ProcessingService 的前台通知 id 不同(那边是 1): 同 id 会让"处理完成"的
+        // 结果通知直接顶掉前台服务的进行中通知, 用户看不到进度条/无法从通知栏停止。
+        private const val NOTIFY_ID = 2
         private const val CHANNEL_ID_RESULT = "channel_result"
     }
 }

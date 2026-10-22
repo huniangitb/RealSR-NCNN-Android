@@ -53,10 +53,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import java.io.File
 
-/** 设置页默认命令(初始值与"恢复默认"共用一份, 避免两处字符串漂移) */
-private const val DEFAULT_COMMAND =
-"./mnnsr-ncnn -i input.png -o output.png -m models-Real-ESRGANv3-anime/x4.mnn -s 2 -P 10"
-
 /** mnnsr CLI -b 后端离散取值(下拉选择替代手填数字), 顺序按常用度 */
 private val MNN_BACKEND_ITEMS = listOf(
     "OPENCL (3)", "VULKAN (7)", "AUTO (4)", "CPU (0)", "CUDA (2)", "NN (5)", "OPENGL (6)", "USER_0 (8)", "USER_1 (9)",
@@ -91,9 +87,6 @@ internal fun MainActivity.SettingsContent(isWideScreen: Boolean) {
     var maxTileSize by rememberSaveable { mutableStateOf(sp.getInt("maxTileSize", 256).let { ((it + 32) / 64) * 64 }.toString()) }
     var decensor by rememberSaveable { mutableStateOf(sp.getBoolean("decensor", false)) }
     var extraCommand by rememberSaveable { mutableStateOf(sp.getString("extraCommand", "") ?: "") }
-    var defaultCommand by remember {
-        mutableStateOf(sp.getString("defaultCommand", DEFAULT_COMMAND) ?: "")
-    }
     var classicalFilters by remember {
         mutableStateOf(sp.getString("classicalFilters", getString(R.string.default_classical_filters)) ?: "")
     }
@@ -204,18 +197,6 @@ internal fun MainActivity.SettingsContent(isWideScreen: Boolean) {
                             // 同步类级状态与 sp: 切回主页时主页下拉立即反映, 下次启动保持
                             this@SettingsContent.applySelectCommand(it)
                         },
-                    )
-                    TextField(
-                        value = defaultCommand,
-                        onValueChange = { defaultCommand = it },
-                        label = getString(R.string.input_command),
-                        useLabelAsPlaceholder = true,
-                        singleLine = false,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                        keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                     )
                     TextField(
                         value = extraCommand,
@@ -599,7 +580,7 @@ internal fun MainActivity.SettingsContent(isWideScreen: Boolean) {
                     onClick = {
                         if (saveSettings(
                                 sp, SettingsSnapshot(
-                                    selectCommand, tileSize, decensor, defaultCommand, extraCommand,
+                                    selectCommand, tileSize, decensor, extraCommand,
                                     classicalFilters, magickFilters, extraPath, savePath,
                                     keepScreen, prePng, preFrame, autoSave, useCPU,
                                     showFinalCommand, useCustomLabel, format,
@@ -640,7 +621,6 @@ internal fun MainActivity.SettingsContent(isWideScreen: Boolean) {
                         activity.mnnDownscaleInterp = 0
                         // 旧版按模型调优键已不适配全局档位, 直接清空
                         sp.edit().remove("tuneModels").apply()
-                        defaultCommand = DEFAULT_COMMAND
                         classicalFilters = getString(R.string.default_classical_filters)
                         magickFilters = getString(R.string.default_magick_filters)
                         // 恢复默认: 同步持久化 maxTileSize(滑动框只写自身 onValueChangeFinished)
@@ -648,7 +628,7 @@ internal fun MainActivity.SettingsContent(isWideScreen: Boolean) {
                         activity.maxTileSize = 256
                         saveSettings(
                             sp, SettingsSnapshot(
-                                selectCommand, tileSize, decensor, defaultCommand, extraCommand,
+                                selectCommand, tileSize, decensor, extraCommand,
                                 classicalFilters, magickFilters, extraPath, savePath,
                                 keepScreen, prePng, preFrame, autoSave, useCPU,
                                 showFinalCommand, useCustomLabel, format,
@@ -679,7 +659,6 @@ internal data class SettingsSnapshot(
     val selectCommand: Int,
     val tileSize: String,
     val decensor: Boolean,
-    val defaultCommand: String,
     val extraCommand: String,
     val classicalFilters: String,
     val magickFilters: String,
@@ -710,7 +689,6 @@ private fun MainActivity.saveSettings(sp: SharedPreferences, s: SettingsSnapshot
     val tileSizeV = s.tileSize.ifEmpty { "0" }
     editor.putInt("tileSize", tileSizeV.toIntOrNull() ?: 0)
     editor.putBoolean("decensor", s.decensor)
-    editor.putString("defaultCommand", s.defaultCommand)
 
     val extraCommandV = s.extraCommand.trim().replace(Regex("\\s*\n\\s*"), "\n")
     editor.putString("extraCommand", extraCommandV)

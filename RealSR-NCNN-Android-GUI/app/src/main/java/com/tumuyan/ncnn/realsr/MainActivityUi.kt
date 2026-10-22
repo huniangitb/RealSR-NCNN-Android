@@ -261,8 +261,9 @@ private fun MainActivity.FullscreenPreviewOverlay() {
     var dividerX by remember { mutableFloatStateOf(-1f) }
     var previewWidth by remember { mutableIntStateOf(0) }
     var previewHeight by remember { mutableIntStateOf(0) }
-    // 记录底层 view 的缩放/平移, 用于 Canvas 同步绘制处理前图片(同步拖动)
-    var bottomScale by remember { mutableFloatStateOf(1f) }
+    // 记录底层 view 的缩放/平移, 用于 Canvas 同步绘制处理前图片(同步拖动)。
+    // 0 / (0,0) 表示"底层还没报过状态", 绘制时回退到 fit 理论值。
+    var bottomScale by remember { mutableFloatStateOf(0f) }
     var bottomCenter by remember { mutableStateOf(PointF(0f, 0f)) }
     // 底层 view 引用: Canvas 绘制时实时读取 scale/center, 避免依赖回调时序导致错位
     var bottomView by remember { mutableStateOf<SubsamplingScaleImageView?>(null) }
@@ -306,12 +307,12 @@ private fun MainActivity.FullscreenPreviewOverlay() {
                 view.setOnImageEventListener(object : SubsamplingScaleImageView.OnImageEventListener {
                     override fun onReady() {
                         bottomScale = view.getScale()
-                        view.getCenter()?.let { bottomCenter = it }
+                        view.getCenter()?.let { bottomCenter = PointF(it.x, it.y) }
                     }
 
                     override fun onImageLoaded() {
                         bottomScale = view.getScale()
-                        view.getCenter()?.let { bottomCenter = it }
+                        view.getCenter()?.let { bottomCenter = PointF(it.x, it.y) }
                     }
 
                     override fun onPreviewLoadError(e: Exception?) {}
@@ -324,18 +325,22 @@ private fun MainActivity.FullscreenPreviewOverlay() {
                     view.setImage(ImageSource.uri(path))
                 }
                 // 底层缩放/平移变化时同步到状态, 供 Canvas 绘制处理前图片
+                // 注意: 库回调里的 PointF 可能被复用, 必须**拷贝**再存, 否则状态引用不变
+                // (数据类/引用相等) → Compose 认为没变化, 对比层不重绘。
                 view.setOnStateChangedListener(object : SubsamplingScaleImageView.OnStateChangedListener {
                     override fun onScaleChanged(newScale: Float, origin: Int) {
                         bottomScale = newScale
-                        view.getCenter()?.let { bottomCenter = it }
+                        view.getCenter()?.let { bottomCenter = PointF(it.x, it.y) }
                     }
 
                     override fun onCenterChanged(newCenter: PointF, origin: Int) {
                         bottomScale = view.getScale()
-                        bottomCenter = newCenter
+                        bottomCenter = PointF(newCenter.x, newCenter.y)
                     }
                 })
             },
+            // 离开组合(退出全屏)时释放解码器与分块位图, 不等 GC
+            onRelease = { view -> view.recycle() },
             modifier = Modifier.fillMaxSize(),
         )
         if (compareBitmap != null && outW > 0 && outH > 0) {
@@ -351,13 +356,19 @@ private fun MainActivity.FullscreenPreviewOverlay() {
                         }
                     },
             ) {
-                // getScale() 是绝对缩放(源图像素→屏幕像素比率, fit 时即为 fitScale);
-                // 优先实时读取底层 view 的 scale/center; view 未就绪时用 fit 理论值兜底
-                // (scale = fitScale, center = 图片中心), 避免初始阶段对比层绘制错位
-                val liveScale = bottomView?.getScale()?.takeIf { it > 0f }
+                // getScale() 是绝对缩放(源图像素→屏幕像素比率, fit 时即为 fitScale)。
+                // **在这里读 bottomScale / bottomCenter 是绘制依赖的全部意义**: 这两个状态由
+                // onScaleChanged/onCenterChanged 更新, 绘制 lambda 读取它们后, 底层拖动/缩放
+                // 才会让 Compose 主动失效并重绘对比层(此前只写不读, 能否重绘取决于底层 View
+                // 的失效是否恰好传播到 ComposeView —— 属实现细节, 不可依赖)。
+                // 状态尚未上报时依次回退: 底层 view 的实时值 → fit 理论值(避免初始帧错位)。
+                val stateScale = bottomScale
+                val stateCenter = bottomCenter
+                val liveScale = stateScale.takeIf { it > 0f }
+                    ?: bottomView?.getScale()?.takeIf { it > 0f }
                     ?: minOf(size.width / outW, size.height / outH)
-                val liveCenter = bottomView?.getCenter()
-                    ?: PointF(outW / 2f, outH / 2f)
+                val liveCenter = if (stateCenter.x > 0f || stateCenter.y > 0f) stateCenter
+                    else bottomView?.getCenter() ?: PointF(outW / 2f, outH / 2f)
                 // 对比位图已降采样(尺寸 = output * compareRatio), 绘制缩放需除以 compareRatio,
                 // 使显示尺寸与处理后图片完全一致(等比对齐)
                 val scale = liveScale / compareRatio

@@ -206,6 +206,21 @@
         <item>详细 (进度+结果)</item>
         <item>详细 (完成后自动消失)</item>
     </string-array>
+    <!-- 保存格式: 与 values/strings.xml 的 format 数组逐项对应(格式名本身不翻译, 只补上缺失的中文资源) -->
+    <string-array name="format">
+        <item>PNG</item>
+        <item>WebP</item>
+        <item>GIF</item>
+        <item>HEIF</item>
+        <item>JPEG 100%</item>
+        <item>JPEG 98%</item>
+        <item>JPEG 95%</item>
+        <item>JPEG 90%</item>
+        <item>JPEG 85%</item>
+        <item>JPEG 80%</item>
+        <item>JPEG 75%</item>
+        <item>JPEG 60%</item>
+    </string-array>
     <string-array name="dir_output_format">
         <item>原格式</item>
         <item>jpg</item>

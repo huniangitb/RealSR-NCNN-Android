@@ -6,7 +6,6 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.SharedPreferences
 import android.os.Bundle
-import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -43,7 +42,6 @@ import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.SnackbarHost
 import top.yukonga.miuix.kmp.basic.SnackbarHostState
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.basic.TextField
 import top.yukonga.miuix.kmp.basic.TopAppBar
 import top.yukonga.miuix.kmp.icon.MiuixIcons
@@ -145,7 +143,8 @@ class LabelEditorActivity : ComponentActivity() {
                     item {
                         SmallTitle(getString(R.string.label_editor_desc))
                     }
-                    items(items) { item ->
+                    // 备注按模型去重: 用模型名作 key, 编辑时不会因条目顺序变化而复用错行
+                    items(items, key = { it.model }) { item ->
                         Card(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -273,8 +272,4 @@ class LabelEditorActivity : ComponentActivity() {
         }
     }
 
-    private val Int.dp: androidx.compose.ui.unit.Dp
-        get() = androidx.compose.ui.unit.Dp(this.toFloat())
-    private val Float.sp: androidx.compose.ui.unit.TextUnit
-        get() = androidx.compose.ui.unit.TextUnit(this, androidx.compose.ui.unit.TextUnitType.Sp)
 }

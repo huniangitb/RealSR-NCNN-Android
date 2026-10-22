@@ -130,18 +130,15 @@ public class UriUntils {
 
     public static String queryAbsolutePath(final Context context, final Uri uri) {
         final String[] projection = {MediaStore.MediaColumns.DATA};
-        Cursor cursor = null;
-        try {
-            cursor = context.getContentResolver().query(uri, projection, null, null, null);
+        // try-with-resources: 旧实现只在异常分支 close, 成功返回时游标泄漏
+        // (每选一次图泄漏一个 CursorWindow, 多图批处理时尤其明显)
+        try (Cursor cursor = context.getContentResolver().query(uri, projection, null, null, null)) {
             if (cursor != null && cursor.moveToFirst()) {
                 final int index = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATA);
                 return cursor.getString(index);
             }
         } catch (final Exception ex) {
             ex.printStackTrace();
-            if (cursor != null) {
-                cursor.close();
-            }
         }
         return null;
     }

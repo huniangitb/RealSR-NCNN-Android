@@ -410,6 +410,8 @@ internal fun MainActivity.HomeContent(isWideScreen: Boolean) {
                                             view.setImage(ImageSource.uri(path))
                                         }
                                     },
+                                    // 预览项离开组合(换图/隐藏预览)时释放解码器与分块位图, 不等 GC
+                                    onRelease = { view -> view.recycle() },
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .matchParentSize(),
