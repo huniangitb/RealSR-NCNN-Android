@@ -345,8 +345,33 @@ cp 3rdparty/mnn_android/arm64-v8a/libMNN.so.bak-<ts> 3rdparty/mnn_android/arm64-
 - 工作树:`/home/bdy/mnn-port-runtime`(feature/mnnsr-runtime)、`/home/bdy/mnn-hexagon-norm`(feature/hexagon-v75)。
 
 ### 11.5 未做
-- 没有真机 A/B,没有重建/安装 `3rdparty` 与 assets,没有 bump versionCode:本次只动 MNN 侧提交与文档,
-  出包流程仍按第 6 节走。
+- 没有重建/安装 `3rdparty` 与 assets,没有 bump versionCode、没有出新 APK —— 原因见 11.6(无功能变化)。
+  下次有真实功能变化时,出包流程仍按第 6 节走。
+### 11.6 Track C:运行时等价性验证(真机,2026-10-22)
+不做"重建→装 3rdparty→递增 versionCode→出新 APK"的完整出包,因为**本轮没有任何功能变化**;
+改为证明"分支重建的运行时 = 当前随包运行时",避免让已装用户为一个删除死函数的改动重写 ~300MB。
+
+二进制比对(strip 后,去掉 `.note.gnu.build-id`):
+| 库 | 分支重建 | 随包 | 结论 |
+|---|---|---|---|
+| `libMNN.so` | 2,493,696B | 2,493,696B | 代码完全相同 |
+| `libMNN_Vulkan.so` | 785,320B | 785,320B | 代码完全相同 |
+| `libMNN_CL.so` | 2,322,312B | 2,323,128B | 仅少 816B = 删掉的死实例回调 |
+
+真机 A/B(设备 `64a4bad0`;`/data/local/tmp/ab_old` 与 `ab_new` 各自自带 `mnnsr-ncnn`、`libncnn.so`、
+`libc++_shared.so`、一套 `libMNN*.so` 与**各自的模型副本**;每次运行前删 `*.cache.cl`/`*.tuned.cl` 保证冷跑;
+`LD_DEBUG=lookup` 确认各自加载本地库):
+| 用例 | 旧库输出 md5 | 新库输出 md5 | 一致 | 旧耗时 | 新耗时 |
+|---|---|---|---|---|---|
+| GPU `-b 3 -s 4 -P 10 -t 256 -T -u 1` | `6d48b81775e18878a806f9140d99f426` | 同左 | 是 | 36.84s | 36.34s |
+| CPU `-b 0 -s 4 -P 10 -t 128` | `6013dd278d253bf76e461e69fe9bfebf` | 同左 | 是 | 40.31s | 40.44s |
+
+附带一致性:两边 `TUNE_PROGRESS` 均 49 行(1/1026..49/1026)、CPU 均 0 行;显存 GPU 928.66MB / CPU 192.73MB 两边相同;
+日志逐行只差耗时与 ETA;负向对照(把 `libMNN.so` 换成 0 字节)rc=1 且报 `CANNOT LINK EXECUTABLE`。
+
+结论:**本轮不递增 versionCode、不出新 APK、不动 `3rdparty`/assets**。等下次有真正的功能/性能变化再出包。
+
 - Hexagon 侧仍无法本地编译(需要 QNN/HTP SDK),因此 Track B 只做了静态与格式验证。
 - 未 push 任何仓库。
+- 真机只验了 CLI 侧输出等价(见 11.6),没有重装 GUI 走一遍"导入图 → 运行"的端到端流程(assets 未变,风险为零)。
 
