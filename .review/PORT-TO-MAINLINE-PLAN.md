@@ -284,3 +284,69 @@ cp 3rdparty/mnn_android/arm64-v8a/libMNN.so.bak-<ts> 3rdparty/mnn_android/arm64-
 - 不为了"编译过"去改上游 MNN 的公共头语义；
 - 不把 `3rd_party/libyuv/`、`opencv-android-sdk/` 提交进 `~/MNN-master`；
 - 不在未做真机 A/B 的情况下递增 versionCode 发版。
+---
+
+## 11. 执行记录:把私有改动规范成主线上的提交(2026-10-22)
+
+> 本节是本次专项的执行结果。目标从"补丁重新适配"改成"私有改动以 git 分支形式长在主线上,
+> 主线一动只做 rebase"。
+
+### 11.1 结论
+- 运行时补丁不再手工维护:`feature/mnnsr-runtime`(4 提交,基于 master `85c9ba3`,21 文件)是事实来源,
+  `mnnsr-mainline.patch` 由 `git diff master..feature/mnnsr-runtime` 生成,逐字节可复现。
+- Hexagon 分支规范化为 `feature/hexagon-v75`(13 提交,51 文件,+3024/−882):可 bisect、
+  CI `check-format` 通过、无 AGENTS.md 全局对象违规、功能提交里不再有"会执行"的探针。
+  旧的 `hexagon-wip-20261022` 原样保留作对照。
+- 上游 master 今天 == `85c9ba3`,两条分支 rebase 都是 0 落后的空操作;收益是**下次上游移动时
+  动作从"改补丁"变成 `git rebase`**(补丁随分支重新生成)。
+
+### 11.2 Track A:运行时补丁 → 4 个提交
+| 提交 | 内容 |
+|---|---|
+| `ecf14a8` `[Infra:Chore]` | 桌面 Linux 去掉 `-D__STRICT_ANSI__` |
+| `31b1a4c` `[Core:Bugfix]` | `Pad` 负 pad(裁剪)不走 `makeFullRef` |
+| `fd0a4e9` `[Core:Feature]` | 进程级显存 `MEMORY_LIVE/MEMORY_PEAK` + `ProcessMemory.*` + 三个 OpenCL 池注册 |
+| `520fb3a` `[Core:Feature]` | GPU 调优进度回调 `setGpuTuneProgressCallback/Total`(OpenCL + Vulkan) |
+
+规范化时做的小改动(全部无行为变化):两个新文件补标准 MNN 文件头;新增行跑 clang-format(CI 同款);
+删掉 OpenCLRuntime 里从未被调用的实例级 `setTuneProgressCallback`(死代码);Vulkan 里的前置声明并进
+已有 `namespace MNN` 块。
+
+验证(NDK 30.0.16248370 / arm64-v8a Release,由独立验证员执行):
+- 分支构建成功;strip 后 `libMNN.so` 与基线**逐字节相同**(仅 build-id 的 20 字节 SHA1 不同)。
+- `libMNN.so` 导出 6 个补丁 API;CL/Vulkan 的 `_ZNSt6__ndk1*` 未定义符号缺口 = 0。
+- 动态符号集合 delta:0 增 0 删。
+- 补丁打到 `origin/master` 的 `git archive` 上 → 与分支工作树 `diff -r` 为空(8555 文件逐字节一致)。
+
+### 11.3 Track B:Hexagon 13 提交 → `feature/hexagon-v75`
+先做只读审计(报告:`/home/bdy/mnn-audit/hexagon-audit.md`),再按审计结论重放 13 个提交。修的:
+1. **可 bisect**:`8dc98f8` 里 4 段探针写 `g_mmq4_dbg_mle32`(定义在 2 个提交之后的 `72c2b38`)已删除 ——
+   该文件因此与 master 相同,符号不再悬空。
+2. **`72c2b38`**:去掉 `#if 1 // TEMP DIAG` 路由开关(保留生效分支)、删掉无条件的输出 1.0 预填、
+   删掉 `M1_DIAG_ENABLED` 门与其标量扫描/goto。
+3. `839205d` 的 `[DBGPROBE]` 日志、`2f44c0d` 的 `// DIAG(...)` 注释、`ea992e2` 的命名空间级
+   `std::map`(改函数内 static accessor)、`8464e4e` 的 torch<2.1 `float8` 属性崩溃。
+4. **会执行的探针**:`mmq4_probe_init` / `htp_ops_mmq4_probe_init` 两个自测函数(在 decode 首次调用时
+   真的跑一遍 HVX 反量化并比对 256 个期望值)与其调用点、以及 `mle32` 里的 VTCM 缓存一致性检查块已删除;
+   只写 `g_mmq4_dbg` 数组的一次性快照探针保留。两处把"这是修复"写成 `TEMP DIAG` 的注释已改写,
+   "rewritten to…/The previous version fed…" 这类修改史注释已删(AGENTS.md 禁止)。
+5. 全部 13 提交按 clang-format 17(CI 同款)只格式化**改动行**,并对 `origin/master` 迭代到 CI 检查为空。
+   TEMP 标记从 83 行降到 61 行,其中 53 行落在三个"临时诊断"提交里(`4595e42` 1 / `ea992e2` 38 / `700dfd6` 14),
+   剩下 8 行是 `72c2b38` 里只写 `g_mmq4_dbg` 数组的一次性快照探针(审计员确认不改输出)。
+
+明确**没动**的(需要作者拍板,不猜):`f93028f` 无调用者的 `Module::clone` 重载、`a97d215` 无 includer 的
+`hmxint_core.h`、`2f44c0d` 里"输出已知不正确"的 decode 后端那半、`72c2b38` 是否拆成 3 个提交、
+以及散在功能提交里的廉价探针写(纯数组赋值,不改行为)。
+
+### 11.4 安全网与回滚
+- 分支:`backup/pre-normalize-202610221725`(= 旧 hexagon tip)、`backup/pre-normalize-master-202610221725`(= 85c9ba3)、
+  旧补丁副本 `/tmp/mnnsr-mainline.patch.orig`(md5 `200a39d7…`,33115B)。
+- 下游三个文件(`mnnsr-mainline.patch`、`README.md`、`build-mnn-android.sh`)是 git 跟踪的,直接 `git checkout --` 回滚。
+- 工作树:`/home/bdy/mnn-port-runtime`(feature/mnnsr-runtime)、`/home/bdy/mnn-hexagon-norm`(feature/hexagon-v75)。
+
+### 11.5 未做
+- 没有真机 A/B,没有重建/安装 `3rdparty` 与 assets,没有 bump versionCode:本次只动 MNN 侧提交与文档,
+  出包流程仍按第 6 节走。
+- Hexagon 侧仍无法本地编译(需要 QNN/HTP SDK),因此 Track B 只做了静态与格式验证。
+- 未 push 任何仓库。
+
