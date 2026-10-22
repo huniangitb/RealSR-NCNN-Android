@@ -14,6 +14,10 @@
 - **不碰用户的主线克隆**:迁移时 `~/MNN-master` 工作树带有另一项 Hexagon 调试改动(51 文件未提交)、
   且比远程落后 14 个提交,故脚本一律"复制到 `.dl-tmp/mnn-build-src` 再打补丁";`--rev <sha>` 模式
   直接下载该修订的 pristine tarball(本机 git 协议被拦,**HTTPS codeload 可用**)。
+- **源码就在本地,无需下载(2026-10-22 复核)**:`~/MNN-master` 现为 `dbf9ba6`(51 改 + 3 未跟踪 = 另一项
+  Hexagon 调试),`mnnsr-mainline.patch` 对它 **`git apply --check` 通过**;脚本默认源本就是
+  `$HOME/MNN-master`(脏树需 `--allow-dirty`,或先 `git archive` 出干净副本用 `--src`)。
+  因此 `.dl-tmp` 里的 tarball / pristine / 源码副本已删除(仅 `--rev` 模式才会重新下载)。
 - **仍需的 fork 补丁(4 项)**:① `setGpuTuneProgressCallback/Total` 全局调优进度(OpenCL+Vulkan 触发,
   **唯一编译期依赖**);② `SessionInfoCode::MEMORY_LIVE=6/PEAK=7` 进程级显存
   (`source/core/ProcessMemory.*` + OpenCL 各池注册,池活存复用上游 `residentSize()`);
