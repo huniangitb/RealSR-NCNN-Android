@@ -294,7 +294,7 @@ cp 3rdparty/mnn_android/arm64-v8a/libMNN.so.bak-<ts> 3rdparty/mnn_android/arm64-
 ### 11.1 结论
 - 运行时补丁不再手工维护:`feature/mnnsr-runtime`(4 提交,基于 master `85c9ba3`,21 文件)是事实来源,
   `mnnsr-mainline.patch` 由 `git diff master..feature/mnnsr-runtime` 生成,逐字节可复现。
-- Hexagon 分支规范化为 `feature/hexagon-v75`(13 提交,51 文件,+3024/−882):可 bisect、
+- Hexagon 分支规范化为 `feature/hexagon-v75`(15 提交,51 文件,+3021/−882):可 bisect、
   CI `check-format` 通过、无 AGENTS.md 全局对象违规、功能提交里不再有"会执行"的探针。
   旧的 `hexagon-wip-20261022` 原样保留作对照。
 - 上游 master 今天 == `85c9ba3`,两条分支 rebase 都是 0 落后的空操作;收益是**下次上游移动时
@@ -318,7 +318,7 @@ cp 3rdparty/mnn_android/arm64-v8a/libMNN.so.bak-<ts> 3rdparty/mnn_android/arm64-
 - 动态符号集合 delta:0 增 0 删。
 - 补丁打到 `origin/master` 的 `git archive` 上 → 与分支工作树 `diff -r` 为空(8555 文件逐字节一致)。
 
-### 11.3 Track B:Hexagon 13 提交 → `feature/hexagon-v75`
+### 11.3 Track B:Hexagon 13 提交 → `feature/hexagon-v75`(拆分后 15 提交)
 先做只读审计(报告:`/home/bdy/mnn-audit/hexagon-audit.md`),再按审计结论重放 13 个提交。修的:
 1. **可 bisect**:`8dc98f8` 里 4 段探针写 `g_mmq4_dbg_mle32`(定义在 2 个提交之后的 `72c2b38`)已删除 ——
    该文件因此与 master 相同,符号不再悬空。
@@ -330,13 +330,17 @@ cp 3rdparty/mnn_android/arm64-v8a/libMNN.so.bak-<ts> 3rdparty/mnn_android/arm64-
    真的跑一遍 HVX 反量化并比对 256 个期望值)与其调用点、以及 `mle32` 里的 VTCM 缓存一致性检查块已删除;
    只写 `g_mmq4_dbg` 数组的一次性快照探针保留。两处把"这是修复"写成 `TEMP DIAG` 的注释已改写,
    "rewritten to…/The previous version fed…" 这类修改史注释已删(AGENTS.md 禁止)。
-5. 全部 13 提交按 clang-format 17(CI 同款)只格式化**改动行**,并对 `origin/master` 迭代到 CI 检查为空。
-   TEMP 标记从 83 行降到 61 行,其中 53 行落在三个"临时诊断"提交里(`4595e42` 1 / `ea992e2` 38 / `700dfd6` 14),
-   剩下 8 行是 `72c2b38` 里只写 `g_mmq4_dbg` 数组的一次性快照探针(审计员确认不改输出)。
+5. **拆分**:原先 `72c2b38` 一个提交里混了三件事(反量化修复 / 新 kernel 与路由 / 约 180 行诊断),
+   按审计的 rebase 风险建议拆成三个 —— `e310856` 反量化 + v75 decode GEMV、`4f4783a` m1-rows 预填路由、
+   `579c092` 探针数组与快照。拆分只搬代码位置,不改语义:三个提交的并集与拆分前逐 token 相同
+   (除下面第 6 条的三处注释改写),最终树除注释外与拆分前一致。
+6. 全部提交按 clang-format 17(CI 同款)只格式化**改动行**,并对 `origin/master` 迭代到 CI 检查为空。
+   TEMP 标记从 83 行降到 **40 行**,且**全部落在四个诊断提交里**(1cb108f 1 / 579c092 5 / 5922615 20 / 6da13c3 14),
+   功能提交为 0 —— 即"临时诊断"可以按提交整块 revert。
 
-明确**没动**的(需要作者拍板,不猜):`f93028f` 无调用者的 `Module::clone` 重载、`a97d215` 无 includer 的
-`hmxint_core.h`、`2f44c0d` 里"输出已知不正确"的 decode 后端那半、`72c2b38` 是否拆成 3 个提交、
-以及散在功能提交里的廉价探针写(纯数组赋值,不改行为)。
+明确**没动**的(需要作者拍板,不猜):`c05ea16` 无调用者的 `Module::clone` 重载、`556fb8c` 无 includer 的
+`hmxint_core.h`、`fbc4784` 里"输出已知不正确"的 decode 后端那半、`17e448c` 的 `[Hexagon:Bugfix]` 类型标签
+(实际新增了一组 helper,更像 `Refact`)。
 
 ### 11.4 安全网与回滚
 - 分支:`backup/pre-normalize-202610221725`(= 旧 hexagon tip)、`backup/pre-normalize-master-202610221725`(= 85c9ba3)、
