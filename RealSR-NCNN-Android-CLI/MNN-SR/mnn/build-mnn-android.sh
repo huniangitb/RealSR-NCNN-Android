@@ -33,7 +33,19 @@ REV=""
 BUILD="${REPO_ROOT}/.dl-tmp/mnn-build-android"
 SCRATCH="${REPO_ROOT}/.dl-tmp/mnn-build-src"
 JOBS="$(nproc)"
-NDK="${NDK:-/home/bdy/Android/Sdk/ndk/29.0.14206865}"
+# NDK: 默认取 SDK 下**最新**的 ndk/*（旧版本曾硬编码 29.0.14206865, 该版本被删掉后脚本
+# 会在第一步就报 "NDK toolchain not found"）。可用 NDK=/path/to/ndk 覆盖。
+_detect_ndk() {
+    if [[ -n "${NDK:-}" ]]; then printf '%s\n' "${NDK}"; return; fi
+    local r best=""
+    for r in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "${HOME}/Android/Sdk"; do
+        [[ -n "${r}" && -d "${r}/ndk" ]] || continue
+        best="$(ls -1d "${r}"/ndk/* 2>/dev/null | sort -V | tail -1)"
+        [[ -n "${best}" ]] && break
+    done
+    printf '%s\n' "${best}"
+}
+NDK="$(_detect_ndk)"
 INSTALL=0
 CLEAN=0
 ALLOW_DIRTY=0
@@ -52,7 +64,16 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-[[ -f "${NDK}/build/cmake/android.toolchain.cmake" ]] || { echo "NDK toolchain not found under ${NDK}" >&2; exit 1; }
+[[ -n "${NDK}" && -f "${NDK}/build/cmake/android.toolchain.cmake" ]] || {
+    echo "NDK toolchain not found under '${NDK}'" >&2
+    echo "  指定: NDK=/path/to/ndk $0 ..." >&2
+    exit 1
+}
+
+# --out 允许相对路径: 后面会 cd 进构建目录, 相对路径会让 install 阶段的 find 失效
+# (实测: 传相对路径时构建成功但 strip/install 静默失败)。这里统一转成绝对路径。
+mkdir -p "$(dirname "${BUILD}")"
+BUILD="$(cd "$(dirname "${BUILD}")" && pwd)/$(basename "${BUILD}")"
 
 if [[ ${CLEAN} -eq 1 ]]; then
     rm -rf "${SCRATCH}" "${BUILD}"

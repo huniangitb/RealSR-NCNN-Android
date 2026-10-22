@@ -17,11 +17,13 @@ android {
         //     (此前是 2025-05-03, 见 .review/FIXES-batch4.md); 同理必须递增。
         // 57: srmd-ncnn 对 -g -1(CPU)改为明确报错而不是 SIGSEGV(此前 SRMD::load 里
         //     new ncnn::Pipeline(nullptr) 崩溃);assets 里的 srmd-ncnn 因此更新。
-        // 58 未递增: 本轮只从 assets 里**删除** realsr-ncnn / srmd-ncnn(废弃后端),
-        //     没有新增或改动任何需要释放的文件。AssetsCopyer 仅在 version != VERSION_CODE
-        //     时覆盖, 递增反而会让所有已装用户白重写 300MB。已装用户 cache 里残留的旧
-        //     二进制无害(无人调用), 想清可直接清应用数据。
-        versionCode 57
+        // 57 之后: 删 realsr-ncnn / srmd-ncnn 时**没有**递增 —— 那轮只删资产、不新增需要
+        //     释放的文件, 递增只会让已装用户白重写 300MB。
+        // 58: MNN 运行时换成本机 NDK 30 重编的上游主线 85c9ba3(+ mnnsr 补丁), 并连带把
+        //     libc++_shared.so 换成 NDK 30 版(新的 libMNN_CL/Vulkan 需要 std::__ndk1::__hash_memory,
+        //     NDK 29 的 libc++ 不导出); mnnsr / realcugan / resize 也一并用 NDK 30 重编。
+        //     这些都是"已装用户必须拿到的新二进制", 故必须递增。
+        versionCode 58
         versionName '1.14.0'
 
         // 只保留 arm64-v8a 编译
