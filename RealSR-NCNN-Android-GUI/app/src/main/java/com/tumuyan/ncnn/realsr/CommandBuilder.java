@@ -62,10 +62,6 @@ public class CommandBuilder {
         return sb.toString();
     }
     
-    public String[] buildArray() {
-        return commandParts.toArray(new String[0]);
-    }
-
     public void clear() {
         commandParts.clear();
     }

@@ -456,41 +456,6 @@ public class CommandListManager {
     /**
      * 从用户自定义模型路径加载文件，自动列出可用命令
      */
-    private static List<String> genCmdFromModel(File folder, String scaleMatcher, String noiseMatcher) {
-        List<String> list = new ArrayList<>();
-        File[] files = folder.listFiles();
-
-        List<String> names = new ArrayList<>();
-        if (files != null) {
-            for (File f : files) {
-                String name = f.getName().toLowerCase(Locale.ROOT);
-                if (name.endsWith("bin"))
-                    names.add(name);
-            }
-        }
-        String[] fileNames = names.toArray(new String[0]);
-        Arrays.sort(fileNames);
-
-        for (String name : fileNames) {
-            String s;
-            if (name.matches(scaleMatcher))
-                s = (name.replaceFirst(scaleMatcher, "$1"));
-            else
-                s = "1";
-
-            if (!noiseMatcher.isEmpty()) {
-                String noise = name.replaceFirst(noiseMatcher, "$1");
-                if (noise.matches("\\d+")) {
-                    int n = Integer.parseInt(noise);
-                    s = s + " -n " + n;
-                }
-            }
-            if (!list.contains(s))
-                list.add(s);
-        }
-        return list;
-    }
-
     /**
      * 从模型文件路径提取名称和倍率
      */
