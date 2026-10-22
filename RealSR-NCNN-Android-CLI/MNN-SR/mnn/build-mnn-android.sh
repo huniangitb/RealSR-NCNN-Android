@@ -1,6 +1,6 @@
 #!/bin/bash
-# Rebuild the MNN runtime that MNNSR ships (arm64-v8a) from the upstream MNN
-# mainline branch plus the MNNSR patch set (mnnsr-mainline.patch).
+# Rebuild the MNN runtime that MNNSR ships (arm64-v8a) from upstream MNN mainline
+# plus mnnsr-mainline.patch (generated from ~/MNN-master feature/mnnsr-runtime; see README.md).
 #
 # Source selection:
 #   default            use the mainline clone in the user's home ($HOME/MNN-master).
@@ -26,7 +26,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 PATCH="${SCRIPT_DIR}/mnnsr-mainline.patch"
-MNN_REV_DEFAULT="9c1788748c4d8aba00f9b644f50f5c15576d7d80"
+MNN_REV_DEFAULT="85c9ba38cbf48ec9969a93a1375e20b353e4df90"
 
 MNN_SRC="${HOME}/MNN-master"
 REV=""
