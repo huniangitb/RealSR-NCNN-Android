@@ -785,17 +785,27 @@ static const long long kRatioMinInferMs = 300;   // 可测档的推理时长下�
 static const double kFallbackMarginAbs = 0.20;   // 判定余量的绝对下限(基准小时抗噪)
 static const double kFallbackMarginRel = 0.75;   // 判定余量的相对系数(随基准自适应)
 static const double kObviousFallback = 0.5;      // 基准未建立时的明显回退兜底(防基准被污染)
+// CPU 后端探测的时间预算(ms): CPU 上"最大安全形状"没有内存/坏核意义(任何形状都能跑),
+// 探测只为形状选择采每档代价; 而 CPU 推理约 78us/px(实测), 跑满 64..1024 的梯子约 16 分钟。
+// 故用预算截断: 到点即停, 已通过的最大档就是结果(与"某档失败即停"同构, 只是停止理由是时间)。
+static const long long kCpuProbeBudgetMs = 20000;
 
 int MNNSR::probeMaxTileSize(const MNN::ScheduleConfig &probeCfg, int capTile, bool nchw) {
     if (!interpreter)
         return 0;
 
+    // 探测模式(GPU=fork 隔离 / CPU=进程内), 由会话实际解析出的后端决定, 见下。
+    bool probeForkIsolation = false;
+    MNNForwardType probeBackend = backend_type;   // 查询失败时保守沿用请求的后端
     // 模型输入为固定尺寸时无从探测, 直接采用该尺寸
     {
         MNN::Session *s0 = interpreter->createSession(const_cast<MNN::ScheduleConfig &>(probeCfg));
         if (!s0)
             return 0;
         auto *in0 = interpreter->getSessionInput(s0, nullptr);
+        MNNForwardType backs[2] = {backend_type, MNN_FORWARD_CPU};
+        if (interpreter->getSessionInfo(s0, MNN::Interpreter::BACKENDS, backs))
+            probeBackend = backs[0];   // 以实际后端为准(AUTO/回退 CPU 等情形)
         int fixed = 0;
         if (in0) {
             auto d = in0->shape();
@@ -808,8 +818,18 @@ int MNNSR::probeMaxTileSize(const MNN::ScheduleConfig &probeCfg, int capTile, bo
             return fixed;
         }
     }
+    // 为什么 CPU 后端不能 fork: 实测 fork 出的子进程在 CPU 后端上直接卡死(疑为 fork 继承
+    // MNN 的 CPU 线程池后死锁), 以前只能靠 60s 超时兜底 -> 白等 60s 再回落 -t。
+    // 而 fork 隔离的初衷是"OpenCL 分配失败会崩在驱动内部, 进程内无法捕获"(见 CLAUDE.md);
+    // CPU 后端没有这种失败模式 —— 失败表现为 host<float>() 为空 / bad_alloc / 输出统计异常,
+    // runRung 都能返回 false 或抛异常被 try/catch 接住, 因此进程内探测是安全的。
+    // GPU 后端**必须保持 fork**(已验收的安全边界, 不要动)。
+    probeForkIsolation =
+        (probeBackend != MNN_FORWARD_CPU && probeBackend != MNN_FORWARD_CPU_EXTENSION);
+    fprintf(stderr, "probe: backend %s -> %s\n", get_backend_name(probeBackend).c_str(),
+            probeForkIsolation ? "fork isolation per rung" : "in-process (no fork)");
 
-    // 单个 rung 的实际测试(经 tryRung 在子进程中执行)。返回 true 表示该正方形边长可用。
+    // 单个 rung 的实际测试(经 tryRung 执行: GPU 在子进程里, CPU 在进程内)。返回 true 表示该正方形边长可用。
     // 注: 曾试过「runSession 返回后非阻塞扫描 stderr 管道里的提交期 CL ERROR 以跳过
     // GPU 同步等待」的 fail-fast, 真机证伪 —— t=64(一直可用)也误判 fail, 且出现
     // 段错误与残留进程; 子进程读自己的 stderr 管道与父进程排空竞争, 语义不可靠。
@@ -951,17 +971,51 @@ int MNNSR::probeMaxTileSize(const MNN::ScheduleConfig &probeCfg, int capTile, bo
         return true;
     };
 
-    // 每个 rung 都完整验证(resize + 真实推理 + 输出统计), 经 fork 隔离执行:
-    // OpenCL 分配失败可能直接崩在驱动内部(实测子进程 SIGSEGV 且无 tombstone),
-    // 且执行期分配失败在 RESIZE_STATUS 里不可见(实测: 仅查 status 会把 768 误判可用,
-    // 实跑 73 次 CL ERROR 输出全黑), 唯有真实推理能暴露。不要为了省推理而用廉价判定替代。
+    // 每个 rung 都完整验证(resize + 真实推理 + 输出统计)。执行方式按后端二分:
+    //   GPU -> fork 子进程隔离(OpenCL 分配失败可能直接崩在驱动内部, 实测子进程 SIGSEGV
+    //          且无 tombstone; 执行期分配失败在 RESIZE_STATUS 里也不可见 —— 实测仅查 status
+    //          会把 768 误判可用, 实跑 73 次 CL ERROR 输出全黑, 唯有真实推理能暴露);
+    //   CPU -> 进程内直接跑(fork 在 CPU 后端会卡死, 且 CPU 无驱动级崩溃风险)。
+    // 不要为了省推理而用廉价判定替代。
 #ifdef _WIN32
-    // Windows 无 fork: 退回进程内探测(崩溃风险由调用方承担)
+    // Windows 无 fork: 进程内探测(崩溃风险由调用方承担)
     auto tryRung = [&](int r) -> int {
-        return runRung(r, nullptr, nullptr, nullptr) ? 0 : 1;
+        try {
+            return runRung(r, nullptr, nullptr, nullptr) ? 0 : 1;
+        } catch (const std::exception &e) {
+            fprintf(stderr, "probe: shape %d threw %s -> unusable\n", r, e.what());
+            return 1;
+        } catch (...) {
+            return 1;
+        }
     };
 #else
     auto tryRung = [&](int r) -> int {
+        if (!probeForkIsolation) {
+            // ---- CPU 后端: 进程内探测(见上方 probeForkIsolation 的说明) ----
+            // 不屏蔽 stderr: CPU 上失败的档通常只有一两行 MNN 报错, 正是需要的诊断。
+            // 进程内无法安全中断, 故不做超时 kill; 只在单档墙钟异常长时打一行警告
+            // (真正的"卡死"在 CPU 上不存在 —— 它只会算得慢或直接失败)。
+            const auto t0 = std::chrono::steady_clock::now();
+            int st = 1;
+            try {
+                st = runRung(r, nullptr, nullptr, nullptr) ? 0 : 1;
+            } catch (const std::exception &e) {
+                fprintf(stderr, "probe: shape %d threw %s -> unusable\n", r, e.what());
+                st = 1;
+            } catch (...) {
+                fprintf(stderr, "probe: shape %d threw (unknown exception) -> unusable\n", r);
+                st = 1;
+            }
+            const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            if (ms > 30000)
+                fprintf(stderr,
+                        "[warn] probe: shape %d in-process took %.1fs (no timeout in CPU mode; "
+                        "lower -aN if this is unexpected)\n",
+                        r, (double)ms / 1000.0);
+            return st;
+        }
         fflush(stdout);
         fflush(stderr);
         pid_t pid = fork();
@@ -1006,8 +1060,10 @@ int MNNSR::probeMaxTileSize(const MNN::ScheduleConfig &probeCfg, int capTile, bo
                 std::chrono::steady_clock::now() - tw0).count();
             if (elapsedMs > timeoutMs) {
                 fprintf(stderr,
-                        "probe: shape %d TIMEOUT after %.1fs (limit %.0fs), killing child pid %d\n",
-                        r, (double)elapsedMs / 1000.0, (double)timeoutMs / 1000.0, (int)pid);
+                        "probe: shape %d TIMEOUT after %.1fs (limit %.0fs), backend %s, "
+                        "killing child pid %d\n",
+                        r, (double)elapsedMs / 1000.0, (double)timeoutMs / 1000.0,
+                        get_backend_name(probeBackend).c_str(), (int)pid);
                 kill(pid, SIGKILL);
                 while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
                 }
@@ -1183,7 +1239,30 @@ int MNNSR::probeMaxTileSize(const MNN::ScheduleConfig &probeCfg, int capTile, bo
     double baseRatio = -1.0;   // <0 表示基准尚未建立
     int baseShape = 0;
     int stopShape = 0;         // 触发停止的档位(日志用; 梯子会跳档, 不能用 topBest+64 推算)
+    const auto ladderStart = std::chrono::steady_clock::now();
+    long long lastRungWallMs = 0;   // CPU 预算预判用: 上一档的实测墙钟
+    int lastRungShape = 0;          // 上一档的形状
     for (int r = 64; r <= top; ) {
+        const auto rungT0 = std::chrono::steady_clock::now();
+        // CPU 预算预判: 用上一档实测墙钟按 r² 外推下一档, 预估会超预算就不再开新档。
+        // 只做事后检查(见循环末尾)会"一档超支" —— 实测 20s 预算在 rung 320 上跑到 28.8s
+        // 才发现超时, 白白多花 11s。
+        if (!probeForkIsolation && lastRungShape > 0) {
+            const long long spentMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                rungT0 - ladderStart).count();
+            const double growth = (double)r / (double)lastRungShape;
+            const long long estMs = (long long)((double)lastRungWallMs * growth * growth);
+            if (spentMs + estMs > kCpuProbeBudgetMs) {
+                stopStatus = 3;
+                stopShape = topBest;
+                fprintf(stderr,
+                        "probe: CPU ladder stopped by time budget (spent %.1fs + est %.1fs > %.0fs) "
+                        "at shape %d\n",
+                        (double)spentMs / 1000.0, (double)estMs / 1000.0,
+                        (double)kCpuProbeBudgetMs / 1000.0, topBest);
+                break;
+            }
+        }
         const int st = tryRung(r);
         if (st != 0) {
             stopStatus = st;
@@ -1195,7 +1274,10 @@ int MNNSR::probeMaxTileSize(const MNN::ScheduleConfig &probeCfg, int capTile, bo
         // 阈值 = max(绝对下限, 相对系数×基准): 基准小(快设备)时用绝对下限抗噪,
         // 基准大(慢设备)时按比例抬高, 避免把正常的 GPU 档误判为回退。
         double ratio = 0.0;
-        const bool haveRatio = ratioOfShape(r, ratio);
+        // cpu/infer 判据只对 GPU 后端有意义: 它检测的是"算子被 OpenCL 回退到 CPU"。
+        // CPU 后端上该比值 ≈ 线程数(实测 7.06, 多线程 CPU 时间按线程累加), 恒 >= kObviousFallback,
+        // 会让第一档就被判成"回退"、探测永远拿不到任何 rung —— 进程内探测跑起来之后这一点才暴露。
+        const bool haveRatio = probeForkIsolation && ratioOfShape(r, ratio);
         bool fallback = false;
         const double margin = std::max(kFallbackMarginAbs, kFallbackMarginRel * std::max(baseRatio, 0.0));
         if (haveRatio) {
@@ -1242,6 +1324,23 @@ int MNNSR::probeMaxTileSize(const MNN::ScheduleConfig &probeCfg, int capTile, bo
         else
             fprintf(stderr, "probe: shape %d -> ok [tile %.0fms%s]\n", r, rungMs,
                     keptMs > 0.0 && keptMs < rungMs ? " (keep cached best)" : "");
+        lastRungShape = r;
+        lastRungWallMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - rungT0).count();
+        // CPU 后端: 事后检查(兜底 —— 预判失准时仍能停下)。已通过的档仍是有效集合,
+        // topBest 即最大可用档, 与 GPU 侧"某档失败即停"的收尾逻辑完全一致。
+        if (!probeForkIsolation) {
+            const long long spentMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - ladderStart).count();
+            if (spentMs > kCpuProbeBudgetMs) {
+                stopStatus = 3;
+                stopShape = r;
+                fprintf(stderr,
+                        "probe: CPU ladder stopped by time budget (%.1fs > %.0fs) at shape %d\n",
+                        (double)spentMs / 1000.0, (double)kCpuProbeBudgetMs / 1000.0, r);
+                break;
+            }
+        }
         // 下一档跨度: 实测水位远低于单次分配上限时跳档(小模型没有回退崖, 逐档走满会白等
         // 16 档 ~25s), 逼近上限时回到 64 步进以精确定位边界。跳档上限 256, 且 64→128
         // 恒为 64 步(小图 snap 需要 128)。风险: 跳档可能越过回退边界, 此时停在更小的档,
@@ -1259,7 +1358,8 @@ int MNNSR::probeMaxTileSize(const MNN::ScheduleConfig &probeCfg, int capTile, bo
     std::sort(safeRungs_.begin(), safeRungs_.end());
     if (stopStatus != 0)
         fprintf(stderr, "probe: ladder stopped by %s at shape %d\n",
-                stopStatus == 2 ? "cpu-fallback" : "failure", stopShape);
+                stopStatus == 2 ? "cpu-fallback" : stopStatus == 3 ? "cpu-time-budget" : "failure",
+                stopShape);
     if (safeRungs_.empty()) {
         fprintf(stderr, "probe: no rung usable, give up\n");
         cleanupWater();
@@ -1277,7 +1377,13 @@ int MNNSR::probeMaxTileSize(const MNN::ScheduleConfig &probeCfg, int capTile, bo
     // 只有自适应请求才做进程内重跑兜底(旧路径, 约慢 125s)——固定档不为缓存
     // 多付这笔钱, 记 adaptiveMargin = -1(读取端请求自适应时会重探)。
     int adaptiveMargin = -1;
-    {
+    if (!probeForkIsolation) {
+        // CPU 后端: LIVE/PEAK 只在 OpenCL 池上注册(CPU 恒返回 0), "贴近单次分配上限才扣一档"
+        // 的余量语义在这里没有对象 —— 恒取 0(不白丢一档), 同时省掉下面那次"进程内重跑采样"
+        // (在 CPU 上那是一次完整推理, 且必然拿不到水位)。
+        adaptiveMargin = 0;
+        fprintf(stderr, "probe: CPU backend -> margin 0 (no GPU memory reserve)\n");
+    } else {
         float liveMB = 0.f, peakMB = 0.f;
         bool haveWater = (topBest >= 128)
             && waterOfShape(topBest - 64, liveMB, peakMB) && peakMB > 0.f;
