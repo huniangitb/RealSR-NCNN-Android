@@ -15,7 +15,9 @@ android {
         // version != VERSION_CODE 时覆盖 —— 不递增版本号, 已装用户升级后仍用旧 CLI。
         // 56: 批次 4 把 assets 的 libncnn.so 换成二进制实际链接的 ncnn 2026-05-26
         //     (此前是 2025-05-03, 见 .review/FIXES-batch4.md); 同理必须递增。
-        versionCode 56
+        // 57: srmd-ncnn 对 -g -1(CPU)改为明确报错而不是 SIGSEGV(此前 SRMD::load 里
+        //     new ncnn::Pipeline(nullptr) 崩溃);assets 里的 srmd-ncnn 因此更新。
+        versionCode 57
         versionName '1.14.0'
 
         // 只保留 arm64-v8a 编译

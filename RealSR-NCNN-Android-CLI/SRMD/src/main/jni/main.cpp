@@ -697,6 +697,21 @@ int main(int argc, char** argv)
     int gpu_count = ncnn::get_gpu_count();
     for (int i=0; i<use_gpu_count; i++)
     {
+        if (gpuid[i] == -1)
+        {
+            // SRMD 的实现是 Vulkan 专用的: SRMD::load() 会无条件 new ncnn::Pipeline(
+            // net.vulkan_device()), process() 也直接用 vulkan_device() 取 allocator 并跑
+            // 自定义 pre/postproc shader —— 没有 Vulkan 设备时是空指针解引用(实测 -g -1
+            // 在 SRMD::load 里 SIGSEGV), 而不是"跑得慢一点"。
+            // 与 RealSR/RealCUGAN 的 -g -1=CPU 语义不同, 这里明确报错而不是给误导性的
+            // "invalid gpu device"(GUI 也把 srmd 排除在"优先 CPU"之外, 见 CommandParams)。
+            fprintf(stderr,
+                    "srmd-ncnn requires Vulkan: -g -1 (CPU) is not supported. "
+                    "Use realsr-ncnn/realcugan-ncnn for CPU inference.\n");
+
+            ncnn::destroy_gpu_instance();
+            return -1;
+        }
         if (gpuid[i] < 0 || gpuid[i] >= gpu_count)
         {
             fprintf(stderr, "invalid gpu device\n");
