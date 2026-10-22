@@ -584,6 +584,7 @@
   "invalid gpu device");`-g 99` 仍报非法设备,默认 Vulkan 路径不变。**真要支持 CPU 得把 process() 从
   Vulkan allocator/shader 上移植下来, 不在本次范围**。GUI 继续把 srmd 排除在"优先 CPU"之外(注释已写原因)。
   versionCode 56→**57**(srmd-ncnn 资产更新)。
+  注:该模块已于同日**整体删除**(见「死代码清理」第二轮), 上述修复与结论仅作历史记录。
 - CI 的 `NCNN_URL` 已从 `ncnn-20250503` 更新到 `ncnn-20260526`(与 3rdparty 一致)。
 - 仍未覆盖:全屏对比层的"缓慢 pinch 缩放"路径(adb 注入不了双指,只能用双击验)。
 
@@ -596,13 +597,34 @@
   waifu2x 模型仍可通过 MNN-SR 的 `.mnn` 使用(应用内文案本来就这么写)。
   连带删除 `settings.gradle` 条目、`assets/scripts/build-waifu2x.sh`、`test-waifu2x.bat`、
   `test-all.{bat,sh}` 的 waifu2x 分支;README 的"7 个模块"与 assets 树同步更新。
-  **保留** RealSR / SRMD 模块:它们仍出现在"隐藏程序"里,且用户可在"添加命令"里手写调用。
+  (当时**保留**了 RealSR / SRMD 模块,理由是“仍出现在隐藏程序里、可手写调用”;该判断在第二轮被推翻,见下。)
 - GUI 死代码:15 条无引用字符串(旧线程设置、旧菜单项,以及上一批删掉的"输入命令"框残留)、
   `name3`/`previewHeight` 两个只写不读的字段、`CommandListManager.genCmdFromModel()`(ncnn 模型
   扫描遗留)、`CommandBuilder.buildArray()`、`Theme.kt` 的 `isInDarkTheme/KeyColors/keyColorFor`、
   未引用的 drawable。**`command_warn` 没删**:"添加命令"框确实是原样交给 sh 执行的,现在把这条
   风险提示显示在该输入框下方。
 - 结果:release APK 258MB → 256MB;单测 20/20;真机 share→run 仍 exit 0。
+
+#### 第二轮:RealSR / SRMD 后端(2026-10-22 同日)
+- **判定依据(推翻了第一轮的“保留”)**:`COMMAND_0` 里从来没有 `realsr-ncnn` / `srmd-ncnn` 预设命令;assets 里也没有 `models-RealSR` /
+  `models-SRMD` 模型目录(两个二进制压根没模型可用);而“自定义模型目录”扫描自从全靠 MNN 后只认 `.mnn` 并只生成 `mnnsr-ncnn` 命令。
+  即用户手写 `./realsr-ncnn` 也没有可用模型,故两个二进制在应用内**完全不可达**。
+- 删除:`RealSR-NCNN-Android-CLI/RealSR/`(10 文件)、`SRMD/`(18 文件)、assets 里的 `realsr-ncnn`(5,366,104B)与 `srmd-ncnn`(5,428,312B)。
+- GUI 同步:`PROGRAM_REALSR`/`PROGRAM_SRMD`、`ALL_PROGRAMS`(全仓库无引用)、两个“隐藏程序”开关
+  (`hide_realsr`/`hide_srmd` 中英文案)、`run20` 与 `CommandParams.injectParams` 的正则分支、以及
+  “srmd 不注入 `-g -1`”的特例。
+- 构建/CI:`verifyBundledAssets` 与 `.github/workflows/android.yml` 的必需清单同步去掉两个文件。
+- 脚本:删 `build-realsr.sh`/`build-srmd.sh`/`test-realsr.bat`/`test-srmd.bat`;`test-all.{sh,bat}` 去掉对应测试块
+  (`bash -n` 通过);`report.md`/`test-windows.md` 同步(顺带清掉 report.md 里早已不存在的
+  `test-all-new.bat`/`waifu2xreference.cpp` 条目)。
+- **versionCode 仍为 57**:本轮只从 assets **删除**文件、不新增需要释放的东西,递增只会让
+  所有已装用户白重写 300MB。已装用户 cache 里残留的旧二进制无害(无人调用),想清可直接清应用数据。
+- 结果:release APK 268,390,810B → **264,247,822B**(−3.95MB;解压后 −10.8MB)。
+- 验证:`:app:testDebugUnitTest` **20/20**、`:app:assembleRelease` 通过;真机(64a4bad0)覆盖安装后
+  `base.apk` 与本地构建 md5 逐字节一致;设置页“隐藏程序”只剩 5 项
+  (realcugan/mnnsr/resize/magick/anime4k);主页模型下拉 8 项不变;导入 640×480 图跑 real-esrgan x2
+  → `finish, use 6.593 second`, 标题变“完成”, 无崩溃。
+- 本地顺手清理:`.dl-tmp/build-RealSR`、`build-SRMD`、`build-srmd-b5`(共 95MB 旧构建产物)。
 
 ### 设备与工具
 - 真机 adb(USB):`64a4bad0`(OPD2404,骁龙 8 Gen3,横屏 3000×2120);测试环境 `/data/local/tmp/mnnsr_test/`(mnnsr-diag=已验收二进制、mnnsr-v4=v4 验证二进制、模型、测试图)。旧记录 192.168.6.106:46115 已不适用。
