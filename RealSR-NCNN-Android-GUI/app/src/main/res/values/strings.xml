@@ -44,7 +44,6 @@
 https://upscale.wiki/wiki/Model_Database There are many models here. Download the .pth models and convert them to MNN (.mnn) format: use https://huggingface.co/spaces/tumuyan2/model2mnn (pth -> onnx -> mnn, enable dynamic axes and fp16). Put the .mnn file in the extra path or a folder, commands will be generated automatically.
 \n4. If you get a black result and "vkQueueSubmit failed -4" in log output, please config the tile-size parameter. The default tile-size parameter is 0, the tile-szie will be automatically adjusted according to the remaining memory on the device, up to a maximum of 200-400 depending on the model you selected. User could apply a integer >= 32, for devices with this problem, you can usually set the value 32 to 100.
     </string>
-    <string name="input_command">Input console command, for example: ./mnnsr-ncnn -i input.png -o output.png -m models-Real-ESRGAN/x4.mnn</string>
     <string name="open">Open</string>
     <string name="assets_preparing">Preparing models, please wait…</string>
     <string name="select_image_first">Select an image first</string>
@@ -59,21 +58,15 @@ https://upscale.wiki/wiki/Model_Database There are many models here. Download th
     <string name="off">Off</string>
     <string name="mnn_settings">MNN</string>
     <string name="max_tile_size">Max tile size</string>
-    <string name="default_command">Preset command in the TextEditor</string>
     <string name="save_setting">Save Setting</string>
     <string name="lr">▲ input image</string>
     <string name="hr">▲ output image</string>
     <string name="show">Show image</string>
     <string name="save_succeed">Save Succeed!</string>
     <string name="save_fail">Save Fail!</string>
-    <string name="threadCount">Load/Proc/Save thread count for default command (default=1:2:2), actually useless</string>
     <string name="reset">Reset default parameters</string>
-    <string name="reset_low">Reset compatible parameters</string>
-    <string name="thread_count_err">not number:number:number</string>
     <string name="keep_screen">Keep screen on when it works</string>
     <string name="extra_command">Extra command in the command list</string>
-    <string name="partners_for_preset_command">Partners for preset super-resolution command</string>
-    <string name="custom_command">Custom command</string>
     <string name="use_cpu">NCNN use CPU forward backend</string>
     <string name="save_format">Save format</string>
     <string name="general">General</string>
@@ -81,7 +74,6 @@ https://upscale.wiki/wiki/Model_Database There are many models here. Download th
     <string name="image_not_exists">Image not exists</string>
     <string name="preprocess_to_png">Convert others to PNG</string>
     <string name="extra_path">Custom model path</string>
-    <string name="path_not_exist">Not exist this directory</string>
     <string name="path_not_dir">The path is a file, not a directory</string>
     <string name="menu_out2in" translatable="false"><![CDATA[Output -> Input]]></string>
     <string name="menu_nearest4">Nearest 400%</string>
@@ -93,27 +85,22 @@ https://upscale.wiki/wiki/Model_Database There are many models here. Download th
     <string name="menu_avir2">Avir 50%</string>
     <string name="menu_in">Show input image</string>
     <string name="menu_out">Show output image</string>
-    <string name="menu_help">Help</string>
-    <string name="menu_share">Share output image</string>
     <string name="share_is_null">No image was shared</string>
     <string name="auto_save">Save image to gallery after processing</string>
     <string name="save_name">File name for output one image</string>
     <string name="save_name2">File name for output images</string>
     <string name="save_path">Path for save images</string>
-    <string name="download_models">Download models</string>
     <string name="start">Start</string>
     <string name="image_is_directory">Image input is directory</string>
     <string name="output_is_dir">Skip: don\'t need export</string>
     <string name="input_file_size">Input %d files</string>
     <string name="orientation">Screen orientaion</string>
     <string name="error">Error</string>
-    <string name="use_notification">Send notification</string>
     <string name="menu_bench_mark">Bench Mark</string>
     <string name="model">Device Model</string>
     <string name="system_version">Android Version</string>
     <string name="cpu_model">CPU</string>
     <string name="ram_size">RAM</string>
-    <string name="temperature">Temperature</string>
     <string name="magick_filters">Magick filters</string>
     <string name="classical_interpolation">Classical interpolation</string>
     <string name="interpolation">Interpolation</string>
@@ -128,7 +115,6 @@ https://upscale.wiki/wiki/Model_Database There are many models here. Download th
     <string name="label_editor_title">Model Labels</string>
     <string name="label_editor_desc">Edit custom display names for command list</string>
     <string name="use_custom_label">Use custom labels in command list</string>
-    <string name="edit_labels">Edit labels</string>
     <string name="label_copy_all">Copy All</string>
     <string name="label_paste_all">Paste All</string>
     <string name="label_clear_all">Clear All</string>
@@ -260,7 +246,6 @@ https://upscale.wiki/wiki/Model_Database There are many models here. Download th
     <string name="hide_magick">Hide ImageMagick (magick)</string>
     <string name="hide_anime4k">Hide Anime4K</string>
     <string name="command_warn">⚠️Commands entered here will be executed directly with shell permissions. Please ensure you understand the command\'s purpose. You are fully responsible for your actions.</string>
-    <string name="thread_count">Thread Count</string>
     <string name="multi_output_format">Multi-image output format</string>
     <string name="notify">Notification</string>
     <string name="about_add_model_title">How to Add New Models</string>

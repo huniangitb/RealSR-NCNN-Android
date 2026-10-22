@@ -260,7 +260,6 @@ private fun MainActivity.decodeScaledCompareBitmap(inputPath: String, outputPath
 private fun MainActivity.FullscreenPreviewOverlay() {
     var dividerX by remember { mutableFloatStateOf(-1f) }
     var previewWidth by remember { mutableIntStateOf(0) }
-    var previewHeight by remember { mutableIntStateOf(0) }
     // 记录底层 view 的缩放/平移, 用于 Canvas 同步绘制处理前图片(同步拖动)。
     // 0 / (0,0) 表示"底层还没报过状态", 绘制时回退到 fit 理论值。
     var bottomScale by remember { mutableFloatStateOf(0f) }
@@ -288,7 +287,6 @@ private fun MainActivity.FullscreenPreviewOverlay() {
             .background(Color.Black)
             .onSizeChanged {
                 previewWidth = it.width
-                previewHeight = it.height
                 if (dividerX < 0f) dividerX = it.width / 2f
             },
     ) {

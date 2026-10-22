@@ -6,14 +6,17 @@ RealSR-NCNN-Android is a simple Android application that based on [Waifu2x-NCNN]
 The application does not collect any private information from your device.  
 Download: Github [Release](https://github.com/tumuyan/RealSR-NCNN-Android/releases) 
 
-This repository contains 3 project:  
+This repository contains 2 projects:  
 
-1. RealSR-NCNN-Android-CLI can build programs that can be used by the console (for example, Termux) for Android. It contains 7 modules (Anime4k, MNN-SR, RealSR, RealCUGAN, SRMD, Waifu2x and Resize)   
+1. RealSR-NCNN-Android-CLI can build programs that can be used by the console (for example, Termux) for Android. It contains 6 modules (Anime4k, MNN-SR, RealSR, RealCUGAN, SRMD and Resize)   
    - The RealSR program could use realsr models and real-esrgan models with ncnn format.  
    - The MNN-SR program could use mnn format models.
    - The Resize program contains classical interpolation mode `nearest` `bilinear` `bicubic` and `avir` `lancir`.
 2. RealSR-NCNN-Android-GUI can build a APK (has a GUI and easy to use). Actually it is a shell for the programs build from RealSR-NCNN-Android-CLI.
-3. Resize-CLI just a demo like the Resize-NCNN-Android-CLI, but it not need ncnn and could build by VS.
+(The Waifu2x module and the old Resize-CLI demo project were removed in 2026-10: the GUI never
+wired waifu2x up (no preset command, no hide toggle) and waifu2x models can be used through MNN-SR
+in .mnn form; Resize-CLI had been unbuildable for a long time and RealSR-NCNN-Android-CLI/Resize
+covers the same functionality. Use git history if you still need either.)
 
 ### How to use RealSR-NCNN-Android-GUI
 
@@ -98,7 +101,6 @@ RealSR-NCNN-Android-GUI\app\src\main\assets\
     │  realsr-ncnn
     │  resize-ncnn
     │  srmd-ncnn
-    │  waifu2x-ncnn
     │  
     ├─models-nose
     │      up2x-no-denoise.bin

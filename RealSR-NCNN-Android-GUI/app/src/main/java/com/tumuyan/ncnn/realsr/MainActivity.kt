@@ -110,7 +110,6 @@ class MainActivity : ComponentActivity() {
     internal var format = 0
     internal var name = 0
     internal var name2 = 0
-    internal var name3 = 0
     internal var notify = 0
     internal var dirOutputFormat = 0
     internal var tileSize = 0
@@ -260,7 +259,6 @@ class MainActivity : ComponentActivity() {
         dirOutputFormat = sp.getInt("dirOutputFormat", 0)
         name = sp.getInt("name", 0)
         name2 = sp.getInt("name2", 0)
-        name3 = sp.getInt("name3", 0)
 
         rebuildCommandList()
 

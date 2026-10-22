@@ -23,7 +23,7 @@
 
 ### 仓库结构
 
-1. RealSR-NCNN-Android-CLI 包含RealSR、MNNSR、RealCUGAN、SRMD、Waifu2x、Resize和Animk4k共7个模块，可以分别编译出对应的命令行程序，编译结果可以在安卓设备的Termux等虚拟终端中使用。其中:
+1. RealSR-NCNN-Android-CLI 包含RealSR、MNNSR、RealCUGAN、SRMD、Resize和Anime4k共6个模块，可以分别编译出对应的命令行程序，编译结果可以在安卓设备的Termux等虚拟终端中使用。其中:
    - RealSR 可以使用ncnn格式的RealSR和Real-ESRGAN的模型。
    - MNN-SR 可以使用 mnn 格式的模型。
    - Resize 可以使用了`nearest/最邻近`、`bilinear/两次线性`、`bicubic/两次立方`三种经典放大（interpolation/插值）算法，以及Lanczos插值算法相似的`avir/lancir`。特别的，nearest和bilinear可以通过`-n`参数，不使用ncnn进行运算，得到点对点放大的结果;当不使用`-n`。参数时，`-s`参数可以使用小数。
@@ -126,7 +126,6 @@ RealSR-NCNN-Android-GUI\app\src\main\assets\
     │  realsr-ncnn
     │  resize-ncnn
     │  srmd-ncnn
-    │  waifu2x-ncnn
     │  
     ├─models-nose
     │      up2x-no-denoise.bin

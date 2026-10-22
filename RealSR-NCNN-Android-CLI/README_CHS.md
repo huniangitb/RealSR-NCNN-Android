@@ -96,7 +96,6 @@ RealSR-NCNN-Android
 ├─RealSR-NCNN-Android-CLI
 │   ├─Anime4k
 │   ├─RealCUGAN
-│   ├─Waifu2x
 │   ├─RealSR
 │   ├─SRMD
 │   └─ReSize

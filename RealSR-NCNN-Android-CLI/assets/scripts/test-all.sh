@@ -40,7 +40,7 @@ for arg in "$@"; do
             echo "  -h, --help   Show this help message"
             echo ""
             echo "Programs:"
-            echo "  resize-ncnn  realcugan-ncnn  realsr-ncnn  srmd-ncnn  waifu2x-ncnn  mnnsr-ncnn"
+            echo "  resize-ncnn  realcugan-ncnn  realsr-ncnn  srmd-ncnn  mnnsr-ncnn"
             echo ""
             echo "Examples:"
             echo "  test-all.sh                     Test all programs"
@@ -51,7 +51,7 @@ for arg in "$@"; do
         --no-html)
             generate_html=0
             ;;
-        resize-ncnn|realcugan-ncnn|realsr-ncnn|srmd-ncnn|waifu2x-ncnn|mnnsr-ncnn)
+        resize-ncnn|realcugan-ncnn|realsr-ncnn|srmd-ncnn|mnnsr-ncnn)
             target_program="$arg"
             ;;
     esac
@@ -228,22 +228,6 @@ block_srmd() {
     echo ""
 }
 
-block_waifu2x() {
-    local prog="waifu2x-ncnn"
-    if [[ ! -x "$BIN_DIR/$prog" ]]; then
-        echo "Program $prog does not exist, skipping."
-        return
-    fi
-    echo "Testing program: $prog"
-    run_test "$prog" "-m models-cunet -n 0" 1
-    run_test "$prog" "-m models-cunet -n 2" 2
-    run_test "$prog" "-m models-upconv_7_anime_style_art_rgb -n 0" 3
-    run_test "$prog" "-m models-upconv_7_anime_style_art_rgb -n 2" 4
-    run_test "$prog" "-m models-upconv_7_photo -n 0" 5
-    run_test "$prog" "-m models-upconv_7_photo -n 2" 6
-    echo ""
-}
-
 block_mnnsr() {
     local prog="mnnsr-ncnn"
     if [[ ! -x "$BIN_DIR/$prog" ]]; then
@@ -265,7 +249,6 @@ if [[ -z "$target_program" ]]; then
     block_realcugan
     block_realsr
     block_srmd
-    block_waifu2x
     block_mnnsr
 else
     echo "Testing single program: $target_program"
@@ -275,7 +258,6 @@ else
         realcugan-ncnn) block_realcugan ;;
         realsr-ncnn)    block_realsr ;;
         srmd-ncnn)      block_srmd ;;
-        waifu2x-ncnn)   block_waifu2x ;;
         mnnsr-ncnn)     block_mnnsr ;;
         *)
             echo "Program not found: $target_program"

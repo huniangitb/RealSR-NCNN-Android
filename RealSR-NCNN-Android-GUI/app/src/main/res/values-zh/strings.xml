@@ -64,7 +64,6 @@
         \n\n六、调用shell命令
         \n 如ls head cp rm等等
         </string>
-    <string name="input_command">输入shell命令,如 ./mnnsr-ncnn -i input.png -o output.png -m models-Real-ESRGAN/x4.mnn</string>
     <string name="open">选图</string>
     <string name="assets_preparing">正在准备模型文件,请稍候…</string>
     <string name="select_image_first">请先选择图片</string>
@@ -79,7 +78,6 @@
     <string name="off">关闭</string>
     <string name="mnn_settings">MNN</string>
     <string name="max_tile_size">最大切块大小</string>
-    <string name="default_command">输入框中的预设命令</string>
     <string name="save_setting">保存设置</string>
 
     <string name="lr">当前显示处理前的图像</string>
@@ -88,15 +86,10 @@
 
     <string name="save_succeed">保存成功</string>
     <string name="save_fail">保存失败</string>
-    <string name="threadCount">预设命令的加载/处理/保存的线程数（其实没什么卵用）</string>
     <string name="reset">重置为默认配置</string>
-    <string name="reset_low">重置为低配参数</string>
 
-    <string name="thread_count_err">不符合“数字:数字:数字”的格式</string>
     <string name="keep_screen">工作时保持屏幕常亮</string>
     <string name="extra_command">在命令列表中添加命令</string>
-    <string name="partners_for_preset_command">超分辨率算法的附加参数</string>
-    <string name="custom_command">自定义命令</string>
     <string name="use_cpu">优先CPU推理(更慢但更稳定)</string>
     <string name="save_format">导出时使用的格式</string>
     <string name="general">通用</string>
@@ -104,9 +97,7 @@
     <string name="image_not_exists">图片不存在</string>
     <string name="preprocess_to_png">其他格式转PNG</string>
     <string name="extra_path">自定义模型路径</string>
-    <string name="path_not_exist">不存在此目录</string>
     <string name="path_not_dir">此路径为一个文件，而不是目录</string>
-    <string name="menu_help">帮助</string>
     <string name="menu_out">显示处理后的图片</string>
     <string name="menu_in">显示处理前的图片</string>
     <string name="menu_nearest4">Nearest放大4倍</string>
@@ -116,26 +107,22 @@
     <string name="menu_magick3">Magick缩小到1/3</string>
     <string name="menu_magick2">Magick缩小到1/2</string>
     <string name="menu_avir2">Avir缩小到1/2</string>
-    <string name="menu_share">分享处理后的图片</string>
     <string name="share_is_null">没有收到分享的文件</string>
     <string name="auto_save">处理结束后自动导出到相册</string>
     <string name="save_name">导出单图使用的文件名</string>
     <string name="save_name2">导出多图使用的文件名</string>
     <string name="save_path">导出图片的路径</string>
-    <string name="download_models">下载模型</string>
     <string name="start">开始</string>
     <string name="image_is_directory">输入的是一个目录</string>
     <string name="output_is_dir">跳过：无需导出</string>
     <string name="input_file_size">选择了%d个文件</string>
     <string name="orientation">屏幕方向</string>
     <string name="error">错误</string>
-    <string name="use_notification">发送通知栏消息</string>
     <string name="menu_bench_mark">基准测试</string>
     <string name="model">设备型号</string>
     <string name="system_version">安卓版本</string>
     <string name="cpu_model">处理器</string>
     <string name="ram_size">设备运存</string>
-    <string name="temperature">温度</string>
     <string name="magick_filters">Magick内置算法</string>
     <string name="classical_interpolation">经典插值算法</string>
     <string name="interpolation">插值算法</string>
@@ -148,7 +135,6 @@
     <string name="label_editor_title">模型备注</string>
     <string name="label_editor_desc">自定义命令列表的显示名称</string>
     <string name="use_custom_label">在命令列表中使用自定义备注</string>
-    <string name="edit_labels">编辑备注</string>
     <string name="label_copy_all">复制全部</string>
     <string name="label_paste_all">粘贴全部</string>
     <string name="label_clear_all">清除全部</string>
@@ -247,7 +233,6 @@
     <string name="hide_magick">隐藏 ImageMagick (magick)</string>
     <string name="hide_anime4k">隐藏 Anime4K</string>
     <string name="command_warn">⚠️在此处输入的命令将直接以 shell 权限执行，请确保您了解命令的含义。您需要为自己的操作承担全部责任。</string>
-    <string name="thread_count">线程数</string>
     <string name="multi_output_format">多图输出格式</string>
     <string name="notify">通知方式</string>
     <string name="about_add_model_title">如何添加新模型</string>

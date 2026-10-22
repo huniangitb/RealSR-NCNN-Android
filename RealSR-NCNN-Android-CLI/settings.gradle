@@ -33,6 +33,7 @@ include ':RealCUGAN'
 include ':RealSR'
 include ':Resize'
 include ':SRMD'
-include ':Waifu2x'
+// Waifu2x 模块已移除(2026-10-22): GUI 从未接入它(无预设命令、无"隐藏程序"项),
+// 且 waifu2x 模型可通过 MNN-SR 的 .mnn 形式使用。CLI 侧如需 waifu2x 请用 git 历史。
 include ':Anime4k'
 include ':MNN-SR'

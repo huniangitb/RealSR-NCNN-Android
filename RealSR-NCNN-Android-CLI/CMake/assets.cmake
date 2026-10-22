@@ -21,7 +21,7 @@
 # ---------------------------------------------------------------------------
 
 # 防回归(configure 期): assets 目录一旦出现构建中间产物就立刻失败, 而不是等 APK 变大才发现。
-# 放在任何 target 定义之前, 所有 include 本文件的模块(RealSR/RealCUGAN/SRMD/Waifu2x/Resize/MNN-SR)
+# 放在任何 target 定义之前, 所有 include 本文件的模块(RealSR/RealCUGAN/SRMD/Resize/MNN-SR/Anime4k)
 # 在 configure 阶段都会跑一遍。
 foreach(_asset_junk CMakeCache.txt CMakeFiles cmake_install.cmake Makefile libwebp)
     if(EXISTS "${ASSETS_DIR}/${_asset_junk}")

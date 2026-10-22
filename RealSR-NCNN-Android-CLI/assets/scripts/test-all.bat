@@ -92,11 +92,6 @@ if /i "%1"=="srmd-ncnn.exe" (
     shift
     goto parse_args
 )
-if /i "%1"=="waifu2x-ncnn.exe" (
-    set "target_program=%~1"
-    shift
-    goto parse_args
-)
 if /i "%1"=="mnnsr-ncnn.exe" (
     set "target_program=%~1"
     shift
@@ -114,7 +109,6 @@ if /i "%target_program%"=="resize-ncnn.exe" goto test_resize_only
 if /i "%target_program%"=="realcugan-ncnn.exe" goto test_realcugan_only
 if /i "%target_program%"=="realsr-ncnn.exe" goto test_realsr_only
 if /i "%target_program%"=="srmd-ncnn.exe" goto test_srmd_only
-if /i "%target_program%"=="waifu2x-ncnn.exe" goto test_waifu2x_only
 if /i "%target_program%"=="mnnsr-ncnn.exe" goto test_mnnsr_only
 
 echo Program not found: %target_program%
@@ -128,7 +122,6 @@ call :block_resize
 call :block_realcugan
 call :block_realsr_ncnn
 call :block_srmd
-call :block_waifu2x
 call :block_mnnsr
 goto summary
 
@@ -162,11 +155,6 @@ echo.
 call :block_mnnsr
 goto summary
 
-:test_waifu2x_only
-echo Testing single program: waifu2x-ncnn.exe
-echo.
-call :block_waifu2x
-goto summary
 
 :run_test
 set "rt_program=%~1"
@@ -325,22 +313,6 @@ call :run_test "%prog_name%" "-s 4" 3
 echo.
 exit /b
 
-:block_waifu2x
-set "prog_name=waifu2x-ncnn.exe"
-if not exist "%WIN_X64_DIR%\%prog_name%" (
-    echo Program %prog_name% does not exist, skipping.
-    exit /b
-)
-echo Testing program: %prog_name%
-call :run_test "%prog_name%" "-m models-cunet -n 0" 1
-call :run_test "%prog_name%" "-m models-cunet -n 2" 2
-call :run_test "%prog_name%" "-m models-upconv_7_anime_style_art_rgb -n 0" 3
-call :run_test "%prog_name%" "-m models-upconv_7_anime_style_art_rgb -n 2" 4
-call :run_test "%prog_name%" "-m models-upconv_7_photo -n 0" 5
-call :run_test "%prog_name%" "-m models-upconv_7_photo -n 2" 6
-echo.
-exit /b
-
 :block_mnnsr
 set "prog_name=mnnsr-ncnn.exe"
 if not exist "%WIN_X64_DIR%\%prog_name%" (
@@ -396,7 +368,6 @@ echo Examples:
 echo   test-all.bat                    Test all programs
 echo   test-all.bat resize-ncnn.exe    Test only resize-ncnn.exe
 echo   test-all.bat --no-html          Test all programs without HTML report
-echo   test-all.bat --no-html waifu2x-ncnn.exe  Test waifu2x without HTML report
 goto endscript
 
 :endscript

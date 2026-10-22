@@ -43,6 +43,7 @@ import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
 import top.yukonga.miuix.kmp.basic.VerticalScrollBar
 import top.yukonga.miuix.kmp.basic.rememberScrollBarAdapter
 import top.yukonga.miuix.kmp.interfaces.ExperimentalScrollBarApi
+import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.utils.overScrollVertical
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
@@ -209,6 +210,15 @@ internal fun MainActivity.SettingsContent(isWideScreen: Boolean) {
                             .padding(horizontal = 12.dp, vertical = 6.dp),
                         keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    )
+                    // 这里的命令是原样交给 sh 执行的(批次 2 起真正生效), 必须给出风险提示
+                    Text(
+                        text = getString(R.string.command_warn),
+                        style = MiuixTheme.textStyles.button,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantActions,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 12.dp, end = 12.dp, bottom = 8.dp),
                     )
                 }
 
