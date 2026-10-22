@@ -577,9 +577,15 @@
 - **版本**:versionCode 55 → **56**(assets 的 `libncnn.so` 变了,不递增则已装用户拿不到)。
   真机:覆盖安装后启动即刷新 65 个 assets 文件、无 ANR;分享 orientation=6 的 JPEG 运行正常
   (`exif: orientation 6, 480x640 -> 640x480`,exit 0)。
-- 已知遗留:① SRMD 的 `-g -1` 未转 CPU(`invalid gpu device`,GUI 本来就把 srmd 排除在 `-g -1` 之外);
-  ② CI 的 `NCNN_URL` 仍钉 `ncnn-20250503`,与 3rdparty(2026-05-26)不一致,若将来 CI 自建 CLI 会链接旧库;
-  ③ 全屏对比层的"缓慢 pinch 缩放"路径未覆盖(adb 注入不了双指,只能用双击验)。
+- **SRMD 的 `-g -1` 改为明确报错**(批次 4 收尾):SRMD 是 Vulkan 专用的 —— `SRMD::load()` 无条件
+  `new ncnn::Pipeline(net.vulkan_device())`、`process()` 也直接从 `net.vulkan_device()` 取 allocator 并跑
+  自定义 pre/postproc shader,没有 Vulkan 设备就是空指针解引用(实测 `-g -1` 在 `Pipeline::Pipeline` 里 SIGSEGV)。
+  现在打印 "srmd-ncnn requires Vulkan: -g -1 (CPU) is not supported..." 并 exit 255(不再是误导性的
+  "invalid gpu device");`-g 99` 仍报非法设备,默认 Vulkan 路径不变。**真要支持 CPU 得把 process() 从
+  Vulkan allocator/shader 上移植下来, 不在本次范围**。GUI 继续把 srmd 排除在"优先 CPU"之外(注释已写原因)。
+  versionCode 56→**57**(srmd-ncnn 资产更新)。
+- CI 的 `NCNN_URL` 已从 `ncnn-20250503` 更新到 `ncnn-20260526`(与 3rdparty 一致)。
+- 仍未覆盖:全屏对比层的"缓慢 pinch 缩放"路径(adb 注入不了双指,只能用双击验)。
 
 ### 设备与工具
 - 真机 adb(USB):`64a4bad0`(OPD2404,骁龙 8 Gen3,横屏 3000×2120);测试环境 `/data/local/tmp/mnnsr_test/`(mnnsr-diag=已验收二进制、mnnsr-v4=v4 验证二进制、模型、测试图)。旧记录 192.168.6.106:46115 已不适用。
