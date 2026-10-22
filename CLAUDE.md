@@ -214,3 +214,10 @@ MNNSR:自底向上探测(回退即停, 判据设备自适应)+ 动态切块(吞�
   - GUI v58 覆盖安装:`base.apk` 与本地构建 md5 一致;APK 内 7 个资产与本地 md5 逐一一致;导入 640×480 → 运行 `finish, use 6.408 second`、标题「完成」、无崩溃。
   - **注意**:GUI 的 `内存峰值: 约 N MB` 是 **GUI 进程 PSS 增量**(`ImageProcessor` 里 `Debug.getMemoryInfo` 前后差),不含 CLI 子进程 → 常显示 0~3MB,该显示本身无意义(既有缺陷,见待办)。
 - APK:264,247,822 → **257,665,418B**(主因 resize-ncnn 27.5MB → 6.2MB)。
+
+### 1.14.1 预发布(2026-10-22)
+- 补丁改由 `feature/mnnsr-runtime` 生成后,按该分支重建运行时(`libMNN.so` 2,493,696 / `libMNN_CL.so` 2,322,312 / `libMNN_Vulkan.so` 785,320)并重编 `mnnsr-ncnn`,再打 release 包。
+- **等价性(机械核对)**:去掉 `.note.gnu.build-id` 后 `libMNN.so`/`libMNN_Vulkan.so` 与 58 的库逐字节相同,`libMNN_CL.so` 只少 816B(删掉的死函数);`mnnsr-ncnn` 的 md5 变化仅因内嵌 `__TIME__`(可打印字符串集合完全一致,`16:38:12`→`21:36:56`)→ 推理行为不变。静态符号闭合:四个二进制对本包 6 个 .so + NDK 系统 stub 的未解析符号均为 0。
+- 包:`RealSR-NCNN-Android-GUI-armv8a-1.14.1.apk` **257,665,422B**,sha256 `1f57ea93…`,versionCode **59** / versionName 1.14.1;已上传 GitHub 预发布 `v1.14.1`(API 返回的 asset digest 与本地 sha256 一致)。
+- 58→59 的理由:二进制确实变了(即便语义等价),不递增则已装 58 的用户拿不到;`versionName` 升到 1.14.1 以与既有 `v1.14.0` 发布页区分。
+- **未在真机安装验证**(打包时 `adb devices` 为空),库侧等价性沿用上一轮隔离目录 A/B;下次连机需补 `adb install -r` + 跑图 + GPU/CPU 输出 md5 回归。

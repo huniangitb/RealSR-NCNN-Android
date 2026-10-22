@@ -23,8 +23,11 @@ android {
         //     libc++_shared.so 换成 NDK 30 版(新的 libMNN_CL/Vulkan 需要 std::__ndk1::__hash_memory,
         //     NDK 29 的 libc++ 不导出); mnnsr / realcugan / resize 也一并用 NDK 30 重编。
         //     这些都是"已装用户必须拿到的新二进制", 故必须递增。
-        versionCode 58
-        versionName '1.14.0'
+        // 59: 预发布。MNN 补丁改为由 feature/mnnsr-runtime 分支生成(删掉一个从未导出的死函数,
+        //     libMNN_CL 小 816B), 运行时按该分支重建、mnnsr 重编; 去掉 build-id 后与 58 的库
+        //     完全相同(CL 只差那 816B), 但二进制确实变了 → 递增, 已装 58 的用户才能拿到。
+        versionCode 59
+        versionName '1.14.1'
 
         // 只保留 arm64-v8a 编译
         ndk {
