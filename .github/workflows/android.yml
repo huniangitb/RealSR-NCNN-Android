@@ -18,7 +18,9 @@ env:
   # 资产包更新后, 把下面两个 URL 一起 bump, 并把"Warn on stale assets bundle"步骤里的条目
   # 并入前面的致命断言。
   ASSETS_URL: https://github.com/tumuyan/RealSR-NCNN-Android/releases/download/1.11.1/assets.zip
-  NCNN_URL: https://github.com/Tencent/ncnn/releases/download/20250503/ncnn-20250503-android-vulkan-shared.zip
+  # 必须与 3rdparty/ncnn-android-vulkan-shared 保持一致(当前是 ncnn 1.0.20260526)。
+  # 之前钉在 20250503, 比仓库实际链接的库旧一年 —— 若将来 CI 自建 CLI, 会链接到旧 ncnn。
+  NCNN_URL: https://github.com/Tencent/ncnn/releases/download/20260526/ncnn-20260526-android-vulkan-shared.zip
 
 jobs:
   build:
