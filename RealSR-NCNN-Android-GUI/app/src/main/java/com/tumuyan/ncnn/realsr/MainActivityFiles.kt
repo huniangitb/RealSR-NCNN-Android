@@ -158,13 +158,26 @@ private fun MainActivity.convertOutputToHeic(dst: String): Boolean {
 
 // ==================== 文件与分享 ====================
 
+/**
+ * 取文件名去掉扩展名后的主体。
+ *
+ * 别写成 `raw.replaceFirst("\\.[^.]+$", "")`: Kotlin 会解析到**字面量**重载(不认正则),
+ * 找不到字面量 "\\.[^.]+$" 就把原名原样返回 —— 实测多图导出的文件名是
+ * `9710.png_1128_213844.png`(扩展名跑到中间)。这里按最后一个 '.' 截断, 无可截断时原样返回。
+ */
+internal fun baseNameOf(raw: String?): String {
+    val name = raw ?: return ""
+    val dot = name.lastIndexOf('.')
+    return if (dot > 0) name.substring(0, dot) else name
+}
+
 internal fun MainActivity.readFileFromShare() {
     val intent = intent
     val action = intent.action
     if (Intent.ACTION_SEND == action) {
         deleteFile(inputFile)
         val uri = intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
-        inputFileName = UriUntils.getFileName(uri, this)?.replaceFirst("\\.[^.]+$", "") ?: ""
+        inputFileName = baseNameOf(UriUntils.getFileName(uri, this))
         Log.i("input file name", inputFileName)
         whiteFileFromUri(uri, "")
     } else if (Intent.ACTION_SEND_MULTIPLE == action) {
@@ -238,7 +251,7 @@ internal fun MainActivity.handleSelectedImages(uris: ArrayList<Uri>?) {
     deleteFile(inputFile)
     if (uris.size == 1) {
         val url = uris[0]
-        inputFileName = UriUntils.getFileName(url, this)?.replaceFirst("\\.[^.]+$", "") ?: ""
+        inputFileName = baseNameOf(UriUntils.getFileName(url, this))
         Log.i("input file name", inputFileName)
         // 与分享入口共用同一套"读不到就逐级兜底, 全失败给提示"的逻辑
         whiteFileFromUri(url, "")
@@ -257,7 +270,7 @@ internal fun MainActivity.handleSelectedImages(uris: ArrayList<Uri>?) {
     ).let { if (it.isEmpty()) "" else "-$it" }
     for (i in uris.indices) {
         val uri = uris[i]
-        inputFileName = UriUntils.getFileName(uri, this)?.replaceFirst("\\.[^.]+$", "") ?: ""
+        inputFileName = baseNameOf(UriUntils.getFileName(uri, this))
         when (name2) {
             0 -> inputFileName = String.format("%s_%s", inputFileName, time)
             1 -> inputFileName = String.format("%s_%d", inputFileName, i)
