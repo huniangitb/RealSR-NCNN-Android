@@ -234,6 +234,10 @@ https://upscale.wiki/wiki/Model_Database There are many models here. Download th
     <string name="notification_channel_progress">Processing Progress</string>
     <string name="notification_channel_result">Processing Result</string>
     <string name="notification_channel_alive">Background Service</string>
+    <string name="notification_stop">Stop</string>
+    <!-- 调优进度: 上游只上报"已完成 session 数", 不给总数, 故分别给出"已知总数/未知总数"两种文案 -->
+    <string name="tune_progress_count">Tuning %1$d operators · %2$ds</string>
+    <string name="tune_progress_ratio">Tuning %1$d/%2$d (%3$d%%)</string>
     <string name="menu_perfectpixel">PerfectPixel Fix</string>
     <string name="menu_perfectpixel1">PerfectPixel Reduce</string>
     <string name="menu_perfectpixel2">PerfectPixel 5X</string>

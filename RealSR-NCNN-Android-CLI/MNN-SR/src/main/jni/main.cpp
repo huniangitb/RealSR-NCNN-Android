@@ -284,6 +284,21 @@ static void applyExifOrientation(cv::Mat &image, const path_t &path) {
 #endif
 }
 
+#include <cctype>   // std::tolower(编码格式名比较)
+
+// 编码格式名比较: 大小写不敏感, jpg/jpeg、tif/tiff 视为同一格式(编码器相同)。
+// 用于判断 -f 指定的格式与输出文件名里的扩展名是否真的冲突。
+static bool same_encode_format(const path_t& a, const path_t& b) {
+    path_t x = a, y = b;
+    for (size_t i = 0; i < x.size(); i++) x[i] = (path_t::value_type)std::tolower((int)x[i]);
+    for (size_t i = 0; i < y.size(); i++) y[i] = (path_t::value_type)std::tolower((int)y[i]);
+    if (x == PATHSTR("jpeg")) x = PATHSTR("jpg");
+    if (y == PATHSTR("jpeg")) y = PATHSTR("jpg");
+    if (x == PATHSTR("tif")) x = PATHSTR("tiff");
+    if (y == PATHSTR("tif")) y = PATHSTR("tiff");
+    return x == y;
+}
+
 static void print_usage() {
     fprintf(stderr, "Usage: mnnsr -i infile -o outfile [options]...\n\n");
     fprintf(stderr, "  -h                   show this help\n");
@@ -487,8 +502,18 @@ void *load(void *args) {
 
         // 显式清零: 输出由各 tile 加权累加后归一化写入, 未被任何 tile 覆盖的像素(仅
         // -P 48..64 这类极端 prepadding 才可能出现)否则会读到未初始化堆内容。
-        v.outimage = cv::Mat(v.inimage.rows * scale, v.inimage.cols * scale, CV_8UC3,
-            cv::Scalar(0, 0, 0));
+        // 分配失败(超大输出)以前会抛 cv::Exception 穿出 load 线程 → SIGABRT, 没有任何
+        // 可读信息; 这里就地转成"该图失败 + 明示尺寸", 后面的图继续处理。
+        try {
+            v.outimage = cv::Mat(v.inimage.rows * scale, v.inimage.cols * scale, CV_8UC3,
+                cv::Scalar(0, 0, 0));
+        } catch (const std::exception &e) {
+            fprintf(stderr, "[err] cannot allocate output %dx%d for %s: %s\n",
+                    v.inimage.cols * scale, v.inimage.rows * scale, imagepath.c_str(), e.what());
+            fprintf(stderr, "      use a smaller -s / smaller input, or -B 0 to skip blend buffers\n");
+            g_failed_results++;
+            continue;
+        }
 
         if (ltp->input_files.size() == 1) {
             fprintf(stderr, "scale=%d, w/h/c %d/%d/%d -> %d/%d/%d (%d)\n", scale,
@@ -539,17 +564,34 @@ void *proc(void *args) {
         if (v.id == -233)
             break;
 
-        if (ptp->decensor_mode == -1) {
-            // 返回值必须检查: 推理失败(GPU CL ERROR / 取消)时 outimage 是半成品或未初始化,
-            // 直接 put 会把坏图保存到磁盘且提示 [done]。置空后复用 save 线程既有的
-            // "invalid result" 路径: 打印文件名并跳过写盘(不影响 -233 哨兵终止)。
-            if (mnnsr->process(v.inimage, v.outimage) != 0)
-                v.outimage.release();
-        } else {
-            // decensor: 1 = 未检测到马赛克(outimage 已是原图副本, 正常保存);
-            // <0 = 真失败(空图/通道不支持), 与 -233 哨兵无关, 走下面同一套丢弃逻辑。
-            if (mnnsr->decensor(v.inimage, v.outimage) < 0)
-                v.outimage.release();
+        // 任何异常都必须在这里落地: proc 是独立线程、外层没有任何 try/catch, 一个
+        // cv::Exception(大图分配失败、Rect 越界)就会穿出线程 → std::terminate → SIGABRT
+        // (rc=134), 用户只看到进程消失, 没有 [err]、没有文件名。这里把异常转成
+        // "该图失败" + 一行可读原因, 其余图继续处理。
+        try {
+            if (ptp->decensor_mode == -1) {
+                // 返回值必须检查: 推理失败(GPU CL ERROR / 取消)时 outimage 是半成品或未初始化,
+                // 直接 put 会把坏图保存到磁盘且提示 [done]。置空后复用 save 线程既有的
+                // "invalid result" 路径: 打印文件名并跳过写盘(不影响 -233 哨兵终止)。
+                if (mnnsr->process(v.inimage, v.outimage) != 0)
+                    v.outimage.release();
+            } else {
+                // decensor: 1 = 未检测到马赛克(outimage 已是原图副本, 正常保存);
+                // <0 = 真失败(空图/通道不支持), 与 -233 哨兵无关, 走下面同一套丢弃逻辑。
+                if (mnnsr->decensor(v.inimage, v.outimage) < 0)
+                    v.outimage.release();
+            }
+        } catch (const cv::Exception &e) {
+            // 不再自行累加 g_failed_results: 置空后 save 线程会走 "[err] invalid result"
+            // 并计数, 这里再加一次会让 "N failed" 的统计翻倍。
+            fprintf(stderr, "[err] OpenCV exception on %s: %s\n", v.inpath.c_str(), e.what());
+            v.outimage.release();
+        } catch (const std::bad_alloc &) {
+            fprintf(stderr, "[err] out of memory on %s\n", v.inpath.c_str());
+            v.outimage.release();
+        } catch (const std::exception &e) {
+            fprintf(stderr, "[err] exception on %s: %s\n", v.inpath.c_str(), e.what());
+            v.outimage.release();
         }
 
         tosave.put(v);
@@ -828,22 +870,42 @@ int main(int argc, char **argv)
             case 'c':
                 color_type = atoi(optarg);
                 break;
-            case 'b':
+            case 'b': {
+                // 非法后端号旧实现被静默忽略(仍按默认 OPENCL 跑), 用户以为换了后端。
+                int bv = atoi(optarg);
+                if (bv < 0 || bv > 14) {
+                    fprintf(stderr, "[err] invalid -b %d (backend type 0..14)\n", bv);
+                    return -1;
+                }
                 if (backend_type != MNN_FORWARD_CPU)
-                    backend_type = atoi(optarg);
+                    backend_type = bv;
                 break;
+            }
             case 'T':
                 tuneMode = 1;   // 开启 GPU WIDE 调优(与 GUI 语义一致: -T=开启, 默认关闭)
                 break;
-            case 'u':
-                tuneLevel = atoi(optarg);   // 仅 -T 开启时生效: 0=WIDE / 1=NORMAL / 2=FAST
-                if (tuneLevel < 0 || tuneLevel > 2)
-                    tuneLevel = 0;
+            case 'u': {
+                // 仅 -T 开启时生效: 0=WIDE / 1=NORMAL / 2=FAST。
+                // 越界旧实现静默退回 WIDE(最贵的一档), 首跑时间凭空翻 5 倍, 改为报错。
+                int lv = atoi(optarg);
+                if (lv < 0 || lv > 2) {
+                    fprintf(stderr, "[err] invalid -u %d (0=WIDE, 1=NORMAL, 2=FAST)\n", lv);
+                    return -1;
+                }
+                tuneLevel = lv;
                 break;
-            case 'A':
+            }
+            case 'A': {
+                // 余量按 64px 一档扣除。上界 16 覆盖 rung 表全长的极端档; 超出通常是把
+                // -A 当像素数写错(如 -A 64), 旧实现只钳下界, 这种值会把 rung 表扣空 ->
+                // 自动切块静默关闭, 且因探测失败不写缓存 -> 每次运行白跑一遍探测。
                 autoTileMargin = atoi(optarg);
-                if (autoTileMargin < -1) autoTileMargin = -1;
+                if (autoTileMargin < -1 || autoTileMargin > 16) {
+                    fprintf(stderr, "[err] invalid -A %d (-1=adaptive, 0..16 rungs of 64px)\n", autoTileMargin);
+                    return -1;
+                }
                 break;
+            }
             case 'a':
                 // -a 自动探测最大 tile; -a768 指定探测上限。结果写 <model>.tile<backend>
                 autoTile = 1;
@@ -870,13 +932,23 @@ int main(int argc, char **argv)
                 break;
             case 'B':
                 blendMode = atoi(optarg);    // 拼接方式(0=硬拼, 1=交叉溶解)
+                if (blendMode != 0 && blendMode != 1) {
+                    fprintf(stderr, "[err] invalid -B %d (0=hard paste, 1=cross-dissolve)\n", blendMode);
+                    return -1;
+                }
                 break;
-            case 'I':
+            case 'I': {
                 // 缩小插值: 0=AREA(默认) 1=LANCZOS4 2=CUBIC
-                downscaleFilter = (atoi(optarg) == 1) ? cv::INTER_LANCZOS4
-                                : (atoi(optarg) == 2) ? cv::INTER_CUBIC
-                                                      : cv::INTER_AREA;
+                int iv = atoi(optarg);
+                if (iv < 0 || iv > 2) {
+                    fprintf(stderr, "[err] invalid -I %d (0=AREA, 1=LANCZOS4, 2=CUBIC)\n", iv);
+                    return -1;
+                }
+                downscaleFilter = (iv == 1) ? cv::INTER_LANCZOS4
+                                : (iv == 2) ? cv::INTER_CUBIC
+                                            : cv::INTER_AREA;
                 break;
+            }
             case 'R':
                 reflectPad = true;           // 镜像预扩边(默认已开, 显式传入兼容旧脚本)
                 break;
@@ -921,6 +993,19 @@ int main(int argc, char **argv)
 
 
 
+    // -e(建议格式)同样必须校验: 旧实现只校验 -f, 于是 "-e jpg2" 逐张 save failed、
+    // 整批零产出、退出码 1, 但没有任何一行说明是格式名写错了。
+    if (!suggested_format.empty() && !is_supported_encode_format(suggested_format))
+    {
+        fprintf(stderr, "[err] invalid -e format: %s\n", suggested_format.c_str());
+        return -1;
+    }
+    if (!output_format.empty() && !is_supported_encode_format(output_format))
+    {
+        fprintf(stderr, "[err] invalid -f format: %s\n", output_format.c_str());
+        return -1;
+    }
+
     if (!path_is_directory(outputpath))
     {
         path_t ext = get_file_extension(outputpath);
@@ -936,11 +1021,6 @@ int main(int argc, char **argv)
                 output_format = PATHSTR("bmp");
             else if (ext == PATHSTR("tif") || ext == PATHSTR("TIF") || ext == PATHSTR("tiff") || ext == PATHSTR("TIFF"))
                 output_format = PATHSTR("tiff");
-        }
-        if (!output_format.empty() && !is_supported_encode_format(output_format))
-        {
-            fprintf(stderr, "invalid output format\n");
-            return -1;
         }
     }
 
@@ -966,6 +1046,27 @@ int main(int argc, char **argv)
         int ret = collect_input_output_files(inputpath, outputpath, effective_format, name_pattern, prog_name, input_files, output_files);
         if (ret != 0)
             return -1;
+
+        // -f 覆盖输出扩展名(见下): 只有 -f 显式给出时才动文件名。
+        if (!output_format.empty())
+        {
+            for (size_t i = 0; i < output_files.size(); i++)
+            {
+                path_t cur_ext = get_file_extension(output_files[i]);
+                if (cur_ext.empty() || same_encode_format(cur_ext, output_format))
+                    continue;
+                size_t sep = output_files[i].find_last_of(PATHSTR("/\\"));
+                size_t dot = output_files[i].rfind(PATHSTR('.'));
+                // 扩展名必须是文件名里的点(目录名里的点不算), 否则保持原样
+                if (dot != path_t::npos && (sep == path_t::npos || dot > sep))
+                {
+                    path_t old_path = output_files[i];
+                    output_files[i] = output_files[i].substr(0, dot + 1) + output_format;
+                    fprintf(stderr, "output format forced by -f: %s -> %s\n",
+                            old_path.c_str(), output_files[i].c_str());
+                }
+            }
+        }
 
         ret = filter_files_by_size_threshold(input_files, output_files, skip_size, verbose);
         if (ret != 0)
@@ -1135,6 +1236,12 @@ int main(int argc, char **argv)
             // (tilesize-2*prepadding)过小, 边缘 tile 大量 copyMakeBorder 黑边, 拼接输出错乱;
             // 且设备端 MNN 对部分模型在 128x128 输入有推理 bug(64/256 正常), 统一 256 规避。
             tilesize = 256;
+        } else if (tilesize < 0 || (tilesize > 1024 && tilesize < 2048)) {
+            // 1025..2047 落在两个语义之间(既不是边长, 也不到像素预算阈值): 旧实现把它
+            // 当边长, floorRung 后实际形状与用户输入无关, 且在设备上必然撞 image2d 上限
+            // 回退 CPU(比纯 CPU 还慢)。负数同理, 报错比钳到 64 更有用。
+            fprintf(stderr, "[err] invalid -t %d (edge 64..1024, or >=2048 as pixel budget)\n", tilesize);
+            return -1;
         } else if (tilesize >= 2048) {
             // 像素量语义: -t N(>=2048) = 单 tile 最大输入像素预算,
             // 边长取 <=sqrt(N) 的最大 64 倍数(与 GUI 滑条 64 步进对齐), 钳位 [64,1024]。
@@ -1146,8 +1253,12 @@ int main(int argc, char **argv)
             fprintf(stderr, "tile pixel budget %d -> tile edge %lld\n", tilesize, edge);
             tilesize = (int)edge;
         }
-        if (tilesize < 64)
+        if (tilesize < 64) {
+            // 帮助文本旧写 32..1024, 但有效区 = tile - 2*prepadding, 32 时只剩 8px,
+            // 等于全图黑边; 抬到 64 并明确告知(不是静默改值)。
+            fprintf(stderr, "[warn] -t %d too small, using 64 (edge must be >= 64)\n", tilesize);
             tilesize = 64;
+        }
         mnnsr.tilesize = tilesize;
         mnnsr.prepadding = prepadding;
         mnnsr.load_opt = loadOpt;   // -l 切块加载优化(0=同步, 1=预取流水线)

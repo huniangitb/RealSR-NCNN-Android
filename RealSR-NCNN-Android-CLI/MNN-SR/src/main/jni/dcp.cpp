@@ -178,7 +178,12 @@ int DCP::load(const std::string &modelpath, bool cachemodel, bool nchw)
 
 
 cv::Mat DCP::TensorToCvMat(void) {
-    interpreter_output->copyToHostTensor(output_tensor);
+    // 与 MNNSR::TensorToCvMat 同: 读回失败时 host 缓冲仍是上一块内容(非零), 看不出来,
+    // 会静默拼出重复块。这里必须硬失败(返回空 Mat, 调用方中止)。
+    if (!interpreter_output->copyToHostTensor(output_tensor)) {
+        fprintf(stderr, "[err] DCP copyToHostTensor failed (device->host readback)\n");
+        return cv::Mat();
+    }
     int C = output_tensor->channel();
     int H = output_tensor->height();
     int W = output_tensor->width();
@@ -217,7 +222,11 @@ int DCP::process(const cv::Mat &inimage, cv::Mat &outimage, const cv::Mat &mask)
                        paddedTile.cols * paddedTile.channels(),
                        input_tensor);
 
-    bool r = interpreter_input->copyFromHostTensor(input_tensor);
+    // 上传失败时 input tensor 里是未初始化(或上一块)的数据, 推理结果无意义且不会报错。
+    if (!interpreter_input->copyFromHostTensor(input_tensor)) {
+        fprintf(stderr, "[err] DCP copyFromHostTensor failed (host->device upload)\n");
+        return -1;
+    }
 
     if (inputs_num > 1) {
         cv::Mat inMask;
@@ -239,7 +248,10 @@ int DCP::process(const cv::Mat &inimage, cv::Mat &outimage, const cv::Mat &mask)
         return -1;
     }
     outimage = TensorToCvMat();
-
+    if (outimage.empty()) {
+        fprintf(stderr, "[err] DCP produced no output (see the error above)\n");
+        return -1;
+    }
 
     if (cachemodel) {
         MNN::ErrorCode cacheRet = interpreter->updateCacheFile(session);

@@ -242,6 +242,9 @@ private fun MainActivity.whiteFileFromUri(uri: Uri?, path: String): Boolean {
             showSnackbar(getString(R.string.cannot_read_image))
         }
     }
+    // 导入失败但 input.png 已被 deleteFile 删掉: 必须刷新"已选图"状态, 否则 hasInput 停在 true,
+    // 运行按钮仍可点、预览还是上一张图, 一点运行就必然失败。
+    refreshHasInput()
     return false
 }
 
@@ -517,7 +520,9 @@ internal fun MainActivity.saveInputImage(inputStream: InputStream, path: String)
 
         file.createNewFile()
         val outStream = FileOutputStream(file)
-        outStream.write(buffer, 0, read)
+        // 0 字节输入流: read 仍是 -1, write(buffer, 0, -1) 抛 IndexOutOfBoundsException
+        // (不是 IOException, 旧代码只 catch 了 IOException → 选图直接崩)
+        if (read > 0) outStream.write(buffer, 0, read)
         while (inputStream.read(buffer).also { read = it } != -1) {
             outStream.write(buffer, 0, read)
         }

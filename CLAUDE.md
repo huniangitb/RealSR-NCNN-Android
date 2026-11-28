@@ -85,8 +85,7 @@ MNNSR:自底向上探测(回退即停, 判据设备自适应)+ 动态切块(吞�
 - 旧设计自顶向下先测最贵档:大模型 182s 里只有 45s 花在通过项。
 - 新设计:逐档**升序**真推理,某档失败或判回退即停,上一档即最大可用档;下一档跨度按水位自适应(水位 ≤ maxAlloc/2 时跳档,上限 256;`64→128` 恒 64 步)。停止条件成立:回退与显存峰值随 tile 单调。
 - 代价:失去「自顶向下对空洞免疫」(448-fail/512-ok 时升序停在空洞选更小档),但空洞只在接近显存上限处出现,那里本就被回退/余量排除。
-- **仍保留逐档真实推理**:执行期分配失败/坏核只有真推理能暴露(见「勿重试」)。
-- 验收:大模型 182s → 9.8s,停 320、选 tile 256;小模型 10.1→9.1s(仍 1024);`-a256` 4.4s;自动档输出与固定 256 md5 相同。
+- **仍保留逐档真实推理**(执行期分配失败/坏核只有真推理能暴露,见「勿重试」)。验收:大模型 182s → 9.8s,停 320、选 256;小模型 10.1→9.1s(仍 1024);自动档输出与固定 256 md5 相同。
 - 水位解析改为**锚点宽松解析**(只认 `step <n>` 与 `water live/peak`);原固定 sscanf 因时序行新增 `cpu` 字段就静默失配 → 水位取不到 → 自适应余量退回昂贵重跑(约 +125s)。
 - 诊断:启动打印 `cl image2d limit`;`process tiles` 后打印每种推理形状的块数。
 - 未复现:用户报告的「运行期显存报错」在固定 384 跑 9 块时未复现(0 条 CL ERROR);若再出现需给模型/tile/图大小/是否开调优。
@@ -150,12 +149,11 @@ MNNSR:自底向上探测(回退即停, 判据设备自适应)+ 动态切块(吞�
 - 真机 A/B(同一命令 `-b 0 -s 4 -P 10 -a -i in.jpg`):批次 3 `shape 64 TIMEOUT after 60.0s` → give up,回落 `-t` 256、无 rung 表、**106.1s**;批次 4 64/128/192/256 全 ok **16.46s**,`use tile 256` + 代价表 → 选 **shape 192**(12 块)、**52.2s(−51%)**。缓存 `v5 256 0 64:388,128:1395,192:2698,256:5483`;`-a` 输出 md5 == `-t 192`(逐字节);`-t 128` 仍 `6013dd27…`;GPU `-b 3 -a -t 256` 的 rung/水位/margin/最终 tile 与批次 3 逐行一致。
 - **随包 ncnn 运行时与链接期对齐**:assets 的 `libncnn.so` 曾是 ncnn 1.0.20250503(10,223,936B),而二进制实际链接 3rdparty 的 1.0.20260526(9,968,704B)—— APK 一直在跑一年前的 ncnn(没炸只因 5 个二进制所需符号两库都齐,54/54)。修复:新增 `RealSR-NCNN-Android-CLI/CMake/sync-runtime-libs.cmake`(同步 `libncnn.so`/`libc++_shared.so`;`-DCHECK=ON` 只检查漂移),挂到 `assets.cmake` 的 POST_BUILD,以后构建 ncnn 模块自动把**本次链接的**库同步进 assets;`libomp.so` 刻意不同步(只有预编译 magick 需要,仓库无权威来源,只告警)。真机 A/B(4 后端 × CPU/GPU,`LD_LIBRARY_PATH` 切库 + 空库负向对照):`resize` 与 `srmd-gpu` 逐字节相同;`realsr` 52.31/55.85dB、`realcugan` 93.29/61.92dB(maxdiff ≤15/255),均小于同一库内 CPU↔GPU 差异(realsr 50.4dB、realcugan 7.05dB)→ 无质量回归。**副作用**:realsr/realcugan 输出 md5 会变(像素级,PSNR ≥52dB);srmd/resize 不变。
 - 版本:versionCode 55 → **56**(assets 的 `libncnn.so` 变了,不递增则已装用户拿不到新库);真机覆盖安装后启动刷新 65 个 assets、无 ANR。CI 的 `NCNN_URL` 从 `ncnn-20250503` 更新到 `ncnn-20260526`。
-- SRMD 的 `-g -1` 改为明确报错(SRMD 是 Vulkan 专用:`load()` 无条件 `new ncnn::Pipeline(net.vulkan_device())`、`process()` 从 vulkan_device 取 allocator 跑自定义 shader,`-g -1` 实测在 `Pipeline::Pipeline` 里 SIGSEGV)→ 打印 `srmd-ncnn requires Vulkan...` 并 exit 255(不再是误导性的 `invalid gpu device`);`-g 99` 仍报非法设备。versionCode 56→**57**。**注:该模块已于同日整体删除(见下),以上仅作历史记录。**
-- 仍未覆盖:全屏对比层的「缓慢 pinch 缩放」路径(adb 注入不了双指)。
+- SRMD 的 `-g -1` 曾改为明确报错(`load()` 无条件建 Vulkan Pipeline,`-g -1` 实测 SIGSEGV);versionCode 56→**57**。**该模块已于同日整体删除(见下),仅作历史记录。** 仍未覆盖:全屏对比层「缓慢 pinch 缩放」(adb 注入不了双指)。
 
 ### 死代码清理(dead code/死代码,2026-10-22)
-- **删 `Resize-CLI/`**:`RealSR-NCNN-Android-CLI/Resize` 的旧 demo 副本,长期无法构建(`cmake_minimum_required 3.4.1` 被 CMake 4.x 拒、缺 `libwebp` 子模块、`stbi_write_jpg` 传了 7 个参数而 API 是 6 个);功能已由 Resize 模块覆盖。
-- **删 `Waifu2x` 模块 + `waifu2x-ncnn` 资产**:GUI 从未接入(无预设命令、无「隐藏程序」项、`buildExtraCommands` 不生成),5.3MB 白躺;waifu2x 模型仍可走 MNN-SR 的 `.mnn`。连带 `settings.gradle`、`build-waifu2x.sh`、`test-waifu2x.bat`、`test-all.{bat,sh}` 分支、README 模块数与 assets 树。
+- **删 `Resize-CLI/`**:旧 demo 副本,长期构建不了(CMake 4.x 拒 3.4.1、缺 libwebp、`stbi_write_jpg` 参数量不符),功能已由 Resize 覆盖。
+- **删 `Waifu2x` 模块 + 资产**:GUI 从未接入(无预设/无隐藏项/`buildExtraCommands` 不生成),5.3MB 白躺;模型仍可走 MNN-SR 的 `.mnn`。连带 settings.gradle、构建脚本、README 与 assets 树。
 - **删 `RealSR/`(10 文件)、`SRMD/`(18 文件) + `realsr-ncnn`(5,366,104B)、`srmd-ncnn`(5,428,312B)**:`COMMAND_0` 从无这两个预设,assets 也无 `models-RealSR`/`models-SRMD`(无模型可用),而「自定义模型目录」只认 `.mnn` 并只生成 `mnnsr-ncnn` → 应用内**完全不可达**(推翻第一轮「仍出现在隐藏程序里」的保留判断)。GUI 同步删 `PROGRAM_REALSR`/`PROGRAM_SRMD`/`ALL_PROGRAMS`、两个隐藏程序开关(`hide_realsr`/`hide_srmd`)、`run20` 与 `injectParams` 的正则分支、「srmd 不注入 `-g -1`」特例;`verifyBundledAssets` 与 CI 必需清单同步;删 4 个构建/测试脚本并改 `test-all.{sh,bat}`。
 - GUI 死代码:15 条无引用字符串、`name3`/`previewHeight` 只写不读字段、`CommandListManager.genCmdFromModel()`、`CommandBuilder.buildArray()`、`Theme.kt` 的 `isInDarkTheme/KeyColors/keyColorFor`、未引用 drawable。**`command_warn` 没删**(「添加命令」框原样交给 sh 执行,风险提示显示在该框下方)。
 - 结果:release APK 268,390,810B → **264,247,822B**(解压后 −10.8MB);单测 20/20;`assembleRelease` 通过;真机覆盖安装 `base.apk` md5 与本地一致;隐藏程序只剩 5 项(realcugan/mnnsr/resize/magick/anime4k),主页模型下拉 8 项不变,跑 real-esrgan x2 exit 0。
@@ -217,10 +215,8 @@ MNNSR:自底向上探测(回退即停, 判据设备自适应)+ 动态切块(吞�
 
 ### 1.14.1 预发布(2026-10-22)
 - 补丁改由 `feature/mnnsr-runtime` 生成后,按该分支重建运行时(`libMNN.so` 2,493,696 / `libMNN_CL.so` 2,322,312 / `libMNN_Vulkan.so` 785,320)并重编 `mnnsr-ncnn`,再打 release 包。
-- **等价性(机械核对)**:去掉 `.note.gnu.build-id` 后 `libMNN.so`/`libMNN_Vulkan.so` 与 58 的库逐字节相同,`libMNN_CL.so` 只少 816B(删掉的死函数);`mnnsr-ncnn` 的 md5 变化仅因内嵌 `__TIME__`(可打印字符串集合完全一致,`16:38:12`→`21:36:56`)→ 推理行为不变。静态符号闭合:四个二进制对本包 6 个 .so + NDK 系统 stub 的未解析符号均为 0。
-- 包:`RealSR-NCNN-Android-GUI-armv8a-1.14.1.apk` **257,665,422B**,sha256 `1f57ea93…`,versionCode **59** / versionName 1.14.1;已上传 GitHub 预发布 `v1.14.1`(API 返回的 asset digest 与本地 sha256 一致)。
-- 58→59 的理由:二进制确实变了(即便语义等价),不递增则已装 58 的用户拿不到;`versionName` 升到 1.14.1 以与既有 `v1.14.0` 发布页区分。
-- **未在真机安装验证**(打包时 `adb devices` 为空),库侧等价性沿用上一轮隔离目录 A/B;下次连机需补 `adb install -r` + 跑图 + GPU/CPU 输出 md5 回归。
+- **等价性**:去 `.note.gnu.build-id` 后 `libMNN.so`/`libMNN_Vulkan.so` 与 58 逐字节相同,`libMNN_CL.so` 只少 816B;`mnnsr-ncnn` 只因内嵌 `__TIME__` 变 md5 → 推理不变;四个二进制未解析符号均为 0。
+- 包 `…-1.14.1.apk` **257,665,422B**,sha256 `1f57ea93…`,versionCode **59**;已上传 GitHub 预发布 `v1.14.1`(asset digest 与本地一致)。58→59 的理由:二进制确实变了,不递增已装 58 的用户拿不到。**打包时无设备,未做真机安装验证**,库侧等价性沿用隔离目录 A/B。
 
 ### 1.14.2(2026-11-28):FAST 默认调优档 + 首跑省 12s + 审查修复
 - 包:versionCode **60** / versionName 1.14.2;`mnnsr-ncnn` md5 **125f393ce57a1e78c384ddb184602128**(6,540,216B)。**运行时库回退**:仓库里 11-16 那份是 Hexagon 实验分支构建(libMNN.so 2,944,632B,启动会打印 `[MNN::Hexagon] Open libMNN_htpops.so, error=dlopen failed`),已换回 Oct-22 权威三件套(`libMNN.so` 2,493,696 md5 85c79f92… / `libMNN_CL.so` 2,322,312 md5 3fc6830a… / `libMNN_Vulkan.so` 785,320 md5 58137a00…),wip 版留 `*.bak-wiphex-20261128`。
@@ -250,4 +246,13 @@ MNNSR:自底向上探测(回退即停, 判据设备自适应)+ 动态切块(吞�
 - 运行时产物(NDK 30,strip 后):`libMNN.so` **2,521,584B** md5 `049544240efdbec85f5f3a927a2b7aa5` / `libMNN_CL.so` 2,328,320B `64968e9456fe01c6b477f8e70c140a62` / `libMNN_Vulkan.so` 785,832B `7208323a5441680cbc6b8fa14c92f362`;`mnnsr-ncnn` **6,540,736B**。补丁重生成后 `mnnsr-mainline.patch` **940 行 / 25 文件 +412/−24**。
 - 版本 versionCode **60→61** / versionName **1.14.2→1.14.3**(运行时二进制变了);APK `RealSR-NCNN-Android-GUI-armv8a-1.14.3.apk` **257,703,374B** md5 **37d3b759e695351c81d7449bc8f6c1be**,装后设备 `base.apk` 与之逐字节一致。提交见 `git log --grep 1.14.3`(本轮多次 amend,不记死 SHA)。
 - **GUI 真机端到端(v61)**:选图 800x600 → 运行 → 出图 1600x1200;日志出现 `[memory] gpu live 130.6MB peak 130.6MB` → 界面显示「内存峰值: 约 130.6 MB」,`finish, use 9.382 second`(x2 模型,probe 命中缓存 tile 128)。
-- **GUI 自动化新坑(幽灵条目)**:PhotoPicker 首格可能是 MediaStore 里**不存在的 id**(本机 9707;`content query _id=9707` → No result)。点它只在 logcat 留下 `openImageStream: MediaStore id N failed: No item at content://media/external/images/media/N`,界面弹 `cannot_read_image`,**主页状态行仍是内置横幅的 700x280**(横幅 `assets/realsr/img/realsr.png` 就是 700x280 —— 可用它判断"其实没选中图")。`pm clear com.android.photopicker` **不能**清掉这类条目。可靠做法:dump picker 的 `content-desc`(形如"照片拍摄于 2026年11月28日 19:15")按拍摄时间挑真实格子;推图/删图前后同步维护 MediaStore(删文件前先 `content delete --where "_id = N"`),否则每删一张就多一个幽灵。
+
+### 1.14.4(2026-11-29):调优进度契约重写 + CLI/GUI 体检(各 8 条)
+- **`TUNE_PROGRESS` 为什么是假的**(别再"修数字"):done/total 在 **`OpenCLRuntime`** 上(生命周期比 backend 长,二次 resize 继续累加),total 唯一来源是 `OpenCLBackend::onExecuteBegin` 用 `mTuneExecCount`(**execution 数**)设的一次 —— 实测 **49 个真实 session vs total=1026**,`done>total ⇒ total=done` 兜底把假 100% 焊死。时间上 3 个 session 占 73%(34.3/20.5/16.7s),其余 ≤4.6s → **按 session 数画进度条会在 20/49 处卡 71 秒**。
+- **新契约** `struct GpuTuneProgress { sessions; sessionsTotal; candidates; elapsedMs; }`:`sessionsTotal` 恒 **-1=unknown**(宿主可 `setGpuTuneProgressTotal`,钳位已删);`candidates` = 本 session 候选数(`exchange(0)` 边界清零);`elapsedMs` 单调不复位。tick = 4 处 tuning 会话 + gemm 候选准备;Vulkan 同契约(仅 session)。**不做 pre-count pass**:pass A 可能污染 `tunedLws`/`mTunedGemmParams` 让 pass B 跳过调优 → 稳态从 30.3s 掉回 43.4s,只表现"变慢",极难发现。
+- CLI 打 `TUNE_PROGRESS: sessions=%d total=-1 cand=%d elapsed=%.1fs`;GUI `ProgressLogHelper.TUNE_PATTERN` → total>0 显示「调优中 s/t (p%)」,否则「调优中 N 个算子 · Xs」(标题栏与通知共用)。真机:WIDE 冷跑 105 行 / `sessions=49 elapsed=107.2s` / load 108.8s;FAST 53 行 / load 3.3s;缓存命中零调优行;**四档输出 md5 全 `8d226b8a72…`**。
+- **CLI 体检 8 条**:① blend 缓冲 19B/px 预检(`MemAvailable` 75%)+ proc/load try-catch → 不再 SIGABRT;② `-t` 1025..2047 报错;③ `-i`/`-o` 同 inode 拒跑(顺带修 `-o out/` 拼 `out/.png`、不存在目录自动建);④ `-f` 冲突时改扩展名;⑤ `-A` 校验 -1..16,余量扣穿时**回落最小已验档并写缓存**(旧:清空 → `-a` 静默关闭 + 每次白探);⑥ `TensorToCvMat` 未知颜色空间以前返回未赋值空 Mat → 补 `C<=0`/`C==2`/`C>3`/未知 color 兜底;⑦ `-b`/`-u`/`-I`/`-B` 越界一律报错;⑧ DCP 通道 copyFrom/copyTo 返回值与空输出检查。
+- **GUI 体检 8 条**:多选+自动导出误报失败(用未替换的 `cmd` 判 `output.png` → `cp` 已删文件)、转屏重建后 busy 归零(`ImageProcessor.isRunning()` + `onServiceConnected` 回填)、导入失败 hasInput 残留、设置页三开关只写 sp、0 字节流崩溃、路径非法时整批丢弃、通知滑不掉无停止、基准第 2 步标题仍是"完成"。
+- **通知栏"停止"**:以前只杀进程 → 界面永久"处理中"。现 `addAction(notification_stop → ACTION_STOP_TASK)` + `setStopListener(Runnable)` 回调 `stopCommandState()`;`onDestroy` 前 `setStopListener(null)`。
+- 版本 **62 / 1.14.4**(运行时三件套 + mnnsr-ncnn 都变)。取证见 `.review/REVIEW-2026-11-28.md` §5.1。
+- **包**:APK **257,708,198B** md5 `06610c47…`,设备 `base.apk` 逐字节一致;真机冒烟 2120x3000 → 560 tiles/4240x6000 完成,通知栏「停止」动作在,发 `ACTION_STOP_TASK` 后 4s 内进程与通知全清、界面回空闲。

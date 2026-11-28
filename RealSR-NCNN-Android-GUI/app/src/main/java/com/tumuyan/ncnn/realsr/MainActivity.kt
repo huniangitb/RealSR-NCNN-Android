@@ -149,6 +149,15 @@ class MainActivity : ComponentActivity() {
         override fun onServiceConnected(className: ComponentName, service: IBinder) {
             processingService = (service as ProcessingService.LocalBinder).service
             isBound = true
+            // Activity 重建(转屏/小窗/改字号)后 busy/progressText 都是新的默认值, 而任务仍在
+            // 服务里跑: 不回填就显示"空闲" —— 停止按钮消失, 再点运行会先把上一轮 SIGKILL 掉。
+            if (processingService?.isTaskRunning() == true) {
+                busy = true
+                if (progressLogHelper == null) progressLogHelper = ProgressLogHelper().also { it.reset() }
+                progressText = processingService?.lastProgressText ?: ""
+            }
+            // 通知栏"停止": 服务侧杀任务后经此回调复位界面(否则界面永远停在"处理中")
+            processingService?.setStopListener { stopCommandState() }
         }
 
         override fun onServiceDisconnected(arg0: ComponentName) {
@@ -248,12 +257,7 @@ class MainActivity : ComponentActivity() {
         if (sp.contains("tuneModels")) sp.edit().remove("tuneModels").apply()
         autoSave = sp.getBoolean("autoSave", false)
         showFinalCommand = sp.getBoolean("showFinalCommand", false)
-        // "工作时保持屏幕常亮" 之前只读进字段、从未生效(grep 无 FLAG_KEEP_SCREEN_ON)
-        if (keepScreen) {
-            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        } else {
-            window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        }
+        applyKeepScreen()
         notify = sp.getInt("notify", 0)
         format = sp.getInt("format", 0)
         dirOutputFormat = sp.getInt("dirOutputFormat", 0)
@@ -325,6 +329,8 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         super.onDestroy()
         if (isBound) {
+            // 先摘掉回调再解绑: 服务可能比 Activity 活得久, 留着就是一个指向已销毁 Activity 的引用
+            processingService?.setStopListener(null)
             unbindService(connection)
             isBound = false
         }
@@ -409,6 +415,8 @@ class MainActivity : ComponentActivity() {
             progressText = ""
             return
         }
+        // 上一步的"完成"必须清掉: 否则第 2 步全程(数十秒)标题栏都写着"完成"
+        progressText = ""
         // 统一注入参数(后端/切块/加载优化/调优等)
         val cmd = buildMnnsrCommand(BENCH_MARK_COMMANDS[index])
         processingService?.startTask(cmd, dir, notify, object : ImageProcessor.ProcessCallback {
@@ -549,10 +557,24 @@ class MainActivity : ComponentActivity() {
         notificationManager.notify(NOTIFY_ID, builder.build())
     }
 
+    /** "工作时保持屏幕常亮": 设置页开关改动后也要立刻生效(不能等到下次 onResume) */
+    internal fun applyKeepScreen() {
+        if (keepScreen) {
+            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
     internal fun stopCommand() {
         // busy/进度必须无条件复位: 旧实现只有在服务仍绑定时才清, 一旦服务异常解绑
         // (崩溃/被系统回收)用户点"停止"就无事发生, 按钮永久停在"处理中"。
         if (isBound && processingService != null) processingService?.cancelTask()
+        stopCommandState()
+    }
+
+    /** 只复位界面状态(不发取消请求): 供通知栏"停止"回调使用, 那边的进程树已由服务杀掉。 */
+    internal fun stopCommandState() {
         busy = false
         progressText = ""
     }
@@ -684,7 +706,11 @@ class MainActivity : ComponentActivity() {
         }
 
         val runNcnn = benchMarkMode || modelName != "SR"
-        var exportOneFile = runNcnn && (autoSave || (inputFile?.isDirectory == true && inputIsGifAnimation))
+        // exportDir(目录批处理写 savePath)时 CLI 已直接把文件写进相册目录, 不能再追加
+        // "cp output.png <相册>" —— 那个 output.png 已被删除、也不会再生成, cp 失败会让
+        // 整条命令退出码非 0, 于是"导出成功却报失败 + 不触发媒体扫描"。
+        var exportOneFile = runNcnn && !exportDir
+            && (autoSave || (inputFile?.isDirectory == true && inputIsGifAnimation))
             && cmd.contains("output.png")
         if (benchMarkMode) {
             exportOneFile = false
@@ -733,7 +759,7 @@ class MainActivity : ComponentActivity() {
                     runOnUiThread {
                         log = progressLogHelper?.getDisplayText() ?: ""
                         if (progressLogHelper?.hasProgress() == true) {
-                            progressText = progressLogHelper?.getProgressText() ?: ""
+                            progressText = progressLogHelper?.getProgressText(this@MainActivity) ?: ""
                         }
                     }
                 }

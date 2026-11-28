@@ -122,7 +122,8 @@ public:
      *  1 = 开启调优(mode=IMAGE|TUNING_WIDE), 首次运行逐算子 GPU benchmark 选最优 LWS(大模型可能极慢),
      *      调优结果存 cache 后秒开且性能最优。
      * 语义统一(CLI 与 GUI 一致): 默认 0(CLI 需 -T 显式开启; GUI 仅对调优管理页勾选的模型附加 -T)。
-     * 调优期间会输出 "TUNING|..." 状态行与 "TUNE_PROGRESS: done/total" 进度行。
+     * 调优期间会输出 "TUNING|..." 状态行与 "TUNE_PROGRESS: sessions=.. total=.. cand=.. elapsed=.." 进度行
+     * (total 恒为 -1: MNN 无法先验得知 session 总数, 不伪造百分比)。
      */
     int tuneMode = 0;
     /**
@@ -229,10 +230,13 @@ private:
     std::function<bool(int, int, int, int)> progressCallback_ = nullptr;  // 进度回调 (已完成, 总数, tile宽, tile高); 返回 false 表示取消
     std::function<void(const std::string&)> infoCallback_ = nullptr;       // 文本信息回调 (探针进度等实时上报)
     bool tuningReported_ = false;  // TUNING| 状态行是否已打印(仅实际发生算子调优时置位, 缓存命中二次运行不打印)
-    // 调优进度快照(最后一次 TUNE_PROGRESS 回调的 done/total): 调优中途失败时 done<total,
-    // 据此拒绝写 .tuned 标记 —— 否则 GUI 会认为该模型"已调优"而不再重试, 永久卡在半调优状态。
-    int tuneDone_ = 0;
-    int tuneTotal_ = 0;
+    // 调优进度快照(最后一次 TUNE_PROGRESS 回调): 已完成 tuning session 数、当前 session 已测候选数、
+    // 累计耗时。MNN 侧不提供 session 总数(要精确知道只能先跑一遍不调优的 resize, 代价与复杂度都不划算),
+    // 故没有 done/total 这类"完成度"可判, 只做展示与日志。
+    int tuneSessions_ = 0;
+    int tuneCandidates_ = 0;
+    long long tuneElapsedMs_ = 0;
+    bool colorFallbackWarned_ = false;  // TensorToCvMat 落入"未知颜色空间直通"分支时只告警一次(否则每块刷一遍)
     bool runFailed_ = false;       // 本次 process 发生过推理/resize 失败(禁止写 cache 与 .tuned)
     // 会话配置快照(load() 填充): process() 定期重建 session 时复用, 指针挂到成员
     // sessionBackendCfg_(load 内局部 backendConfig 不可外泄)。

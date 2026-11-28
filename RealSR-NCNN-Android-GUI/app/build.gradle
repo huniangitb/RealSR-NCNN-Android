@@ -30,8 +30,11 @@ android {
         // 61: MNN 运行时换"上游 73d5297b + 6 项补丁",其中两处上游 bug 修好 -c 5/6
         //     (CV 目标格式缺 float blitter、CPU C3ToYUV 用无符号饱和); mnnsr 增加显存峰值
         //     上报,GUI 的"内存峰值"改为取该值。二进制变了 → 递增。
-        versionCode 61
-        versionName '1.14.3'
+        // 62: 调优进度契约改为"session + 候选数"(不再伪造百分比),CLI 补齐一批参数校验/
+        //     越界/静默覆盖防护,GUI 修通知栏"停止"与若干状态不同步。运行时与 CLI 二进制
+        //     都变了 → 递增。
+        versionCode 62
+        versionName '1.14.4'
 
         // 只保留 arm64-v8a 编译
         ndk {

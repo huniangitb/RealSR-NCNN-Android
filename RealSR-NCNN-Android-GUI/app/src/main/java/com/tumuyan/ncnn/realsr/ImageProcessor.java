@@ -43,6 +43,16 @@ public class ImageProcessor {
         void onError(String error);
     }
 
+    /**
+     * 是否有任务在跑。Activity 重建(转屏/小窗/改字号)后必须靠它恢复 busy ——
+     * 服务比界面活得久, 而 busy 只是界面状态, 重建后归 false 会让用户看到"空闲"
+     * 却又停不掉正在跑的任务, 再点运行还会先把上一轮 SIGKILL 掉。
+     */
+    public boolean isRunning() {
+        Future<?> task = currentTask;
+        return task != null && !task.isDone();
+    }
+
     public ImageProcessor() {
         // 使用单线程执行器，确保任务按顺序执行（如果需要并发可以改为 newFixedThreadPool）
         this.executorService = Executors.newSingleThreadExecutor();
@@ -233,12 +243,10 @@ public class ImageProcessor {
                 if (line.startsWith("CPU Group:")) continue;
                 if (line.startsWith("(last_midr")) continue;
                 if (line.startsWith("Error tunning info")) continue;
-                // MNN 算子调优进度(机器格式)复用 PROGRESS 通道: "TUNE_PROGRESS: done/total" → "PROGRESS:done/total",
-                // GUI 进度条显示调优百分比(与 tile 进度同形式, 覆盖式不刷屏)。
-                // "TUNING|..." 为调优状态标识行, 原样转发供 GUI 显示"正在调优"。
-                if (line.startsWith("TUNE_PROGRESS:")) {
-                    line = "PROGRESS:" + line.substring("TUNE_PROGRESS:".length()).trim();
-                }
+                // MNN 算子调优进度 "TUNE_PROGRESS: sessions=.. total=.. cand=.. elapsed=..s" 原样转发:
+                // 上游只报"已完成调优的算子数", 不给总数, 所以这里不换算百分比(旧的 done/total
+                // 映射从第二个形状起恒 100%, 是假进度)。ProgressLogHelper 负责渲染文案。
+                // "TUNING|..." 为调优状态标识行, 同样原样转发。
                 // MNN 侧显存占用(仅 GPU 后端打印): "[memory] gpu live 12.3MB peak 928.7MB"
                 // 换成用户可读的一行, 顶替原先那个不含子进程的 PSS 差值。
                 if (line.startsWith("[memory] gpu live ")) {

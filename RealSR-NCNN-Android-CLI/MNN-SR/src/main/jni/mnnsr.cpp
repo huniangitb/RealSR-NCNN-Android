@@ -4,6 +4,26 @@
 #include "mnnsr.h"
 #include <thread>
 
+// 当前可用内存(MB), 用于在分配大缓冲前给出可读的失败原因。
+// Android/Linux 读 /proc/meminfo 的 MemAvailable(内核估算的"还能拿到的"内存, 已扣除
+// 不可回收的 page cache); 拿不到时返回 0 = 不做预检(不能因为读不到就拒绝运行)。
+static double availableMemMB() {
+#if defined(__ANDROID__) || defined(__linux__)
+    FILE *fp = fopen("/proc/meminfo", "r");
+    if (!fp) return 0.0;
+    char line[256];
+    double kb = 0.0;
+    while (fgets(line, sizeof(line), fp)) {
+        if (sscanf(line, "MemAvailable: %lf kB", &kb) == 1) break;
+        kb = 0.0;
+    }
+    fclose(fp);
+    return kb / 1024.0;
+#else
+    return 0.0;
+#endif
+}
+
 // 切块阶段耗时统计(诊断用): 开启后 process 结束打印 load/infer/post 各阶段累计耗时,
 // 用于真机确认"切块加载时间"占比。默认关闭。
 // #define MNN_LOAD_PROFILE 1
@@ -310,22 +330,27 @@ int MNNSR::load(const std::string &modelpath, bool cachemodel,const bool nchw)
     // createSession/resize 阶段就开始逐算子做 GPU benchmark, 通过全局回调上报"已优化算子/总数"。
     // 必须在 createSession 之前注册, 否则首阶段调优进度丢失。
     // CLI 场景: 首次回调时输出 TUNING| 状态行(GUI 据此显示"正在调优", 仅实际调优时打印,
-    // 缓存命中二次运行时无调优则不输出)与 TUNE_PROGRESS: done/total 机器进度行
-    // (GUI 复用 PROGRESS 通道显示百分比, 覆盖式不刷屏)。
+    // 缓存命中二次运行时无调优则不输出)与 TUNE_PROGRESS: sessions=/total=/cand=/elapsed=
+    // 机器进度行。**没有可信的百分比**: tuning session 总数(MNN 侧能给的只有实测数)在
+    // 调优前无法得知, 故 total 恒 -1, 宿主不得据此画 100% 进度条(GUI 只显示"已调优 N 个
+    // 算子 · 耗时", 见 ProgressLogHelper)。
     // 调优状态在每次 load 重置(同一实例换模型时不残留; 粘性标志尤其必须清)
     tuningReported_ = false;
-    tuneDone_ = 0;
-    tuneTotal_ = 0;
-    MNN::setGpuTuneProgressCallback([this](int done, int total) {
+    tuneSessions_ = 0;
+    tuneCandidates_ = 0;
+    tuneElapsedMs_ = 0;
+    MNN::setGpuTuneProgressCallback([this](const MNN::GpuTuneProgress& info) {
         if (!tuningReported_) {
             tuningReported_ = true;
             fprintf(stderr, "TUNING|模型算子调优中(首次运行较慢, 进度见下)...\n");
         }
-        tuneDone_ = done;
-        tuneTotal_ = total;
-        fprintf(stderr, "TUNE_PROGRESS: %d/%d\n", done, total);
+        tuneSessions_ = info.sessions;
+        tuneCandidates_ = info.candidates;
+        tuneElapsedMs_ = info.elapsedMs;
+        fprintf(stderr, "TUNE_PROGRESS: sessions=%d total=%d cand=%d elapsed=%.1fs\n", info.sessions,
+                info.sessionsTotal, info.candidates, info.elapsedMs / 1000.0);
         if (progressCallback_) {
-            progressCallback_(done, total, 0, 0);
+            progressCallback_(info.sessions, info.sessionsTotal > 0 ? info.sessionsTotal : 0, 0, 0);
         }
     });
 
@@ -1463,11 +1488,16 @@ int MNNSR::probeMaxTileSize(const MNN::ScheduleConfig &probeCfg, int capTile, bo
         if (r <= lim)
             best = r;
     if (best < 64) {
-        // 余量后无可用: 清空集合(否则残留 rung 可能大于调用方回退的 tilesize,
-        // snap 越界超内存预算), 调用方回退 -t 默认值 + 64 倍数上取整
-        safeRungs_.clear();
-        cleanupWater();
-        return 0;
+        // 余量把最大安全档整个扣穿(例: x4 大模型 maxSafe=256, -A 4 = 扣 4 档)。
+        // 旧实现清空集合并返回 0 → -a 静默关闭、探测结果不写缓存 → 每次运行都白跑
+        // 一遍 ~10s 探测, 而且用户看不到任何解释。改为回落到**最小已验档**:语义上最接近
+        // "我要更保守", 同时把实际生效档数如实记回, 缓存与日志不再自相矛盾。
+        const int smallest = safeRungs_.front();
+        fprintf(stderr, "[warn] -A %d leaves no rung under %d (maxSafe %d); "
+                        "using smallest verified rung %d\n",
+                marginRungs, lim, probedMaxRung_, smallest);
+        marginRungsUsed_ = (probedMaxRung_ - smallest) / 64;
+        best = smallest;
     }
     // snap 只需要 ≤best 的 rung(切块形状恒 ≤tilesize=best)
     while (!safeRungs_.empty() && safeRungs_.back() > best)
@@ -1540,6 +1570,18 @@ cv::Mat MNNSR::TensorToCvMat(void) {
     float *data = output_tensor->host<float>();
 
     cv::Mat result;
+    if (C <= 0) {
+        fprintf(stderr, "[err] output tensor has %d channel(s)\n", C);
+        runFailed_ = true;
+        return cv::Mat();
+    }
+    if (C == 2) {
+        // 本仓库没有 2 通道模型(灰度走 C==1, 彩色走 C>=3)。真出现说明模型/颜色参数
+        // 严重不匹配, 直接报错而不是返回空 Mat 让调用方只看到 "invalid result"。
+        fprintf(stderr, "[err] unsupported output tensor with 2 channels\n");
+        runFailed_ = true;
+        return cv::Mat();
+    }
     if (C == 1) {
         // 灰度模式直接处理
         cv::Mat gray = cv::Mat(H, W, CV_32FC1, data);
@@ -1548,8 +1590,13 @@ cv::Mat MNNSR::TensorToCvMat(void) {
         return result;
     } else {
         // 处理彩色图像
+        // 只用前 3 个平面: convertTo(CV_8UC3) 遇到 4 通道会抛 cv::Exception。
+        if (C > 3 && !colorFallbackWarned_) {
+            fprintf(stderr, "[warn] output tensor has %d channels, using the first 3\n", C);
+            colorFallbackWarned_ = true;
+        }
         std::vector<cv::Mat> channels;
-        for (int i = 0; i < C; i++) {
+        for (int i = 0; i < std::min(C, 3); i++) {
             channels.emplace_back(H, W, CV_32FC1, data + i * H * W);
         }
 
@@ -1572,6 +1619,17 @@ cv::Mat MNNSR::TensorToCvMat(void) {
                 cv::cvtColor(rgb, result, cv::COLOR_YCrCb2BGR);
             } else if (color == YUV) {
                 cv::cvtColor(rgb, result, cv::COLOR_YUV2BGR);
+            } else {
+                // 未知颜色空间(-c 3 GRAY 或 -c 11/12 强制 model_channel=1 却配 3 通道
+                // 输出模型): 旧代码这里三个分支都不命中, 紧接着 return 一个**从未赋值**的
+                // cv::Mat → 调用方 outputTile.empty() → process 返回 -1 且不打任何日志,
+                // 用户只看到 "[err] invalid result"。改为按 BGR 直通并告警一次。
+                if (!colorFallbackWarned_) {
+                    fprintf(stderr, "[warn] unexpected color space %d for %d-channel output; "
+                                    "passing planes through as BGR\n", (int)color, C);
+                    colorFallbackWarned_ = true;
+                }
+                result = rgb;
             }
             return result;
         }
@@ -1905,6 +1963,20 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
     cv::Mat weightMap;
     std::vector<float> wxCache;   // blend 列权重缓存(跨 tile 复用, 避免 tile 循环内反复分配)
     if (doBlend) {
+        // 预检: accum(12B/px) + weightMap(4B/px) 加上 main 侧的输出位图(3B/px) = 19B/px。
+        // 4000x3000 @ -s 4 → 16000x12000 需要 2.3GB + 0.77GB, 旧实现在 create() 里直接抛
+        // cv::Exception, 穿出 proc 线程 → SIGABRT(rc=134), 用户只看到进程消失、没有任何
+        // 提示。这里提前算一次并给出可执行的建议(-B 0 或更小的 -s)。
+        const double px = (double)outWidth * (double)outHeight;
+        const double needMB = px * 19.0 / (1024.0 * 1024.0);
+        const double availMB = availableMemMB();
+        if (availMB > 0.0 && needMB > availMB * 0.75) {
+            fprintf(stderr, "[err] %.0f MB needed for %dx%d output (blend buffers + bitmap), "
+                            "%.0f MB available\n", needMB, outWidth, outHeight, availMB);
+            fprintf(stderr, "      use -B 0 (hard paste) or a smaller -s / smaller input\n");
+            runFailed_ = true;
+            return -1;
+        }
         accum.create(outHeight, outWidth, CV_32FC3);
         weightMap.create(outHeight, outWidth, CV_32FC1);
         accum.setTo(0);
@@ -2584,13 +2656,10 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
         // .cache 文件在调优/未调优时都会生成(几何/权重缓存), GUI 无法仅凭 cache 判断
         // 是否已调优; .tuned 标记文件显式区分两种状态(未调优运行/缓存命中二次运行不写)。
         // 门控只能做到"本次运行未检测到失败"。
-        // 无法判定"调优是否跑满": 自定义 MNN(MNN-3.6.1-tune)的进度语义是
-        // done 单调累加且从不重置(OpenCLRuntime::reportTuneProgress 的 fetch_add),
-        // 而 total 仅在首次 resize 时 setTuneProgressTotal 一次(受 getTuneProgressTotal()<0
-        // 保护, 后续形状不再更新)。第二个形状起 done 必然超过 total,
-        // fireGpuTuneProgress 又有 "done > effectiveTotal 则 effectiveTotal = done" 的兜底,
-        // 于是回调恒报 done==total —— 任何基于 done/total 的完成度判断都恒真, 是死代码。
-        // 要真正判定完成度, 需改 MNN 侧: 每轮 resize 重设 total(去掉 <0 保护)或每轮重置 done。
+        // 无法判定"调优是否跑满": MNN 侧只上报已完成 session 数(sessions, 单调累加, 跨 resize
+        // 轮次不重置)与当前 session 的候选数, 不报 session 总数 —— 想先验得知总数只能先跑一遍
+        // 不调优的 resize 去数键, 代价与回归风险都不值得(见 1.14.3 之后的调优进度重构)。
+        // 故 .tuned 标记只表示"本次运行确实发生过调优且未失败", 不代表调优覆盖了全部形状。
         if (tuningReported_ && !modelpath_.empty()) {
             // .tuned 标记与 cache 同样按后端分文件: 调优结果绑定后端,
             // OpenCL 调优完成不代表 Vulkan 可复用(GUI 按当前后端设置查对应标记)。
@@ -2677,6 +2746,12 @@ int MNNSR::decensor(const cv::Mat &inimage, cv::Mat &outimage, const bool det_bo
 
     if (decensor_mode > 0) {
         outimage = dcp->decensor(inimage, inimage, false);
+        // DCP 是独立的推理通道: 它失败时不会往外抛, 只会返回空 Mat。旧代码无条件 return 0,
+        // 于是失败被当成成功, 直到 save 线程才以 "invalid result" 报出来(错误归因错位)。
+        if (outimage.empty()) {
+            fprintf(stderr, "[err] decensor: DCP produced no output\n");
+            return -1;
+        }
         return 0;
     }
 

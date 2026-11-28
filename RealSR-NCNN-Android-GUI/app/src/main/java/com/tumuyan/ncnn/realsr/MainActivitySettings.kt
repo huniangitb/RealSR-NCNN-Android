@@ -248,6 +248,10 @@ internal fun MainActivity.SettingsContent(isWideScreen: Boolean) {
                         onCheckedChange = {
                             keepScreen = it
                             sp.edit().putBoolean("keepScreen", it).apply()
+                            // 同步类级字段: MainActivity 只在 onResume 重读 sp, 而设置页与主页
+                            // 是同一 Activity 的两个分页(切页不触发 onResume) → 不同步则本次不生效
+                            activity.keepScreen = it
+                            activity.applyKeepScreen()
                         },
                     )
                     SwitchPreference(
@@ -272,6 +276,7 @@ internal fun MainActivity.SettingsContent(isWideScreen: Boolean) {
                         onCheckedChange = {
                             useCPU = it
                             sp.edit().putBoolean("useCPU", it).apply()
+                            activity.useCPU = it   // 命令构建读类级字段, 切页不回 onResume
                         },
                     )
                     SwitchPreference(
@@ -280,6 +285,7 @@ internal fun MainActivity.SettingsContent(isWideScreen: Boolean) {
                         onCheckedChange = {
                             autoSave = it
                             sp.edit().putBoolean("autoSave", it).apply()
+                            activity.autoSave = it // 同上: run20 读类级字段决定是否导出
                         },
                     )
                     SwitchPreference(
@@ -718,6 +724,14 @@ internal data class SettingsSnapshot(
 
 /** 保存设置(隐藏程序列表在勾选变化时即时持久化, 不在此重复写) */
 private fun MainActivity.saveSettings(sp: SharedPreferences, s: SettingsSnapshot): Boolean {
+    // 两个目录先校验: 旧实现把校验夹在 put 中间并提前 return, 于是只要路径非法
+    // (目录被删/写成了文件名), 同一批里已 put 的十余项全部丢失(editor 从未 apply),
+    // 而界面本地 state 仍显示"已改", 重启后回到旧值。
+    val extraPathV = s.extraPath.trim()
+    val savePathV = s.savePath.trim()
+    if (folderHasErr(extraPathV)) return false
+    if (folderHasErr(savePathV)) return false
+
     val editor = sp.edit()
     editor.putInt("selectCommand", s.selectCommand)
 
@@ -737,12 +751,7 @@ private fun MainActivity.saveSettings(sp: SharedPreferences, s: SettingsSnapshot
     ).joinToString(" ")
     editor.putString("magickFilters", magickFiltersV)
 
-    val extraPathV = s.extraPath.trim()
-    if (folderHasErr(extraPathV)) return false
     editor.putString("extraPath", extraPathV)
-
-    val savePathV = s.savePath.trim()
-    if (folderHasErr(savePathV)) return false
     editor.putString("savePath", savePathV)
 
     editor.putBoolean("keepScreen", s.keepScreen)
