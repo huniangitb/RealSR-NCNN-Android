@@ -1934,9 +1934,17 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
             cv::Mat padded;
             cv::copyMakeBorder(roi, padded, tj.tpad, bpad, tj.lpad, rpad,
                 cv::BORDER_CONSTANT, cv::Scalar(0));
-            ip->convert(padded.data, padded.cols, padded.rows, (int)padded.step[0], dst);
+            if (ip->convert(padded.data, padded.cols, padded.rows, (int)padded.step[0], dst) != MNN::NO_ERROR) {
+                MNN_ERROR("ImageProcess convert failed (tile %d,%d %dx%d)\n", tj.inX0, tj.inY0, padded.cols, padded.rows);
+                runFailed_ = true;
+                return;
+            }
         } else {
-            ip->convert(roi.data, roi.cols, roi.rows, (int)roi.step[0], dst);
+            if (ip->convert(roi.data, roi.cols, roi.rows, (int)roi.step[0], dst) != MNN::NO_ERROR) {
+                MNN_ERROR("ImageProcess convert failed (tile %d,%d %dx%d)\n", tj.inX0, tj.inY0, roi.cols, roi.rows);
+                runFailed_ = true;
+                return;
+            }
         }
     };
 
@@ -1986,6 +1994,22 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
     // 故 gpu(含 D2H 拷贝+通道合并) 才是"推理耗时", 而 post 是纯 CPU 后处理。
     double prof_gpu = 0;
 #endif
+    // 显存采样: MNN 的 MEMORY_PEAK 只在被查询时更新(取历次查询的最大值), 所以必须在处理
+    // 过程中定期采样, 结束才能报出本次真正达到的峰值。GUI 的"内存峰值"原先取的是 GUI 进程
+    // 的 PSS 增量(不含本子进程, 恒显示 0~3MB), 现改为解析下面这行输出。
+    // CPU 后端恒返回 0(补丁只给 OpenCL 池注册计数), 此时不打印。
+    float memLiveMB = 0.f, memPeakMB = 0.f;
+    auto sampleGpuMem = [&]() {
+        if (!session) return;
+        // 注意 getSessionInfo 返回的是 bool(不是 ErrorCode): 早期写成 == MNN::NO_ERROR 恒假,
+        // 采样永远为 0, 真机上表现为"一行都不打印"。
+        float v = 0.f;
+        if (interpreter->getSessionInfo(session, MNN::Interpreter::MEMORY_LIVE, &v) && v > 0.f)
+            memLiveMB = v;
+        v = 0.f;
+        if (interpreter->getSessionInfo(session, MNN::Interpreter::MEMORY_PEAK, &v) && v > memPeakMB)
+            memPeakMB = v;
+    };
     auto resizeTo = [&](int w, int h) {
         if (w == curW && h == curH)
             return;
@@ -2023,6 +2047,7 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
         curH = h;
         sessionW_ = w;
         sessionH_ = h;
+        sampleGpuMem();   // 换形状是显存峰值的主要来源(新旧分配短暂并存), 必须在此采样
 #ifdef MNN_LOAD_PROFILE
         prof_resize += duration_cast<duration<double>>(high_resolution_clock::now() - tp_resize).count();
 #endif
@@ -2211,6 +2236,7 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
                 st.first++;
                 st.second += dt;
             }
+            sampleGpuMem();   // 在计时窗口之外: 不影响单块耗时统计
 #ifdef MNN_LOAD_PROFILE
             prof_gpu += duration_cast<duration<double>>(high_resolution_clock::now() - tp_stage).count();
             tp_stage = high_resolution_clock::now();
@@ -2455,6 +2481,10 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
     }
     if (anyGroupFailed || runFailed_)
         return -1;
+
+    // 本次处理的显存占用(GPU 后端才有效)。GUI 解析这一行显示"显存峰值", 不再用自身 PSS 差值。
+    if (memPeakMB > 0.f)
+        fprintf(stderr, "[memory] gpu live %.1fMB peak %.1fMB\n", (double)memLiveMB, (double)memPeakMB);
 
 #ifndef __ANDROID__
     fprintf(stderr, "                                        \r");

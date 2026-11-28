@@ -1,8 +1,8 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index d1a1d3a..f1ac10b 100644
+index 3205e19e..0717f858 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -389,7 +389,10 @@ if (NOT MSVC)
+@@ -390,7 +390,10 @@ if (NOT MSVC)
  endif()
  
  if(CMAKE_SYSTEM_NAME MATCHES "^Linux")
@@ -15,7 +15,7 @@ index d1a1d3a..f1ac10b 100644
          add_definitions(-mfpu=neon)    #please define in project/cross-compile/arm.toolchain.cmake
      endif()
 diff --git a/include/MNN/Interpreter.hpp b/include/MNN/Interpreter.hpp
-index 7ff4cc4..e69be04 100644
+index 7ff4cc40..e69be04c 100644
 --- a/include/MNN/Interpreter.hpp
 +++ b/include/MNN/Interpreter.hpp
 @@ -460,7 +460,11 @@ public:
@@ -54,8 +54,59 @@ index 7ff4cc4..e69be04 100644
  } // namespace MNN
  
  #endif /* Interpreter_hpp */
+diff --git a/source/backend/cpu/arm/arm64/MNNC3ToYUVFast.S b/source/backend/cpu/arm/arm64/MNNC3ToYUVFast.S
+index 8bd31655..f06cd997 100644
+--- a/source/backend/cpu/arm/arm64/MNNC3ToYUVFast.S
++++ b/source/backend/cpu/arm/arm64/MNNC3ToYUVFast.S
+@@ -66,17 +66,21 @@ mla v22.4s, v8.4s, v31.4s
+ 
+ uqrshrn v11.4h, v9.4s, #14
+ uqrshrn2 v11.8h, v10.4s, #14
+-uqrshrn v12.4h, v15.4s, #14
+-uqrshrn2 v12.8h, v16.4s, #14
+-uqrshrn v13.4h, v21.4s, #14
+-uqrshrn2 v13.8h, v22.4s, #14
++// Chroma sums can be negative (they are (C - Y) * scale), so the narrowing must be
++// signed: uqrshrn/uqxtn saturate negatives to 0, which turned every negative chroma
++// into a neutral 128 instead of e.g. 21 for pure green.
++sqrshrn v12.4h, v15.4s, #14
++sqrshrn2 v12.8h, v16.4s, #14
++sqrshrn v13.4h, v21.4s, #14
++sqrshrn2 v13.8h, v22.4s, #14
+ 
+ add v12.8h, v12.8h, v17.8h
+ add v13.8h, v13.8h, v17.8h
+ 
+ uqxtn v14.8b, v11.8h
+-uqxtn v15.8b, v12.8h
+-uqxtn v16.8b, v13.8h
++// -128..510 after the +128 offset: signed -> unsigned saturation clamps to 0..255.
++sqxtun v15.8b, v12.8h
++sqxtun v16.8b, v13.8h
+ 
+ 
+ st3 {v14.8b, v15.8b, v16.8b}, [x1], #24 
+diff --git a/source/backend/cpu/compute/ImageProcessFunction.cpp b/source/backend/cpu/compute/ImageProcessFunction.cpp
+index 2ccca676..e38f1d7e 100644
+--- a/source/backend/cpu/compute/ImageProcessFunction.cpp
++++ b/source/backend/cpu/compute/ImageProcessFunction.cpp
+@@ -251,9 +251,11 @@ void MNNC3ToYUV(const unsigned char* source, unsigned char* dest, size_t count,
+         int y = CV_DESCALE(r*C0 + g*C1 + b*C2, 14);
+         int u = CV_DESCALE(r*C3 + g*C4 + b*C5, 14) + 128;
+         int v = CV_DESCALE(r*C6 + g*C7 + b*C8, 14) + 128;
+-        dest[3 * i + 0] = y;
+-        dest[3 * i + 1] = u;
+-        dest[3 * i + 2] = v;
++        // Saturate instead of truncating: the chroma offsets can reach 256 for a fully
++        // saturated channel, and a plain uchar store wrapped that to 0.
++        dest[3 * i + 0] = (unsigned char)std::min(255, std::max(0, y));
++        dest[3 * i + 1] = (unsigned char)std::min(255, std::max(0, u));
++        dest[3 * i + 2] = (unsigned char)std::min(255, std::max(0, v));
+     }
+ }
+ 
 diff --git a/source/backend/opencl/core/BufferPool.hpp b/source/backend/opencl/core/BufferPool.hpp
-index 466c417..3fee3c5 100644
+index 466c4176..3fee3c51 100644
 --- a/source/backend/opencl/core/BufferPool.hpp
 +++ b/source/backend/opencl/core/BufferPool.hpp
 @@ -14,6 +14,7 @@
@@ -116,7 +167,7 @@ index 466c417..3fee3c5 100644
      std::set<std::shared_ptr<OpenCLBufferNode>> mAllBuffer;
      std::multimap<size_t, std::shared_ptr<OpenCLBufferNode>> mFreeList;
 diff --git a/source/backend/opencl/core/ImagePool.hpp b/source/backend/opencl/core/ImagePool.hpp
-index 1262a26..da92c7b 100644
+index 1262a26e..da92c7b6 100644
 --- a/source/backend/opencl/core/ImagePool.hpp
 +++ b/source/backend/opencl/core/ImagePool.hpp
 @@ -12,14 +12,15 @@
@@ -148,7 +199,7 @@ index 1262a26..da92c7b 100644
      struct Node {
          int w;
 diff --git a/source/backend/opencl/core/MmapPool.hpp b/source/backend/opencl/core/MmapPool.hpp
-index 492d535..cc1654d 100644
+index 492d5354..cc1654da 100644
 --- a/source/backend/opencl/core/MmapPool.hpp
 +++ b/source/backend/opencl/core/MmapPool.hpp
 @@ -15,6 +15,7 @@
@@ -214,10 +265,10 @@ index 492d535..cc1654d 100644
  } // namespace MNN
  
 diff --git a/source/backend/opencl/core/OpenCLBackend.cpp b/source/backend/opencl/core/OpenCLBackend.cpp
-index 9ebc48e..604c534 100644
+index 0b326f42..45435229 100644
 --- a/source/backend/opencl/core/OpenCLBackend.cpp
 +++ b/source/backend/opencl/core/OpenCLBackend.cpp
-@@ -778,6 +778,7 @@ Execution* OpenCLBackend::onCreate(const std::vector<Tensor*>& inputs, const std
+@@ -804,6 +804,7 @@ Execution* OpenCLBackend::onCreate(const std::vector<Tensor*>& inputs, const std
  #ifdef LOG_VERBOSE
      MNN_PRINT("End OpenCLBackend::onCreate \n");
  #endif
@@ -225,7 +276,7 @@ index 9ebc48e..604c534 100644
      return exe;
  }
  
-@@ -786,6 +787,12 @@ void OpenCLBackend::onResizeBegin() {
+@@ -812,6 +813,12 @@ void OpenCLBackend::onResizeBegin() {
  #ifndef ENABLE_OPENCL_TIME_PROFILER
      mOpenCLRuntime->setCommandQueueProfileEnable();
  #endif
@@ -238,7 +289,7 @@ index 9ebc48e..604c534 100644
      // update mUseRecordableQueueSize if hint has changed
      const int commitNum = mCLRuntime->hint().encorderNumForCommit;
      uint32_t hintSize = commitNum >= 0 ? commitNum : 10;
-@@ -810,6 +817,11 @@ void OpenCLBackend::onExecuteBegin() const {
+@@ -836,6 +843,11 @@ void OpenCLBackend::onExecuteBegin() const {
      mOpenCLRuntime->mQueueCount = 0;
      clearRecord();
      mOpenCLRuntime->clearEvent();
@@ -251,10 +302,10 @@ index 9ebc48e..604c534 100644
  
  void OpenCLBackend::onExecuteEnd() const {
 diff --git a/source/backend/opencl/core/OpenCLBackend.hpp b/source/backend/opencl/core/OpenCLBackend.hpp
-index 39c2781..ea3beef 100644
+index 56220830..7ad9b8b4 100644
 --- a/source/backend/opencl/core/OpenCLBackend.hpp
 +++ b/source/backend/opencl/core/OpenCLBackend.hpp
-@@ -199,6 +199,11 @@ private:
+@@ -200,6 +200,11 @@ private:
      
      std::shared_ptr<OpenCLRuntime> mOpenCLRuntime;
  
@@ -267,7 +318,7 @@ index 39c2781..ea3beef 100644
      BackendConfig::PrecisionMode mPrecision;
      BackendConfig::MemoryMode mMemory;
 diff --git a/source/backend/opencl/core/OpenCLRunningUtils.cpp b/source/backend/opencl/core/OpenCLRunningUtils.cpp
-index 1fa32a2..d835bc1 100644
+index 1fa32a2f..d835bc1b 100644
 --- a/source/backend/opencl/core/OpenCLRunningUtils.cpp
 +++ b/source/backend/opencl/core/OpenCLRunningUtils.cpp
 @@ -416,6 +416,7 @@ localWS3DDefault(const std::vector<uint32_t>& gws, const uint32_t maxWorkGroupSi
@@ -303,7 +354,7 @@ index 1fa32a2..d835bc1 100644
  
  } // namespace OpenCL
 diff --git a/source/backend/opencl/core/runtime/OpenCLRuntime.cpp b/source/backend/opencl/core/runtime/OpenCLRuntime.cpp
-index a6888e6..eaa2936 100644
+index a6888e65..eaa29365 100644
 --- a/source/backend/opencl/core/runtime/OpenCLRuntime.cpp
 +++ b/source/backend/opencl/core/runtime/OpenCLRuntime.cpp
 @@ -24,6 +24,9 @@
@@ -334,7 +385,7 @@ index a6888e6..eaa2936 100644
  #ifdef ENABLE_OPENCL_TIME_PROFILER
      if (mEvents.empty()) {
 diff --git a/source/backend/opencl/core/runtime/OpenCLRuntime.hpp b/source/backend/opencl/core/runtime/OpenCLRuntime.hpp
-index c25e62c..6f30355 100644
+index c25e62ce..6f30355b 100644
 --- a/source/backend/opencl/core/runtime/OpenCLRuntime.hpp
 +++ b/source/backend/opencl/core/runtime/OpenCLRuntime.hpp
 @@ -9,6 +9,7 @@
@@ -370,7 +421,7 @@ index c25e62c..6f30355 100644
          std::vector<uint32_t> gemmSize;
          int precision;
 diff --git a/source/backend/vulkan/buffer/backend/VulkanBackend.cpp b/source/backend/vulkan/buffer/backend/VulkanBackend.cpp
-index f15b8e8..fbabcb5 100644
+index 75f1b6bf..2b962108 100644
 --- a/source/backend/vulkan/buffer/backend/VulkanBackend.cpp
 +++ b/source/backend/vulkan/buffer/backend/VulkanBackend.cpp
 @@ -8,6 +8,7 @@
@@ -381,7 +432,7 @@ index f15b8e8..fbabcb5 100644
  #include "core/Execution.hpp"
  #include "core/Macro.h"
  #include <MNN/Tensor.hpp>
-@@ -167,6 +168,11 @@ SharedPtr<VulkanPipeline> VulkanBackend::getPrivatePipeline(const std::string& k
+@@ -169,6 +170,11 @@ SharedPtr<VulkanPipeline> VulkanBackend::getPrivatePipeline(const std::string& k
  }
  
  void VulkanBackend::onResizeBegin() {
@@ -393,7 +444,7 @@ index f15b8e8..fbabcb5 100644
  #ifdef ENABLE_VULKAN_TIME_PROFILE
      if (mTimeProfiler) {
          mTimeProfiler->reset();
-@@ -303,6 +309,13 @@ Execution* VulkanBackend::onCreate(const std::vector<Tensor*>& inputs, const std
+@@ -308,6 +314,13 @@ Execution* VulkanBackend::onCreate(const std::vector<Tensor*>& inputs, const std
      originExecution->setName(EnumNameOpType(op->type()));
  #endif
  
@@ -407,7 +458,7 @@ index f15b8e8..fbabcb5 100644
      if (mDirect) {
          return new VulkanBasicExecutionDirect(originExecution);
      }
-@@ -310,6 +323,11 @@ Execution* VulkanBackend::onCreate(const std::vector<Tensor*>& inputs, const std
+@@ -315,6 +328,11 @@ Execution* VulkanBackend::onCreate(const std::vector<Tensor*>& inputs, const std
  }
  
  void VulkanBackend::onExecuteBegin() const {
@@ -419,7 +470,7 @@ index f15b8e8..fbabcb5 100644
  }
  
  void VulkanBackend::onExecuteEnd() const {
-@@ -631,6 +649,14 @@ std::vector<uint32_t> VulkanBackend::autoTunePipeline(const VulkanPipeline* pipe
+@@ -651,6 +669,14 @@ std::vector<uint32_t> VulkanBackend::autoTunePipeline(const VulkanPipeline* pipe
      }
      
      pipeline->changePipeline(lws_prefer);
@@ -435,7 +486,7 @@ index f15b8e8..fbabcb5 100644
  }
  
 diff --git a/source/backend/vulkan/buffer/backend/VulkanBackend.hpp b/source/backend/vulkan/buffer/backend/VulkanBackend.hpp
-index 68d28c8..31da1b4 100644
+index 2b663b2a..0f7ea44c 100644
 --- a/source/backend/vulkan/buffer/backend/VulkanBackend.hpp
 +++ b/source/backend/vulkan/buffer/backend/VulkanBackend.hpp
 @@ -19,6 +19,7 @@
@@ -446,7 +497,7 @@ index 68d28c8..31da1b4 100644
  #include <vector>
  #include <MNN/ErrorCode.hpp>
  #include "MNN_generated.h"
-@@ -168,6 +169,11 @@ private:
+@@ -169,6 +170,11 @@ private:
      bool mDirect;
      const VulkanRuntime* mRuntime;
      bool mUseAutoTune = true;
@@ -459,7 +510,7 @@ index 68d28c8..31da1b4 100644
  
      bool mUseFP16{false};
 diff --git a/source/backend/vulkan/image/backend/VulkanBackend.cpp b/source/backend/vulkan/image/backend/VulkanBackend.cpp
-index 33f35f5..a5e03ed 100644
+index 33f35f54..a5e03ed2 100644
 --- a/source/backend/vulkan/image/backend/VulkanBackend.cpp
 +++ b/source/backend/vulkan/image/backend/VulkanBackend.cpp
 @@ -118,6 +118,11 @@ bool VulkanBackend::_supportImageSize(const Tensor* MTensor) {
@@ -511,7 +562,7 @@ index 33f35f5..a5e03ed 100644
      return lwsOptimal;
  }
 diff --git a/source/backend/vulkan/image/backend/VulkanBackend.hpp b/source/backend/vulkan/image/backend/VulkanBackend.hpp
-index 88e98af..de6100b 100644
+index 88e98af8..de6100b0 100644
 --- a/source/backend/vulkan/image/backend/VulkanBackend.hpp
 +++ b/source/backend/vulkan/image/backend/VulkanBackend.hpp
 @@ -121,6 +121,10 @@ private:
@@ -526,7 +577,7 @@ index 88e98af..de6100b 100644
      std::shared_ptr<VulkanTimeProfiler> mTimeProfiler;
  #endif
 diff --git a/source/backend/vulkan/runtime/VulkanRuntime.cpp b/source/backend/vulkan/runtime/VulkanRuntime.cpp
-index 676895f..030626b 100644
+index 676895fc..030626ba 100644
 --- a/source/backend/vulkan/runtime/VulkanRuntime.cpp
 +++ b/source/backend/vulkan/runtime/VulkanRuntime.cpp
 @@ -8,7 +8,11 @@
@@ -561,7 +612,7 @@ index 676895f..030626b 100644
      std::shared_ptr<VulkanBuffer> res;
      int allocSize = size;
 diff --git a/source/backend/vulkan/runtime/VulkanRuntime.hpp b/source/backend/vulkan/runtime/VulkanRuntime.hpp
-index 8af56d2..5f8b03e 100644
+index 8af56d2a..5f8b03ea 100644
 --- a/source/backend/vulkan/runtime/VulkanRuntime.hpp
 +++ b/source/backend/vulkan/runtime/VulkanRuntime.hpp
 @@ -10,6 +10,7 @@
@@ -594,7 +645,7 @@ index 8af56d2..5f8b03e 100644
  #endif
 \ No newline at end of file
 diff --git a/source/core/Interpreter.cpp b/source/core/Interpreter.cpp
-index 4f816f4..dca897a 100644
+index 4f816f45..dca897a2 100644
 --- a/source/core/Interpreter.cpp
 +++ b/source/core/Interpreter.cpp
 @@ -11,6 +11,7 @@
@@ -659,7 +710,7 @@ index 4f816f4..dca897a 100644
  } // namespace MNN
 diff --git a/source/core/ProcessMemory.cpp b/source/core/ProcessMemory.cpp
 new file mode 100644
-index 0000000..cb40478
+index 00000000..cb404782
 --- /dev/null
 +++ b/source/core/ProcessMemory.cpp
 @@ -0,0 +1,68 @@
@@ -733,7 +784,7 @@ index 0000000..cb40478
 +} // namespace MNN
 diff --git a/source/core/ProcessMemory.hpp b/source/core/ProcessMemory.hpp
 new file mode 100644
-index 0000000..18665c9
+index 00000000..18665c94
 --- /dev/null
 +++ b/source/core/ProcessMemory.hpp
 @@ -0,0 +1,36 @@
@@ -774,7 +825,7 @@ index 0000000..18665c9
 +
 +#endif
 diff --git a/source/core/Session.cpp b/source/core/Session.cpp
-index 5b44e1f..bf0e416 100644
+index 5b44e1f8..bf0e4166 100644
 --- a/source/core/Session.cpp
 +++ b/source/core/Session.cpp
 @@ -7,6 +7,7 @@
@@ -802,8 +853,76 @@ index 5b44e1f..bf0e416 100644
          // TODO: Support other debug info
          default:
              break;
+diff --git a/source/cv/ImageProcess.cpp b/source/cv/ImageProcess.cpp
+index d6592e1d..8adbe65b 100644
+--- a/source/cv/ImageProcess.cpp
++++ b/source/cv/ImageProcess.cpp
+@@ -163,7 +163,14 @@ ErrorCode ImageProcess::convert(const uint8_t* source, int iw, int ih, int strid
+     }
+     int ic = _getBpp(mInside->config.sourceFormat);
+     mInside->proc->setPadding(mPaddingValue);
+-    mInside->proc->resizeFunc(ic, iw, ih, bpp, ow, oh, dest->getType(), stride);
++    auto code = mInside->proc->resizeFunc(ic, iw, ih, bpp, ow, oh, dest->getType(), stride);
++    if (NO_ERROR != code) {
++        // Previously ignored: an unsupported (source, dest, bpp) combination then left the
++        // destination partly unwritten instead of reporting the error.
++        MNN_ERROR("ImageProcess: unsupported convert, source %d dest %d bpp %d\n",
++                  (int)mInside->config.sourceFormat, (int)mInside->config.destFormat, bpp);
++        return code;
++    }
+     return mInside->proc->execFunc(source, stride, dest->host<void>());
+ }
+ 
+@@ -176,7 +183,12 @@ ErrorCode ImageProcess::convert(const uint8_t* source, int iw, int ih, int strid
+         oc = _getBpp(mInside->config.destFormat);
+     }
+     mInside->proc->setPadding(mPaddingValue);
+-    mInside->proc->resizeFunc(ic, iw, ih, oc, ow, oh, type, stride);
++    auto code = mInside->proc->resizeFunc(ic, iw, ih, oc, ow, oh, type, stride);
++    if (NO_ERROR != code) {
++        MNN_ERROR("ImageProcess: unsupported convert, source %d dest %d bpp %d\n",
++                  (int)mInside->config.sourceFormat, (int)mInside->config.destFormat, oc);
++        return code;
++    }
+     return mInside->proc->execFunc(source, stride, dest);
+ }
+ 
+diff --git a/source/cv/ImageProcessUtils.cpp b/source/cv/ImageProcessUtils.cpp
+index 9cf20aa7..6f8b327c 100644
+--- a/source/cv/ImageProcessUtils.cpp
++++ b/source/cv/ImageProcessUtils.cpp
+@@ -227,6 +227,14 @@ BLIT_FLOAT ImageProcessUtils::choose(ImageFormat format, int dstBpp) {
+                 return MNNC4ToFloatC4;
+             case ImageFormatType_RGB:
+             case ImageFormatType_BGR:
++            // The NCHW destination goes through a C4 temp tensor (bpp == 4), so the
++            // three colour channels must be written as a C4 pixel; the filler alpha
++            // is dropped when the temp tensor is converted back to NCHW.
++            case ImageFormatType_YCrCb:
++            case ImageFormatType_YUV:
++            case ImageFormatType_XYZ:
++            case ImageFormatType_HSV:
++            case ImageFormatType_HSV_FULL:
+                 return MNNC3ToFloatRGBA;
+             default:
+                 break;
+@@ -240,6 +248,14 @@ BLIT_FLOAT ImageProcessUtils::choose(ImageFormat format, int dstBpp) {
+             return MNNC4ToFloatC4;
+         case ImageFormatType_RGB:
+         case ImageFormatType_BGR:
++        // YCrCb / YUV / XYZ / HSV / HSV_FULL are all blitted to three uint8 channels,
++        // so they need the same C3 -> float conversion. Missing them used to leave
++        // mBlitFloat null, which wrote uint8 samples into a float destination.
++        case ImageFormatType_YCrCb:
++        case ImageFormatType_YUV:
++        case ImageFormatType_XYZ:
++        case ImageFormatType_HSV:
++        case ImageFormatType_HSV_FULL:
+             return MNNC3ToFloatC3;
+         default:
+             break;
 diff --git a/source/geometry/GeometryCrop.cpp b/source/geometry/GeometryCrop.cpp
-index 864e728..31c8658 100644
+index 864e728e..31c8658b 100644
 --- a/source/geometry/GeometryCrop.cpp
 +++ b/source/geometry/GeometryCrop.cpp
 @@ -178,7 +178,11 @@ public:

@@ -1,6 +1,5 @@
 package com.tumuyan.ncnn.realsr;
 
-import android.os.Debug;
 import android.util.Log;
 
 import java.io.BufferedReader;
@@ -57,24 +56,10 @@ public class ImageProcessor {
         final ProcessCallback guarded = guard(myId, callback);
 
         currentTask = executorService.submit(() -> {
-            // 记录处理前 app 内存(PSS, kB), 完成后输出增量 = 运行期间内存变化
-            // (替代 JNI getSessionInfo MEMORY: OpenCL/Vulkan 后端返回 0, 不可用)
-            long startPss = 0;
-            boolean startOk = false;
-            Debug.MemoryInfo mi = new Debug.MemoryInfo();
-            try {
-                Debug.getMemoryInfo(mi);
-                startPss = mi.getTotalPss();
-                startOk = true;
-            } catch (Exception ignored) {}
+            // 内存峰值不再用 GUI 自身的 PSS 前后差: CLI 是独立子进程, 它的显存/内存占用
+            // 不计入本进程 PSS, 旧实现恒显示 0~3MB(与真实占用无关)。现在读子进程打印的
+            // "[memory] gpu live X MB peak Y MB"(见 runProcess 的解析), CPU 后端不打印则不显示。
             runProcess(command, workingDir, guarded);
-            if (startOk) {
-                try {
-                    Debug.getMemoryInfo(mi);
-                    long deltaMB = Math.max(0L, (mi.getTotalPss() - startPss) / 1024L);
-                    guarded.onProgress("内存峰值: 约 " + deltaMB + " MB");
-                } catch (Exception ignored) {}
-            }
         });
     }
 
@@ -254,6 +239,17 @@ public class ImageProcessor {
                 if (line.startsWith("TUNE_PROGRESS:")) {
                     line = "PROGRESS:" + line.substring("TUNE_PROGRESS:".length()).trim();
                 }
+                // MNN 侧显存占用(仅 GPU 后端打印): "[memory] gpu live 12.3MB peak 928.7MB"
+                // 换成用户可读的一行, 顶替原先那个不含子进程的 PSS 差值。
+                if (line.startsWith("[memory] gpu live ")) {
+                    String peak = parseMemoryPeak(line);
+                    Log.d(TAG, line);
+                    if (peak != null) {
+                        callback.onProgress("内存峰值: 约 " + peak + " MB");
+                        resultBuilder.append(line).append("\n");
+                        continue;
+                    }
+                }
                 Log.d(TAG, line);
                 callback.onProgress(line);
                 resultBuilder.append(line).append("\n");
@@ -400,6 +396,22 @@ public class ImageProcessor {
             }
         }
         return result;
+    }
+
+    /**
+     * 从 CLI 的 "[memory] gpu live 12.3MB peak 928.7MB" 里取出峰值(单位 MB)。
+     * 解析失败返回 null(调用方退回原样转发)。
+     */
+    private static String parseMemoryPeak(String line) {
+        try {
+            int i = line.indexOf("peak ");
+            if (i < 0) return null;
+            int j = line.indexOf("MB", i);
+            if (j < 0) return null;
+            return line.substring(i + 5, j).trim();
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     /** 读 /proc/<pid>/stat 的 ppid 字段(第 2 个 `)` 之后的第 2 列)。 */

@@ -26,8 +26,12 @@ android {
         // 59: 预发布。MNN 补丁改为由 feature/mnnsr-runtime 分支生成(删掉一个从未导出的死函数,
         //     libMNN_CL 小 816B), 运行时按该分支重建、mnnsr 重编; 去掉 build-id 后与 58 的库
         //     完全相同(CL 只差那 816B), 但二进制确实变了 → 递增, 已装 58 的用户才能拿到。
-        versionCode 60
-        versionName '1.14.2'
+        // 60: 1.14.2(CLI 加 FAST 默认调优档、修同形状重复 resize; GUI 修选图与导出文件名)。
+        // 61: MNN 运行时换"上游 73d5297b + 6 项补丁",其中两处上游 bug 修好 -c 5/6
+        //     (CV 目标格式缺 float blitter、CPU C3ToYUV 用无符号饱和); mnnsr 增加显存峰值
+        //     上报,GUI 的"内存峰值"改为取该值。二进制变了 → 递增。
+        versionCode 61
+        versionName '1.14.3'
 
         // 只保留 arm64-v8a 编译
         ndk {

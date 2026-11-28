@@ -1,16 +1,16 @@
 # RealSR-NCNN-Android 项目备忘
 
 ## 状态
-MNNSR:自底向上探测(回退即停, 判据设备自适应)+ 动态切块(吞吐感知形状选择 + 大小块混排, 缓存 v5, 自校正只取最优值)+ GUI `-A` 已验收并提交;缩小插值 `-I`、`[profile] gpu=` 剖面已落地;GUI 主页选图统一多选、目录批处理页已移除;原生 x2 Real-ESRGAN 已入库并端到端验收(2026-09-20)。MNN 运行时 = 主线 `85c9ba3` + 4 项补丁,2026-10-22 起按 NDK 30 重建(见文末「NDK 30 迁移」)。
+MNNSR:自底向上探测(回退即停, 判据设备自适应)+ 动态切块(吞吐感知形状选择 + 大小块混排, 缓存 v5, 自校正只取最优值)+ GUI `-A` 已验收并提交;缩小插值 `-I`、`[profile] gpu=` 剖面已落地;GUI 主页选图统一多选、目录批处理页已移除;原生 x2 Real-ESRGAN 已入库并端到端验收(2026-09-20)。MNN 运行时 = 主线 **`73d5297b`**(2026-11-28 的 `origin/master`,比 10-22 的 `85c9ba3` 领先 117 个提交)+ **6 项补丁**,NDK 30 重建(见「NDK 30 迁移」与「1.14.3」)。
 
 ### 提交与分支
 - 分支 `feat/mnn-backend`;近期提交:`59b7f93` 稀疏探测/水位回传/Vulkan maxAlloc 余量 → `842767f` v4 缓存按当前 `-A` 现算 → `a26bf46` GUI `-A` 透传 + 单测 → `f2c09d6` 自底向上探测 + OpenCL 回退即停 → 判据设备自适应 + 回传文件落盘目录修复。
 - 旧 MNN fork(`~/MNN-3.6.1-tune`,分支 `mnnsr-accounting` @ `6096114`,基于 3.6.1 `d407447`)**仅作历史备份**,不再构建。
 - `app/src/main/assets/` 与 `3rdparty/*` 都被 .gitignore:二进制(mnnsr-ncnn / libMNN*.so / libncnn.so)不入库,由 POST_BUILD 拷入。**改二进制不产生提交,但必须递增 versionCode 才能让已装用户拿到新文件。**
 
-### MNN 运行时:主线 + 4 项补丁
+### MNN 运行时:主线 + 6 项补丁
 - 补丁/脚本/说明在 `RealSR-NCNN-Android-CLI/MNN-SR/mnn/`(`mnnsr-mainline.patch`、`build-mnn-android.sh`、README)。
-- **改动以分支维护(2026-10-22 起)**:事实来源是 `~/MNN-master` 的 `feature/mnnsr-runtime`(4 提交,基于 `85c9ba3`);`mnnsr-mainline.patch` 由 `git diff master..feature/mnnsr-runtime` 生成,打到 `origin/master` 的 `git archive` 快照后与分支工作树 `diff -r` 为空。上游一动就 `git rebase origin/master feature/mnnsr-runtime`(4 个提交彼此不共享文件,冲突可直接定位到其中一项),不必再手工重新适配补丁。**注意默认的 `--src ~/MNN-master` 现在停在 Hexagon 实验分支上,不是本补丁的基线**:重建要用 `--src <feature/mnnsr-runtime 工作树>`(脚本会打印 `patch already applied`)或 `--rev <sha>`。
+- **改动以分支维护(2026-10-22 起)**:事实来源是分支 `feature/mnnsr-runtime`(**6 提交,基于 `73d5297b`;2026-11-28 前是 4 提交/`85c9ba3`**),检出在 worktree **`~/mnn-port-runtime`**;`mnnsr-mainline.patch` 由 `git -C ~/mnn-port-runtime diff origin/master..feature/mnnsr-runtime` 生成(940 行 / 25 文件 +412/−24),打到 `origin/master` 的 `git archive` 快照后与分支工作树 `diff -r` 为空。上游一动就 `git rebase origin/master feature/mnnsr-runtime`(4 个提交彼此不共享文件,冲突可直接定位到其中一项),不必再手工重新适配补丁。**注意默认的 `--src ~/MNN-master` 现在停在 Hexagon 实验分支上,不是本补丁的基线**:重建要用 `--src <feature/mnnsr-runtime 工作树>`(脚本会打印 `patch already applied`)或 `--rev <sha>`。
 - **Hexagon 实验分支**同样规范化到 `feature/hexagon-v75`(**15 提交**,51 文件,`+3021/−882`):已可 bisect(`attention_hmx.cc` 与 master 相同)、CI `check-format` 通过、无命名空间级非 POD 对象;功能提交里"会执行"的探针自测已删,只留写 `g_mmq4_dbg` 数组的快照。原先一个提交里混着"反量化修复 + 新 kernel 与路由 + 诊断"三件事,已拆成三个(`e310856` 反量化与 v75 decode GEMV / `4f4783a` m1-rows 预填路由 / `579c092` 探针数组),将来 rebase 冲突可按件定位。旧 `hexagon-wip-20261022` 与拆分前的 13 提交(`backup/series-before-split`)保留作对照。
 - **等价性验证(2026-10-22,真机 64a4bad0)**:分支重建的三件套 strip 后与随包库等价 —— `libMNN.so`/`libMNN_Vulkan.so` 除 `.note.gnu.build-id` 完全相同,`libMNN_CL.so` 只少 816B(删掉的死实例回调)。隔离目录 A/B(`/data/local/tmp/ab_old|ab_new`,各自带模型副本、每次运行前删缓存)GPU `-b 3 -T -u 1` 与 CPU `-b 0` 输出 md5 **完全相同**(`6d48b817…` / `6013dd27…`),耗时 36.3 vs 36.8s / 40.4 vs 40.3s,`TUNE_PROGRESS` 均 49 行,显存 928.66MB / 192.73MB 一致;空库负向对照 rc=1。**因此本轮不递增 versionCode、不出新 APK** —— 唯一二进制差异是删掉一个无人调用的死函数,不值得让已装用户重写 ~300MB(与"只删 assets 不递增"同一判据)。
 - 脚本用法:`--src DIR`(默认 `$HOME/MNN-master`;脏树默认拒绝,需 `--allow-dirty`)、`--rev SHA`(忽略本地树,从 HTTPS codeload 下 pristine 源码;本机 git 协议被拦)、`--out DIR`、`--jobs N`、`--install`(strip 后装进 `3rdparty/mnn_android/arm64-v8a/` 并刷新 `include/MNN`)、`--clean`。NDK 默认自动取 SDK 下最新的 `ndk/*`(2026-10-22 起;此前硬编码 `29.0.14206865`,该版本被删后脚本直接报错),也可用 `NDK=/path/to/ndk` 覆盖;`--out` 传相对路径也会被转成绝对路径(此前会让 install 阶段静默失败)。任何模式下都先复制到 `.dl-tmp/mnn-build-src` 再打补丁,**绝不改源码树**。
@@ -18,7 +18,7 @@ MNNSR:自底向上探测(回退即停, 判据设备自适应)+ 动态切块(吞�
 - 上游已吸收、无需再打:动态池显存计入 `getSessionInfo(MEMORY)`(#4784)、OpenCL int32 Reduction/不支持形状回退(#4695)、Winograd 缓冲上限(#4783)、调优容错与有符号代价(#fe15068b6)、9 处算子内存安全(#4384)。
 - 验证手法(可复用):`GeometryCrop` 用**正负对照** —— 打补丁的主线库 `PAD_TEST: PASS`,把该 hunk 回退后同用例段错误 rc=139(证明用例非空);主机 CPU 推理校验和与 3.6.1 fork 桌面库逐位一致;`MEMORY_LIVE/PEAK` 在 CPU 后端返回 0.0(只注册 OpenCL 池,语义正确不报错);`libMNN.so` 导出 `MNNRegisterPool/MNNProcessLiveSize/MNNProcessPeakSize/fireGpuTuneProgress/setGpuTuneProgressCallback`,CL/Vulkan 以未定义符号引用(跨 .so 解析成立)。
 - 同步到远程最新对 SR 推理 **≈0 收益**(当时落后 14 个提交,只有 2 个 Vulkan 修复相关,OpenCL/geometry 零改动);真正收益来自「3.6.1 → 主线」这一步。
-- **待真机**:上游 OpenCL 调优内部改动大(`abb40b850` 运行时调优、`fe15068b6` 容错/有符号代价),自动切块与探测的形状代价是否漂移需在 Adreno 上 A/B。
+- **上游同步已做(2026-11-28)**:rebase 到 `73d5297b`(117 提交)、补丁增到 6 项,真机 A/B 零回归(md5 8d226b8a72 不变),详见「1.14.3」。
 
 ### 探测缓存 v5 与 `-A` 余量
 - v3 的坑:缓存存的是**已扣余量的最终 tile**,命中时新 `-A` 被静默忽略(GUI 余量开关形同虚设)。
@@ -190,7 +190,7 @@ MNNSR:自底向上探测(回退即停, 判据设备自适应)+ 动态切块(吞�
 5. Vulkan 下自动切块**本就不可用**(既有缺陷):`-b 7 -a` 实测每档都 fail(旧二进制八档全 fail),最终回落 `-t`;新梯子第一档即停(5s vs 走满八档)。已排除内存模式位(去掉 `MNN_GPU_MEMORY_IMAGE` 仍 fail),疑与 fork + Vulkan 驱动交互有关,待查。
 6. 动态切块遗留:探针跳档会漏测部分档(候选集不全);v4 旧缓存的未测档耗时保持未知;**未被选中的档拿不到新代价**(旧缓存高估无法自愈,需删缓存重探;若要自动化,可对「从未被选中的最大档」做一次廉价单块校准 —— 必须放在所有 tile 处理完之后,否则会改变首窗包络/输出 md5)。
 7. 待真机:上游 OpenCL 调优改动后,自动切块/探测的形状代价是否漂移需 Adreno A/B。
-8. GUI 「内存峰值」实为 GUI 进程 PSS 增量(不含 CLI 子进程)→ 应改为解析 CLI 的 `session memory` 行或读子进程 smaps。
+8. ~~GUI「内存峰值」实为 GUI 进程 PSS 增量~~ **已修(1.14.3)**:CLI 打印 `[memory] gpu live/peak`,GUI 解析该行。仍待做的是让 CPU 后端也有值(现在只注册 OpenCL 池,CPU 上恒 0,故 CLI 在 CPU 后端不打印)。
 
 ### 设备与工具
 - 真机 adb(USB):`64a4bad0`(OPD2404,骁龙 8 Gen3,横屏 3000×2120);测试环境 `/data/local/tmp/mnnsr_test/`(mnnsr-diag=已验收二进制、mnnsr-v4=v4 验证二进制、模型、测试图)。旧记录 192.168.6.106:46115 已不适用。
@@ -239,3 +239,15 @@ MNNSR:自底向上探测(回退即停, 判据设备自适应)+ 动态切块(吞�
 - **GUI 端到端真机跑通(v60, 8 Gen 3)**:选图(经修好的 `openImageStream`)→ 主页显示 800x600 → 运行 → `完成`;命令串 `./mnnsr-ncnn -i input.png -o output.png -m models-Real-ESRGAN/x2.mnn -s 2 -P 10 -b 3 -t 256 -l 0 -T -u 2 -a`;`probe: tile 128 (cached, margin 0, adaptive, cap 256)`、`process tiles: 48 infer ... maxTile: 128`、`Total use time: 8.968`、输出 1600x1200 RGB、`shape cost: 128 161ms -> 156ms/tile (48 tiles, new best)`。即默认档位、自动切块、自校正、颜色管线在真机 GUI 全链路一致。
 - `-b` 的取值解析同样认粘连(`-b7`):`hasFlag` 认了粘连却解析不出值,就会回落设置项把 `-T -u 2` 注进 Vulkan 命令 —— 两处必须同步(单测 `tuneGateFollowsEffectiveBackend` 覆盖)。
 - 真机坑:`com.hymt2.translate` 会反复抢前台把 adb 输入吃掉(测 GUI 时临时 `pm disable-user`,测完已 `pm enable` 恢复);应用启动会删 `input.png`,所以直接往 cache 里拷图**不会**让「运行」可用(`hasInput` 仍是 false),必须走一次真实选图。
+
+### 1.14.3(2026-11-28):运行时同步上游 117 提交 + `-c 5/6` 修好 + 显存峰值改由 CLI 上报
+- **上游同步**:`origin/master` 已是 `73d5297b`(比旧基线 `85c9ba38` 领先 **117 个提交**);`feature/mnnsr-runtime` `git rebase origin/master` **4/4 零冲突**,新 SHA `1c2e7d47`(调优进度回调)/ `d1825459`(进程级显存)/ `d7854ed7`(负 pad 不走恒等)/ `d923c2f5`(Linux 去 `-D__STRICT_ANSI__`)。117 个提交里与 SR 沾边的只有 `280da73e`(OpenCL int4 反量化偏移)与 `bc8f8843`(flash attention prefill 保 fp32)—— 都是 int4/注意力,SR 的 fp16/int8 卷积用不到;`git grep setGpuTuneProgress|fireGpuTuneProgress|MEMORY_LIVE origin/master` 仍无输出 → 我们的 4 项补丁继续必需。上游改到了 `OpenCLBackend.cpp`(新增 `onCanShareBuffer` 与 `static size_t _bufferElementCount(const Tensor*)`)与 `CMakeLists.txt`,rebase 未冲突。
+- **同步对 SR 推理零收益、零回归**(真机 8 Gen 3,800x600 + x4.mnn + `-s 2 -P 10 -b 3 -t 256 -l 0 -T -u 2`):输出 md5 **8d226b8a72bb71195e74e8dfcb75392b** 与 1.14.2 逐字节相同(冷/暖 × 新旧四跑);冷跑 30.9s(新)/30.4s(旧),暖跑 27.7/27.8s;`session memory 928.66MB`、`flops 1.18 T`、`shape pick: uniform(nocost), 12 tiles` 全一致。真正收益仍来自早期「3.6.1 → 主线」那一步。
+- **`-c 5`(YCbCr)/`-c 6`(YUV) 端到端修好** —— 三个叠加 bug,两个在 MNN 侧:① `ImageProcessUtils::choose()` 不给 YCrCb/YUV/XYZ/HSV 返回 float blitter(`mBlitFloat = nullptr`),而 `ImageProcess::convert` 丢掉 `selectImageProcer` 的错误 → 把 uint8 样本直接写进 float 张量(每像素 3 字节、步长 12)→ 模型输入近似全零;② 只补 `MNNC3ToFloatC3` 还不够 —— NCHW 目的地会经 **CAFFE_C4 中转张量**,那里 bpp==4,必须返回 `MNNC3ToFloatRGBA`(第 4 通道写 0),否则输出呈**周期 3 旋转**;③ `source/backend/cpu/arm/arm64/MNNC3ToYUVFast.S` 用 `uqrshrn/uqxtn`(无符号饱和)收窄**可为负**的色度差 → 负色度全塌成 128(纯绿解码成灰),改 `sqrshrn`+`sqxtun`(Y 仍无符号),标量尾部 `dest[...] = u` 在 u=256 时回绕成 0 改为 clamp(该 .S 没有 OpenCV,不能写 `saturate_cast<uchar>`)。验收:**色条图往返每段 ±1**;`color256` `-c 5` mean|diff| **0.346/max 1**、`-c 6` **0.336/max 1**(`-c 6` 对饱和色偏差更大,与自写 numpy 参考逐像素一致 = YUV 色度范围窄的固有裁剪);真实图 + x4:27.88s/27.99s(与 `-c 1` 同速)。**`-c 1` 输出与历史参照逐字节不变。**
+- **GUI「内存峰值」不再是 GUI 进程 PSS 差**:CLI 在 `resizeTo` 末尾与每 tile 之后采样 `MEMORY_LIVE/PEAK`(注意 `getSessionInfo` 返回 **bool**,写成 `== MNN::NO_ERROR` 会恒假、永远采样 0;`MNNProcessPeakSize()` 只在被查询时更新,必须周期采样),成功路径打印 `[memory] gpu live %.1fMB peak %.1fMB`(仅 GPU 后端);`ImageProcessor.runProcess` 匹配该行 → `parseMemoryPeak()` → `内存峰值: 约 N MB`。真机 `[memory] gpu live 928.7MB peak 928.7MB`(与 `session memory 928.66MB` 一致)。
+- **Vulkan 自动切块为何不可用(已诊断, 决定不修)**:`-b 7 -t 64` 进程内 12 块完全正常(13.1s),但 `-b 7 -a` 第一档就 fail —— 父进程在探测前已 `createSession` 把 Vulkan 驱动初始化,子进程继承的状态不可用(OpenCL 在 Adreno 上碰巧能容忍)。且 Vulkan 本身不适合 SR:`-t 256` 800x600 **54.3s / 2569MB** vs OpenCL **27.7s / 928MB**。为它做 fork+exec 重建(每 rung 重载模型 +3.5s)不值得。
+- **单块耗时随设备状态漂移巨大(测量纪律)**:本轮同机同配置实测 **2.24s/块**(1 块 3.449s、2 块 5.69s、12 块 27.75s 一致),而 CLAUDE.md 早前记录的是 0.673s/块 —— 差 **3.3 倍**,不是代码回归(输出 md5 与历史一致)。**判读耗时必须在同会话内 A/B,不能跨会话比绝对值。**
+- 运行时产物(NDK 30,strip 后):`libMNN.so` **2,521,584B** md5 `049544240efdbec85f5f3a927a2b7aa5` / `libMNN_CL.so` 2,328,320B `64968e9456fe01c6b477f8e70c140a62` / `libMNN_Vulkan.so` 785,832B `7208323a5441680cbc6b8fa14c92f362`;`mnnsr-ncnn` **6,540,736B**。补丁重生成后 `mnnsr-mainline.patch` **940 行 / 25 文件 +412/−24**。
+- 版本 versionCode **60→61** / versionName **1.14.2→1.14.3**(运行时二进制变了);APK `RealSR-NCNN-Android-GUI-armv8a-1.14.3.apk` **257,703,374B** md5 **37d3b759e695351c81d7449bc8f6c1be**,装后设备 `base.apk` 与之逐字节一致。提交见 `git log --grep 1.14.3`(本轮多次 amend,不记死 SHA)。
+- **GUI 真机端到端(v61)**:选图 800x600 → 运行 → 出图 1600x1200;日志出现 `[memory] gpu live 130.6MB peak 130.6MB` → 界面显示「内存峰值: 约 130.6 MB」,`finish, use 9.382 second`(x2 模型,probe 命中缓存 tile 128)。
+- **GUI 自动化新坑(幽灵条目)**:PhotoPicker 首格可能是 MediaStore 里**不存在的 id**(本机 9707;`content query _id=9707` → No result)。点它只在 logcat 留下 `openImageStream: MediaStore id N failed: No item at content://media/external/images/media/N`,界面弹 `cannot_read_image`,**主页状态行仍是内置横幅的 700x280**(横幅 `assets/realsr/img/realsr.png` 就是 700x280 —— 可用它判断"其实没选中图")。`pm clear com.android.photopicker` **不能**清掉这类条目。可靠做法:dump picker 的 `content-desc`(形如"照片拍摄于 2026年11月28日 19:15")按拍摄时间挑真实格子;推图/删图前后同步维护 MediaStore(删文件前先 `content delete --where "_id = N"`),否则每删一张就多一个幽灵。
