@@ -27,11 +27,11 @@
         -t 最大切块尺寸(默认0=按内存自动)\n
         -B 跨块交叉溶解(0=硬裁剪拼接, 1=混合, 默认1)\n
         -l 切块加载优化(0=legacy, 1=矩阵合并convert, 默认0)\n
-        -T 开启GPU WIDE算子调优(首跑慢, 结果缓存; 默认关闭)\n
+        -T 开启GPU算子调优(首次运行较慢, 结果写入缓存; 界面默认选"快速"档)\n        -u 调优档位(0=深度WIDE, 1=标准NORMAL, 2=快速FAST, 不写默认0; 需配合 -T)\n
         -p 批处理输出文件名模式(占位符 {name} {index} {timestamp} 等)\n
         -s 放大倍数(2/3/4, 模型实际倍率不同时会自动缩放)\n
         -b 推理后端类型（需要注意的是，这只是设置的后端类型，实际调用时mnn框架可能会自动调整，请留意程序运行时打印的信息）(CPU=0,AUTO=4,CUDA=2,OPENCL=3,OPENGL=6,VULKAN=7,NN=5,USER_0=8,USER_1=9, default=3)\n
-        -c 模型和输出图片的色彩空间(RGB=1, BGR=2, YCbCr=5, YUV=6, GRAY=10, GRAY模型+YCbCr色彩转换=11, GRAY模型+YUV色彩转换=12, default=1)\n
+        -c 模型和输出图片的色彩空间(RGB=1, YCbCr=5, YUV=6, GRAY=10, GRAY模型+YCbCr色彩转换=11, GRAY模型+YUV色彩转换=12, default=1; 不支持 BGR=2)\n
         -d 去审核模式，使用此模式则输出的图片与输入图片的分辨率相同(关闭=-1, 去马赛克=0, default=-1)\n
 
 
@@ -67,6 +67,7 @@
     <string name="open">选图</string>
     <string name="assets_preparing">正在准备模型文件,请稍候…</string>
     <string name="select_image_first">请先选择图片</string>
+    <string name="cannot_read_image">无法读取所选图片，请换一张</string>
     <string name="save">保存</string>
     <string name="run">运行</string>
     <string name="setting">设置</string>
@@ -131,6 +132,12 @@
     <string name="not_support_animation">不支持动画</string>
     <string name="mnn_backend">MNN 后端</string>
     <string name="mnn_load_opt">切块预加载</string>
+    <string name="mnn_tune_mode">GPU 算子调优</string>
+    <string name="mnn_tune_mode_vulkan">GPU 算子调优(Vulkan 不可用)</string>
+    <string name="mnn_tune_off">关闭</string>
+    <string name="mnn_tune_fast">快速(推荐)</string>
+    <string name="mnn_tune_normal">标准</string>
+    <string name="mnn_tune_wide">深度</string>
     <string name="show_final_command">使用列表中的模型时，在命令输入框内显示最终调用的命令</string>
     <string name="label_editor_title">模型备注</string>
     <string name="label_editor_desc">自定义命令列表的显示名称</string>

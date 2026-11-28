@@ -333,11 +333,33 @@ public class CommandListManager {
     }
 
     /**
+     * 把文件路径安全地拼进 shell 命令(GUI 用 sh -c 执行, 见 ImageProcessor)。
+     * 自定义模型目录可能含空格或 shell 元字符: 不加引号会被拆成多个参数(路径带空格 = 命令
+     * 静默失败), 元字符还会被 sh 解释成别的命令。只放行绝无歧义的字符集, 其余一律单引号
+     * 包裹(单引号自身按 '\'' 转义)。
+     */
+    static String shellQuote(String path) {
+        if (path == null || path.isEmpty()) return "''";
+        boolean plain = true;
+        for (int i = 0; i < path.length(); i++) {
+            char c = path.charAt(i);
+            if (!(Character.isLetterOrDigit(c) || c == '/' || c == '.' || c == '_' || c == '-'
+                    || c == '+' || c == ':' || c == '=' || c == ',' || c == '@')) {
+                plain = false;
+                break;
+            }
+        }
+        if (plain) return path;
+        return "'" + path.replace("'", "'\\''") + "'";
+    }
+
+    /**
      * 从 TSV 格式文本导入（用于粘贴全部）。
      * 格式：每行 fingerprint\tcustomLabel，自定义标签为空时可以只有 fingerprint。
      *
      * @return 成功导入的条数
      */
+
     public int importFromText(String text) {
         if (text == null || text.trim().isEmpty()) return 0;
         int count = 0;
@@ -415,7 +437,7 @@ public class CommandListManager {
                                 if (file.getName().endsWith(".mnn")) {
                                     String[] v = getNameFromModelPath(file.getAbsolutePath(), "MNNSR");
                                     cmdList.add("./mnnsr-ncnn -i input.png -o output.png  -m "
-                                            + file.getAbsolutePath() + " -s " + v[1]);
+                                            + shellQuote(file.getAbsolutePath()) + " -s " + v[1]);
                                     cmdLabel.add(v[0]);
                                 }
                             }
@@ -423,8 +445,8 @@ public class CommandListManager {
                     } else if (name.endsWith(".mnn")) {
                         // 直接放在 extraPath 下的 .mnn 单文件
                         String[] v = getNameFromModelPath(folder.getAbsolutePath(), "MNNSR");
-                        cmdList.add("./mnnsr-ncnn -i input.png -o output.png  -m " + folder.getAbsolutePath()
-                                + " -s " + v[1]);
+                        cmdList.add("./mnnsr-ncnn -i input.png -o output.png  -m "
+                                + shellQuote(folder.getAbsolutePath()) + " -s " + v[1]);
                         cmdLabel.add(v[0]);
                     }
                 }

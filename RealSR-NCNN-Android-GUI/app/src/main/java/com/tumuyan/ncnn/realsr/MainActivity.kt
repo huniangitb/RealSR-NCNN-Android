@@ -118,8 +118,8 @@ class MainActivity : ComponentActivity() {
     internal var useCPU = false
     internal var mnnBackend = 3
     internal var mnnsrLoadOpt = 0
-    // GPU 算子调优档位(全局, 所有 mnnsr 模型生效): 0=关闭(默认)/1=普通档 NORMAL/2=最高档 WIDE
-    internal var mnnTuneMode = 0
+    // GPU 算子调优档位(全局, 所有 mnnsr 模型生效): 取值见 CommandParams.TUNE_*, 默认 FAST
+    internal var mnnTuneMode = CommandParams.DEFAULT_TUNE_MODE
     // 最大切块自动择优: 0=手动固定(默认, 保守, 用 maxTileSize)/1=自动探测(-a)
     internal var mnnAutoTile = 0
     // 自动择优的显存余量档(透传 -A): -1=自适应(默认)/0=不扣/1=扣1档/2=扣2档
@@ -240,7 +240,7 @@ class MainActivity : ComponentActivity() {
         useCPU = sp.getBoolean("useCPU", false)
         mnnBackend = sp.getInt("mnnBackend", 3)
         mnnsrLoadOpt = sp.getInt("mnnsrLoadOpt", 0)
-        mnnTuneMode = sp.getInt("mnnTuneMode", 0)
+        mnnTuneMode = sp.getInt("mnnTuneMode", CommandParams.DEFAULT_TUNE_MODE)
         mnnAutoTile = sp.getInt("mnnAutoTile", 0)
         mnnAutoTileMargin = sp.getInt("mnnAutoTileMargin", -1)
         mnnDownscaleInterp = sp.getInt("mnnsrDownscaleInterp", 0)
@@ -550,11 +550,11 @@ class MainActivity : ComponentActivity() {
     }
 
     internal fun stopCommand() {
-        if (isBound && processingService != null) {
-            processingService?.cancelTask()
-            busy = false
-            progressText = ""
-        }
+        // busy/进度必须无条件复位: 旧实现只有在服务仍绑定时才清, 一旦服务异常解绑
+        // (崩溃/被系统回收)用户点"停止"就无事发生, 按钮永久停在"处理中"。
+        if (isBound && processingService != null) processingService?.cancelTask()
+        busy = false
+        progressText = ""
     }
 
     // ==================== 命令执行 ====================

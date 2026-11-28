@@ -26,8 +26,8 @@ android {
         // 59: 预发布。MNN 补丁改为由 feature/mnnsr-runtime 分支生成(删掉一个从未导出的死函数,
         //     libMNN_CL 小 816B), 运行时按该分支重建、mnnsr 重编; 去掉 build-id 后与 58 的库
         //     完全相同(CL 只差那 816B), 但二进制确实变了 → 递增, 已装 58 的用户才能拿到。
-        versionCode 59
-        versionName '1.14.1'
+        versionCode 60
+        versionName '1.14.2'
 
         // 只保留 arm64-v8a 编译
         ndk {

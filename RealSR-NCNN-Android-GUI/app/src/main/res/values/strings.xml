@@ -47,6 +47,7 @@ https://upscale.wiki/wiki/Model_Database There are many models here. Download th
     <string name="open">Open</string>
     <string name="assets_preparing">Preparing models, please wait…</string>
     <string name="select_image_first">Select an image first</string>
+    <string name="cannot_read_image">Cannot read the selected image, please pick another one</string>
     <string name="run">Run</string>
     <string name="save">Save</string>
     <string name="setting">Config</string>
@@ -111,6 +112,12 @@ https://upscale.wiki/wiki/Model_Database There are many models here. Download th
     <string name="not_support_animation">Animations are not supported</string>
     <string name="mnn_backend">MNN backend</string>
     <string name="mnn_load_opt">Tile preloading</string>
+    <string name="mnn_tune_mode">GPU operator tuning</string>
+    <string name="mnn_tune_mode_vulkan">GPU operator tuning (N/A on Vulkan)</string>
+    <string name="mnn_tune_off">Off</string>
+    <string name="mnn_tune_fast">FAST (recommended)</string>
+    <string name="mnn_tune_normal">NORMAL</string>
+    <string name="mnn_tune_wide">WIDE</string>
     <string name="show_final_command">Show the final command in the command input area.</string>
     <string name="label_editor_title">Model Labels</string>
     <string name="label_editor_desc">Edit custom display names for command list</string>

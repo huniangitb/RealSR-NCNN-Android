@@ -1,5 +1,6 @@
 package com.tumuyan.ncnn.realsr
 
+import android.content.ContentUris
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -8,6 +9,7 @@ import android.icu.text.SimpleDateFormat
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
+import android.provider.MediaStore
 import android.util.Log
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
@@ -16,6 +18,7 @@ import androidx.core.content.FileProvider
 import top.yukonga.miuix.kmp.icon.extended.Share
 import java.io.BufferedReader
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -169,18 +172,61 @@ internal fun MainActivity.readFileFromShare() {
     }
 }
 
+/**
+ * 打开所选图片的输入流, 按"直接读 uri → 用同一 MediaStore id 重开 → DATA 路径兜底"逐级降级。
+ *
+ * 背景(真机 ColorOS 16 / Android 16 实测): PhotoPicker(GET_CONTENT)返回的 uri 形如
+ * `content://media/picker_get_content/0/<pkg>/media/9695`, 其 `_data` 列指向
+ * `/sdcard/.transforms/synthetic/...` 下的合成文件 —— 该文件在本机并不存在, 于是
+ * `openInputStream` 抛 `FileNotFoundException: open failed: ENOENT`。同一个 id 在
+ * MediaStore 里仍是正常条目(id 9695 → /storage/emulated/0/Pictures/t800.png),
+ * 所以按 id 重开一次即可恢复; 再不行才回落到 DATA 路径。
+ * 旧代码直接 openInputStream 并只 printStackTrace, 用户点"选图"后**毫无反应**。
+ */
+private fun MainActivity.openImageStream(uri: Uri): InputStream? {
+    try {
+        contentResolver.openInputStream(uri)?.let { return it }
+        Log.w("openImageStream", "openInputStream returned null for $uri")
+    } catch (e: Exception) {
+        Log.w("openImageStream", "direct open failed: ${e.message}")
+    }
+    // 兜底 1: 路径末段就是 MediaStore 行 id(provider 自造 uri 的通用形态)
+    uri.lastPathSegment?.toLongOrNull()?.let { id ->
+        val mediaUri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+        try {
+            contentResolver.openInputStream(mediaUri)?.let {
+                Log.w("openImageStream", "recovered via MediaStore id $id")
+                return it
+            }
+        } catch (e: Exception) {
+            Log.w("openImageStream", "MediaStore id $id failed: ${e.message}")
+        }
+    }
+    // 兜底 2: 直接读 DATA 列给的路径(仅当确实可读)
+    val absolute = UriUntils.queryAbsolutePath(this, uri)
+    if (!absolute.isNullOrEmpty()) {
+        val f = File(absolute)
+        if (f.canRead()) {
+            Log.w("openImageStream", "recovered via DATA path $absolute")
+            return FileInputStream(f)
+        }
+    }
+    return null
+}
+
 private fun MainActivity.whiteFileFromUri(uri: Uri?, path: String): Boolean {
     if (uri != null) {
         try {
-            val inputStream = contentResolver.openInputStream(uri)
+            val inputStream = openImageStream(uri)
             if (inputStream != null) {
                 saveInputImage(inputStream, path)
-            } else {
-                showSnackbar(getString(R.string.share_is_null))
+                return true
             }
-            return true
+            // 读不到就明确告诉用户: 静默返回会让"选图"看起来毫无反应
+            showSnackbar(getString(R.string.cannot_read_image))
         } catch (e: IOException) {
-            e.printStackTrace()
+            Log.w("whiteFileFromUri", "save failed: ${e.message}")
+            showSnackbar(getString(R.string.cannot_read_image))
         }
     }
     return false
@@ -194,17 +240,8 @@ internal fun MainActivity.handleSelectedImages(uris: ArrayList<Uri>?) {
         val url = uris[0]
         inputFileName = UriUntils.getFileName(url, this)?.replaceFirst("\\.[^.]+$", "") ?: ""
         Log.i("input file name", inputFileName)
-        try {
-            val inputStream = contentResolver.openInputStream(url)
-            if (inputStream != null) {
-                saveInputImage(inputStream, "")
-            } else {
-                showSnackbar("input == null")
-            }
-        } catch (e: Exception) {
-            e.printStackTrace()
-            return
-        }
+        // 与分享入口共用同一套"读不到就逐级兜底, 全失败给提示"的逻辑
+        whiteFileFromUri(url, "")
         return
     }
 

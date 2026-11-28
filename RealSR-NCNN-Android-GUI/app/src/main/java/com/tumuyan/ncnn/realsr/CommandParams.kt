@@ -6,6 +6,28 @@ package com.tumuyan.ncnn.realsr
  */
 object CommandParams {
 
+    /**
+     * 调优档位取值。**值即语义, 只能追加不能改序**: 旧版本 sp 里 1=NORMAL、2=WIDE,
+     * 为让"显式选了 WIDE"的用户不被静默换档, WIDE 保持 2, 腾出 1 给新的默认档 FAST
+     * (旧值 1=NORMAL 的用户变成 FAST, 与其本来就能接受的"调优已开"预期一致)。
+     */
+    const val TUNE_OFF = 0       // 不注入 -T/-u(CLI 侧跳过调优)
+    const val TUNE_FAST = 1      // -T -u 2: 只调热算子, 首跑调优约 1/5 成本
+    const val TUNE_WIDE = 2      // -T: CLI 默认档 WIDE(历史值, 首跑最慢)
+    const val TUNE_NORMAL = 3    // -T -u 1: 有界搜索
+
+    /**
+     * GPU 算子调优档位的产品默认值(FAST)。真机 8 Gen 3 / Adreno 750, 800x600 输入 +
+     * x4 模型 + -s 2 + tile 256, 每个档位跑 4 次(首跑含调优):
+     *  - 关闭:    43.2 / 40.5 / 40.5 / 40.4(无调优, 每块 1.87s)
+     *  - FAST:    30.4 / 27.8 / 28.0 / 28.2(首跑调优 3.2s, 稳态每块 1.28s)
+     *  - NORMAL:  42.9 / 27.4 / 27.6 / 27.3(首跑调优 16.7s, 稳态最快)
+     * FAST 相对 NORMAL: 首跑省 12.5s, 稳态只慢 0.6s(2%), 累计约 20 次以上才被反超 ——
+     * 手机端单次/少量图片的场景下 FAST 明显更划算, 且输出与 NORMAL 逐字节相同。
+     * 全局只有这一处定义, 其余 sp 默认值/字段默认/重置逻辑都引用它(避免六处硬编码漂移)。
+     */
+    const val DEFAULT_TUNE_MODE = TUNE_FAST
+
     /** mnnsr 参数注入所需的 GUI 设置快照(调用方从 SharedPreferences/界面状态填充) */
     data class MnnsrOptions(
         val mnnBackend: Int = 3,
@@ -13,11 +35,13 @@ object CommandParams {
         val decensor: Boolean = false,
         val loadOpt: Int = 0,
         /**
-         * GPU 算子调优档位(全局设置, 对所有 mnnsr 模型生效):
-         *  0 = 关闭(默认, 跳过调优首跑快); 1 = 普通档(-T -u 1 NORMAL); 2 = 最高档(-T WIDE)。
+         * GPU 算子调优档位(全局设置, 对所有 mnnsr 模型生效), 取值见 TUNE_* 常量:
+         *  [TUNE_OFF] 关闭 / [TUNE_FAST] -T -u 2(**默认**) / [TUNE_NORMAL] -T -u 1 /
+         *  [TUNE_WIDE] -T(首跑调优时间远超 NORMAL, 收益不明显)。
          * 仅 OpenCL 有效; Vulkan 后端(-b 7)调优不可用, buildMnnsrCommand 直接跳过注入。
+         * 默认值见 [DEFAULT_TUNE_MODE]。
          */
-        val tuneMode: Int = 0,
+        val tuneMode: Int = DEFAULT_TUNE_MODE,
         /**
          * 最大切块自动择优(默认 false=手动固定用 maxTileSize, 保守)。
          * true 时注入 -a 自动探测最大可用 tile(结果缓存 <model>.tile<backend>, 首跑有探测成本)。
@@ -77,7 +101,9 @@ object CommandParams {
      * 只替换文件名非法字符(路径分隔符、通配符、空白), 保留中文等 Unicode。
      */
     fun algorithmNameOf(cmd: String, label: String): String {
-        val arg = Regex("-m\\s+(\\S+)").find(cmd)?.groupValues?.get(1) ?: ""
+        // -m 的路径可能被 shellQuote 加了单引号(自定义模型目录含空格), 解析时先去掉
+        val arg = (Regex("-m\\s+(\\S+)").find(cmd)?.groupValues?.get(1) ?: "")
+            .removeSurrounding("'")
         val isModelPath = arg.contains('/') ||
             Regex("\\.(mnn|bin|param|onnx)$", RegexOption.IGNORE_CASE).containsMatchIn(arg)
         val raw = if (!isModelPath) {
@@ -90,9 +116,16 @@ object CommandParams {
         return raw.replace(Regex("[\\\\/:*?\"<>|\\s]+"), "_").trim('_')
     }
 
-    /** 命令中是否已带某单字母 flag(右边界为空白或串尾, 避免 -T 误命中 -Txxx)。自定义参数优先: 已存在一律不覆盖、不剥离。 */
+    /**
+     * 命令中是否已带某单字母 flag。自定义参数优先: 已存在一律不覆盖、不剥离。
+     *
+     * 左边界: 串首或空白(避免把 `--tune` 里的 `-t` 当 flag);
+     * 右边界: 空白/串尾/= 或**紧跟取值**(`-t128`、`-b3`、`-A-1`)。旧实现只认 `-t 128`,
+     * 于是用户手写的 `-t128` 会被判定为"没写", 又被追加一个 ` -t 256` —— getopt 后者胜出,
+     * 用户的设置被静默丢弃。
+     */
     private fun hasFlag(cmd: CharSequence, flag: String): Boolean =
-        Regex("\\s$flag(\\s|$)").containsMatchIn(cmd)
+        Regex("(?:^|\\s)" + Regex.escape(flag) + "(?:\\s|=|$|[0-9.+-])").containsMatchIn(cmd)
 
     /**
      * 统一为 mnnsr 命令注入公共参数(与 CLI/JNI 解析对齐):
@@ -100,8 +133,8 @@ object CommandParams {
      *  -I 缩小插值(非 0 才注入)、-B 接缝混合(非默认 1 才注入)。
      * 自定义参数优先: 命令中已存在的参数一律不覆盖、不剥离(例如 tuneMode=0 不剥离自定义 -T,
      * tuneMode=2 不剥离自定义 -u 1)。
-     * tuneMode: 0=关闭(默认, 不注入调优参数); 1=普通档(-T -u 1 NORMAL);
-     * 2=最高档(-T WIDE)。全局设置, 对所有 mnnsr 模型生效, 仅 OpenCL 下注入,
+     * tuneMode 见 TUNE_* 常量: OFF 不注入 / FAST 注入 -T -u 2(默认) / NORMAL 注入 -T -u 1 /
+     * WIDE 注入 -T。全局设置, 对所有 mnnsr 模型生效, 仅 OpenCL 下注入,
      * Vulkan 后端(-b 7)调优不可用, 直接跳过调优注入。
      * 所有 mnnsr 调用点统一走此函数。
      */
@@ -111,14 +144,24 @@ object CommandParams {
         if (o.decensor && !hasFlag(b, "-d")) b.append(" -d 0")
         if (o.maxTileSize > 0 && !hasFlag(b, "-t")) b.append(" -t ").append(o.maxTileSize)
         if (!hasFlag(b, "-l")) b.append(" -l ").append(o.loadOpt)
-        // Vulkan 下调优不可用: 禁用该路径调用, 不注入 -T/-u(自定义参数不受影响, 见上)。
-        if (o.mnnBackend != 7) {
+        // Vulkan 下调优不可用: 不注入 -T/-u(自定义参数不受影响, 见上)。
+        // 判定用**命令里实际生效的 -b**(上面已保证存在), 而不是设置项: 自定义命令可能自带
+        // -b 7 而与设置分叉, 按设置项判定会把调优参数注入进 Vulkan 命令。
+        // 取值解析要同时认 "-b 7" 与粘连的 "-b7"(hasFlag 已认粘连写法, 两者必须一致,
+        // 否则粘连命令会走到"含 -b 但解析不出值"的分支, 回落设置项又把调优注进 Vulkan)。
+        val effectiveBackend = Regex("(?:^|\\s)-b\\s*(\\S+)").find(b)?.groupValues?.get(1)
+            ?.toIntOrNull() ?: o.mnnBackend
+        if (effectiveBackend != 7) {
             when (o.tuneMode) {
-                1 -> {
+                TUNE_FAST -> {
                     if (!hasFlag(b, "-T")) b.append(" -T")
-                    if (!hasFlag(b, "-u")) b.append(" -u 1")   // NORMAL 档
+                    if (!hasFlag(b, "-u")) b.append(" -u 2")   // FAST: 只调热算子
                 }
-                2 -> if (!hasFlag(b, "-T")) b.append(" -T")     // WIDE 档(CLI 默认级别)
+                TUNE_NORMAL -> {
+                    if (!hasFlag(b, "-T")) b.append(" -T")
+                    if (!hasFlag(b, "-u")) b.append(" -u 1")   // NORMAL: 有界搜索
+                }
+                TUNE_WIDE -> if (!hasFlag(b, "-T")) b.append(" -T")   // WIDE: CLI 默认级别
             }
         }
         if (o.autoTile && !hasFlag(b, "-a")) b.append(" -a")   // 自动择优(需用户手动开启)

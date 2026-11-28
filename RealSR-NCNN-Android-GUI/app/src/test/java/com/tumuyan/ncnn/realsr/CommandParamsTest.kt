@@ -67,7 +67,9 @@ class CommandParamsTest {
     fun tuneModeIsOpenClOnlyAndIndependentOfProbeFlags() {
         val opencl = CommandParams.buildMnnsrCommand(
             base,
-            CommandParams.MnnsrOptions(mnnBackend = 3, tuneMode = 1, autoTile = true, autoTileMargin = 0),
+            CommandParams.MnnsrOptions(
+                mnnBackend = 3, tuneMode = CommandParams.TUNE_NORMAL, autoTile = true, autoTileMargin = 0,
+            ),
         )
         assertTrue("NORMAL tuning must inject -T: $opencl", opencl.contains(" -T"))
         assertTrue("NORMAL tuning must inject -u 1: $opencl", opencl.contains(" -u 1"))
@@ -75,10 +77,88 @@ class CommandParamsTest {
 
         val vulkan = CommandParams.buildMnnsrCommand(
             base,
-            CommandParams.MnnsrOptions(mnnBackend = 7, tuneMode = 2, autoTile = true, autoTileMargin = 0),
+            CommandParams.MnnsrOptions(
+                mnnBackend = 7, tuneMode = CommandParams.TUNE_WIDE, autoTile = true, autoTileMargin = 0,
+            ),
         )
         assertFalse("Vulkan must not inject -T: $vulkan", Regex("\\s-T(\\s|$)").containsMatchIn(vulkan))
         assertTrue("probe flags must survive on Vulkan: $vulkan", vulkan.contains(" -a -A 0"))
+    }
+
+    /**
+     * 产品默认档位 = FAST: 数据类默认值、字段默认值、重置逻辑都引用同一个常量,
+     * 且默认构造的命令串必须真的带上 -T -u 2(默认关闭会让调优后的稳态收益白丢;
+     * FAST 而不是 NORMAL 是因为首跑调优成本只有 1/5, 稳态只慢 2%)。
+     */
+    @Test
+    fun defaultTuneModeIsFast() {
+        assertEquals("product default must be FAST", 1, CommandParams.DEFAULT_TUNE_MODE)
+        assertEquals(
+            "MnnsrOptions must default to the shared constant",
+            CommandParams.DEFAULT_TUNE_MODE,
+            CommandParams.MnnsrOptions().tuneMode,
+        )
+        val c = CommandParams.buildMnnsrCommand(base, CommandParams.MnnsrOptions())
+        assertTrue("default build must inject -T: $c", Regex("\\s-T(\\s|$)").containsMatchIn(c))
+        assertTrue("default build must inject -u 2: $c", c.contains(" -u 2"))
+    }
+
+    /** 三个正档必须各自映射到不同的 -T/-u 组合(FAST/NORMAL/WIDE 不能互相吞掉)。 */
+    @Test
+    fun tuneLevelsMapToDistinctFlags() {
+        fun build(mode: Int) =
+            CommandParams.buildMnnsrCommand(base, CommandParams.MnnsrOptions(mnnBackend = 3, tuneMode = mode))
+        assertTrue(build(CommandParams.TUNE_FAST).contains(" -T -u 2"))
+        assertTrue(build(CommandParams.TUNE_NORMAL).contains(" -T -u 1"))
+        val wide = build(CommandParams.TUNE_WIDE)
+        assertTrue("WIDE is the CLI default: $wide", Regex("\\s-T(\\s|$)").containsMatchIn(wide))
+        assertFalse("WIDE must not pin a level: $wide", Regex("\\s-u(\\s|$)").containsMatchIn(wide))
+        val off = build(CommandParams.TUNE_OFF)
+        assertFalse("OFF must not inject -T: $off", Regex("\\s-T(\\s|$)").containsMatchIn(off))
+    }
+
+    /**
+     * 调优 flag 的可用性跟**命令里实际的 -b** 走, 不跟设置项:
+     * 自定义命令自带 -b 7(Vulkan) 时设置项仍是 3, 旧逻辑会把 -T/-u 注入进 Vulkan 命令。
+     */
+    @Test
+    fun tuneGateFollowsEffectiveBackend() {
+        val customVulkan = CommandParams.buildMnnsrCommand(
+            "$base -b 7",
+            CommandParams.MnnsrOptions(mnnBackend = 3, tuneMode = CommandParams.TUNE_FAST),
+        )
+        assertFalse("custom -b 7 must not get -T: $customVulkan", Regex("\\s-T(\\s|$)").containsMatchIn(customVulkan))
+        assertFalse("custom -b 7 must not get -u: $customVulkan", Regex("\\s-u(\\s|$)").containsMatchIn(customVulkan))
+
+        val customOpencl = CommandParams.buildMnnsrCommand(
+            "$base -b 3",
+            CommandParams.MnnsrOptions(mnnBackend = 7, tuneMode = CommandParams.TUNE_FAST),
+        )
+        assertTrue("custom -b 3 must get -T: $customOpencl", Regex("\\s-T(\\s|$)").containsMatchIn(customOpencl))
+        assertTrue("custom -b 3 must get -u 2: $customOpencl", customOpencl.contains(" -u 2"))
+
+        // 粘连写法("-b7", getopt 合法)也必须解析出后端: hasFlag 已认粘连, 若取值解析不认,
+        // 就会回落设置项(3) 而把 -T/-u 注进实际是 Vulkan 的命令。
+        val gluedVulkan = CommandParams.buildMnnsrCommand(
+            "$base -b7",
+            CommandParams.MnnsrOptions(mnnBackend = 3, tuneMode = CommandParams.TUNE_FAST),
+        )
+        assertFalse("custom -b7 must not get -T: $gluedVulkan", Regex("\\s-T(\\s|$)").containsMatchIn(gluedVulkan))
+        assertFalse("custom -b7 must not get -u: $gluedVulkan", Regex("\\s-u(\\s|$)").containsMatchIn(gluedVulkan))
+    }
+
+    /**
+     * "已写"判定要认粘连写法: 用户手写 `-t128`(getopt 合法)时不能再追加 ` -t 256`,
+     * 否则 getopt 后者胜出, 用户设置被静默丢弃。旧正则只认 `-t 128`。
+     */
+    @Test
+    fun gluedFlagCountsAsCustom() {
+        val c = CommandParams.buildMnnsrCommand(
+            "$base -t128",
+            CommandParams.MnnsrOptions(maxTileSize = 256),
+        )
+        assertEquals("must not append a second -t: $c", 1, Regex("(?:^|\\s)-t\\S*").findAll(c).count())
+        assertTrue("user -t128 must survive: $c", c.contains("-t128"))
     }
 
     /** 多图导出附加算法名: models-<名>/ 约定取 <名>; 无约定取模型文件名; 中文名保留。 */

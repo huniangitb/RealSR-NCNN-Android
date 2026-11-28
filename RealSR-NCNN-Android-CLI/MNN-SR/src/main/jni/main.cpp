@@ -312,10 +312,12 @@ static void print_usage() {
 #endif // __ANDROID__
 
     fprintf(stderr,
-            "  -c color-type        model & output color space type (RGB=1, BGR=2, YCbCr=5, YUV=6, GRAY=10, GRAY model & YCbCr output=11, GRAY model & YUV output=12, default=1)\n");
+            "  -c color-type        model & output color space type (RGB=1, YCbCr=5, YUV=6, GRAY=10, GRAY model & YCbCr output=11, GRAY model & YUV output=12, default=1; BGR=2 is not accepted)\n");
     fprintf(stderr,
             "  -d decensor-mode     remove censor mode (Not=-1, Mosaic=0, default=-1)\n");
-    fprintf(stderr, "  -T                   enable GPU(WIDE) operator tuning (first run slow, result cached; default=off)\n");
+    fprintf(stderr, "  -T                   enable GPU operator tuning (first run slower, result cached; default=off)\n");
+    fprintf(stderr, "  -u level             tuning level for -T (0=WIDE, 1=NORMAL, 2=FAST; default=0). "
+                      "FAST tunes only the hot kernels: ~5x cheaper first run, steady state within a few %% of NORMAL\n");
     fprintf(stderr, "  -P prepadding        tile boundary padding pixels (Real-ESRGAN=10, CUGAN 2x=18/3x=14/4x=19, default=12 for .mnn)\n");
     fprintf(stderr, "  -l load-opt          tile load pipeline (0=sync load+infer, 1=prefetch next tile during inference, default=0)\n");
     fprintf(stderr, "  -B blend             cross-tile stitching (0=hard crop paste, 1=cross-dissolve at seams, default=1)\n");
@@ -483,7 +485,10 @@ void *load(void *args) {
             continue;
         }
 
-        v.outimage = cv::Mat(v.inimage.rows * scale, v.inimage.cols * scale, CV_8UC3);
+        // 显式清零: 输出由各 tile 加权累加后归一化写入, 未被任何 tile 覆盖的像素(仅
+        // -P 48..64 这类极端 prepadding 才可能出现)否则会读到未初始化堆内容。
+        v.outimage = cv::Mat(v.inimage.rows * scale, v.inimage.cols * scale, CV_8UC3,
+            cv::Scalar(0, 0, 0));
 
         if (ltp->input_files.size() == 1) {
             fprintf(stderr, "scale=%d, w/h/c %d/%d/%d -> %d/%d/%d (%d)\n", scale,
@@ -541,9 +546,10 @@ void *proc(void *args) {
             if (mnnsr->process(v.inimage, v.outimage) != 0)
                 v.outimage.release();
         } else {
-            // 注: decensor 的 -1 语义被重载(「未检测到马赛克」也返回 -1, 且已 copyTo 原图,
-            // 属于要正常保存的结果), 故此处不按返回值丢弃, 维持既有行为。
-            mnnsr->decensor(v.inimage, v.outimage);
+            // decensor: 1 = 未检测到马赛克(outimage 已是原图副本, 正常保存);
+            // <0 = 真失败(空图/通道不支持), 与 -233 哨兵无关, 走下面同一套丢弃逻辑。
+            if (mnnsr->decensor(v.inimage, v.outimage) < 0)
+                v.outimage.release();
         }
 
         tosave.put(v);
@@ -671,7 +677,7 @@ int main(int argc, char **argv)
     high_resolution_clock::time_point prg_start = high_resolution_clock::now();
     int backend_type = MNN_FORWARD_OPENCL;
     int tuneMode = 0;   // -T: 开启 GPU WIDE 调优(默认关闭首跑快; GUI 对勾选模型附加 -T)
-    int tuneLevel = 0;  // -u 1: NORMAL 调优档(有界搜索, 调优快; 默认 0=WIDE)
+    int tuneLevel = 0;  // -u: 调优档 0=WIDE(默认)/1=NORMAL(有界搜索, 调优快)/2=FAST(只调热算子)
     int autoTile = 0;      // -a[N]: 自动探测最大可用 tile, N 为探测上限(默认 1024)
     int autoTileCap = 1024;
     int autoTileMargin = -1;  // -A: 余量档数, N>=0 固定扣 N 档; 默认 -1=自适应(水位贴近单次分配上限 10% 内才扣 1 档)
@@ -830,8 +836,8 @@ int main(int argc, char **argv)
                 tuneMode = 1;   // 开启 GPU WIDE 调优(与 GUI 语义一致: -T=开启, 默认关闭)
                 break;
             case 'u':
-                tuneLevel = atoi(optarg);   // -u 1 = NORMAL 档(仅 -T 开启时生效)
-                if (tuneLevel < 0 || tuneLevel > 1)
+                tuneLevel = atoi(optarg);   // 仅 -T 开启时生效: 0=WIDE / 1=NORMAL / 2=FAST
+                if (tuneLevel < 0 || tuneLevel > 2)
                     tuneLevel = 0;
                 break;
             case 'A':
@@ -1090,6 +1096,14 @@ int main(int argc, char **argv)
             //scale = std::stod(match[2]);
             scale = std::stoi(match[2]);
         }
+    }
+
+    // 倍率校验: 0/负数会让 outimage 变 0 行或负尺寸 Mat(负尺寸在 load 线程里抛
+    // cv::Exception 且无人捕获 → std::terminate/SIGABRT), 过大则等于必 OOM。
+    // 这里一并兜住"文件名推不出倍率(仍为 0)"的情况 —— 报错比输出 0×0 有用。
+    if (scale < 1 || scale > 16) {
+        fprintf(stderr, "invalid scale %d (supported 1..16)\n", scale);
+        return -1;
     }
 
 

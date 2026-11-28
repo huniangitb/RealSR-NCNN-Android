@@ -103,8 +103,10 @@ internal fun MainActivity.SettingsContent(isWideScreen: Boolean) {
     var mnnsrLoadOpt by rememberSaveable { mutableIntStateOf(sp.getInt("mnnsrLoadOpt", 0)) }
     // 缩小插值 -I: 0=AREA(默认)/1=LANCZOS4/2=CUBIC(仅"模型倍率 > 目标倍率"时生效)
     var mnnDownscaleInterp by rememberSaveable { mutableIntStateOf(sp.getInt("mnnsrDownscaleInterp", 0)) }
-    // GPU 调优档位(全局): 0=关闭(默认, 保守)/1=普通档 NORMAL/2=最高档 WIDE
-    var mnnTuneMode by rememberSaveable { mutableIntStateOf(sp.getInt("mnnTuneMode", 0)) }
+    // GPU 调优档位(全局): 取值见 CommandParams.TUNE_*(默认 FAST), 显示顺序与取值分离
+    var mnnTuneMode by rememberSaveable {
+        mutableIntStateOf(sp.getInt("mnnTuneMode", CommandParams.DEFAULT_TUNE_MODE))
+    }
     // 最大切块: 0=手动固定(用 maxTileSize 滑杆值)/1=自动择优(-a 探测, 需用户手动开启)
     var mnnAutoTile by rememberSaveable { mutableIntStateOf(sp.getInt("mnnAutoTile", 0)) }
     // 自动择优的显存余量档(透传 -A): -1=自适应(默认)/0=不扣/1=扣1档/2=扣2档
@@ -320,18 +322,36 @@ internal fun MainActivity.SettingsContent(isWideScreen: Boolean) {
                             activity.mnnBackend = MNN_BACKEND_VALUES[it]
                         },
                     )
-                    // GPU 调优档位(全局单选, 所有 mnnsr 模型生效): 默认关闭(保守), 需用户手动开启;
+                    // GPU 调优档位(全局单选, 所有 mnnsr 模型生效): 默认 FAST(见
+                    // CommandParams.DEFAULT_TUNE_MODE), 首跑调优成本已在 CLI 侧修掉;
                     // 仅 OpenCL 有效, Vulkan 下不可用(buildMnnsrCommand 直接跳过注入, 自定义 -T/-u 不受影响)
                     val isVulkanBackend = (mnnBackend.toIntOrNull() ?: 3) == 7
-                    val tuneModeItems = listOf("关闭", "NORMAL", "WIDE")
+                    // 下拉按"由快到最优"排列, 但持久化的值有历史包袱(见 TUNE_* 注释),
+                    // 故显示顺序与取值分开管理, 绝不把列表下标直接写进 sp。
+                    val tuneModeOrder = listOf(
+                        CommandParams.TUNE_OFF,
+                        CommandParams.TUNE_FAST,
+                        CommandParams.TUNE_NORMAL,
+                        CommandParams.TUNE_WIDE,
+                    )
+                    val tuneModeItems = listOf(
+                        getString(R.string.mnn_tune_off),
+                        getString(R.string.mnn_tune_fast),
+                        getString(R.string.mnn_tune_normal),
+                        getString(R.string.mnn_tune_wide),
+                    )
                     OverlayDropdownPreference(
                         items = tuneModeItems,
-                        selectedIndex = mnnTuneMode.coerceIn(0, 2),
-                        title = if (isVulkanBackend) "GPU 算子调优(Vulkan 不可用)" else "GPU 算子调优",
+                        selectedIndex = tuneModeOrder.indexOf(mnnTuneMode)
+                            .let { if (it >= 0) it else tuneModeOrder.indexOf(CommandParams.DEFAULT_TUNE_MODE) },
+                        title = getString(
+                            if (isVulkanBackend) R.string.mnn_tune_mode_vulkan else R.string.mnn_tune_mode
+                        ),
                         onSelectedIndexChange = {
-                            mnnTuneMode = it
-                            sp.edit().putInt("mnnTuneMode", it).apply()
-                            activity.mnnTuneMode = it
+                            val value = tuneModeOrder[it]
+                            mnnTuneMode = value
+                            sp.edit().putInt("mnnTuneMode", value).apply()
+                            activity.mnnTuneMode = value
                         },
                     )
                     SwitchPreference(
@@ -618,12 +638,19 @@ internal fun MainActivity.SettingsContent(isWideScreen: Boolean) {
                         extraPath = ""; mnnBackend = "3"
                         mnnsrLoadOpt = 0
                         activity.mnnsrLoadOpt = 0
-                        mnnTuneMode = 0
-                        activity.mnnTuneMode = 0
-                        sp.edit().putInt("mnnTuneMode", 0).apply()
+                        // 重置 = 恢复产品默认值, 而不是写死 0: 直接删键让 sp.getInt 回落到
+                        // CommandParams.DEFAULT_TUNE_MODE(写死 0 会让按过"重置"的用户永远拿不到
+                        // 以后调整的默认档位)。
+                        mnnTuneMode = CommandParams.DEFAULT_TUNE_MODE
+                        activity.mnnTuneMode = CommandParams.DEFAULT_TUNE_MODE
+                        sp.edit().remove("mnnTuneMode").apply()
                         mnnAutoTile = 0
                         activity.mnnAutoTile = 0
                         sp.edit().putInt("mnnAutoTile", 0).apply()
+                        // 自动择优的余量档此前漏重置(残留用户上次的固定档位)
+                        mnnAutoTileMargin = -1
+                        activity.mnnAutoTileMargin = -1
+                        sp.edit().remove("mnnAutoTileMargin").apply()
                         mnnDownscaleInterp = 0
                         sp.edit().putInt("mnnsrDownscaleInterp", 0).apply()
                         activity.mnnDownscaleInterp = 0

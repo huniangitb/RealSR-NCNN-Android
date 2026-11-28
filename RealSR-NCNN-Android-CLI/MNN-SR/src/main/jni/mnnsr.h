@@ -37,6 +37,11 @@ public:
 
     int process(const cv::Mat &inimage, cv::Mat &outimage, const cv::Mat &mask = cv::Mat());
 
+    /**
+     * 去马赛克。
+     * @return 0 = 已处理; 1 = 未检测到马赛克(outimage 为输入的原样副本, 仍是有效结果);
+     *         <0 = 失败(空图/不支持的通道数), outimage 不可用。
+     */
     int decensor(const cv::Mat &inimage, cv::Mat &outimage, const bool det_box = false);
 
     /**
@@ -67,6 +72,13 @@ public:
     ColorType color;
     int model_channel = 3;
     uint tilesize;
+    /**
+     * 会话当前输入形状(resizeSession 之后真实的边长, 0 = 未知/新会话默认形状)。
+     * 用途: process() 首组形状常与 load() 预分配的 tilesize² 相同, 若从 0 起步会把
+     * 同形状再 resize 一次 —— OpenCL 后端每次 resizeSession 都会重跑算子调优
+     * (实测 NORMAL 档 16.6s), 同形状的重复调用纯属浪费, 故用成员记录真实形状。
+     */
+    int sessionW_ = 0, sessionH_ = 0;
     uint prepadding;
     /**
      * 切块加载优化开关:

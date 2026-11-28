@@ -108,7 +108,7 @@ MNNSR:自底向上探测(回退即停, 判据设备自适应)+ 动态切块(吞�
 
 ### GUI↔CLI 契约
 - `COMMAND_0`(预设命令)与 `style_array`(标签)**必须等长**。`StyleArrayConsistencyTest`(4 例)直接读源码用真实两数组构造 `CommandListManager`,校验 ① 等长;② `-m` 文件名内嵌倍率 == `-s` 时标签不得带 `(downsample)`;③ real-esrgan x2/x3/x4 指向正确模型;④ 走完 `expandMnnsrDownsampleVariants` 后 real-esrgan 倍率集恰为 {x2,x3,x4} 且 x2 无参数维度(反向验证:标签改回 `(downsample)` 后 2/4 失败)。
-- 参数注入统一入口 `CommandParams.buildMnnsrCommand`(单图运行与基准测试共用,避免历史上 `-p/-P` 分叉):`-b <backend>`、`-d 0`(仅 decensor)、`-t <maxTileSize>`(>0)、`-l <loadOpt>`、`-T` + `-u 1`(tuneMode 1=NORMAL)/ `-T`(tuneMode 2=WIDE;`mnnBackend==7` 即 Vulkan 时整段跳过)、`-a`(autoTile)、`-A N`(仅 autoTile 且 margin≥0;-1 自适应不注入)、`-I n`(仅 1..2)、`-B 0`(仅显式硬拼;1 为 CLI 默认不注入)。**自定义参数优先**:`hasFlag` 用 `\s$flag(\s|$)` 右边界,命令里已有的 flag 一律不覆盖、不剥离。非 mnnsr:`-t` + `-g -1`(useCPU);Anime4k:`-p cpu/opencl` 跟随 useCPU。
+- 参数注入统一入口 `CommandParams.buildMnnsrCommand`(单图运行与基准测试共用,避免历史上 `-p/-P` 分叉):`-b <backend>`、`-d 0`(仅 decensor)、`-t <maxTileSize>`(>0)、`-l <loadOpt>`、`-T` + `-u 1`(tuneMode 1=NORMAL)/ `-T`(tuneMode 2=WIDE;`mnnBackend==7` 即 Vulkan 时整段跳过)、`-a`(autoTile)、`-A N`(仅 autoTile 且 margin≥0;-1 自适应不注入)、`-I n`(仅 1..2)、`-B 0`(仅显式硬拼;1 为 CLI 默认不注入)。**自定义参数优先**:`hasFlag` 左边认串首/空白、右边认空白/串尾/`=`/**紧跟取值**(`-t128`、`-b3` 也算已写;旧正则 `\s$flag(\s|$)` 只认空格分隔,粘连写法会被再追加一个同名 flag,getopt 后者胜出 → 用户设置被静默丢弃),命令里已有的 flag 一律不覆盖、不剥离。非 mnnsr:`-t` + `-g -1`(useCPU);Anime4k:`-p cpu/opencl` 跟随 useCPU。
 - `extraCommand`(自定义命令)标签与命令**成对写入**(历史上只写标签 → 命令静默失效)。
 - 隐藏程序过滤:命令与标签必须**同源过滤**并按 `rebuildCommandList()` 重建(否则下标错位)。
 - 资产:`AssetsCopyer` 对**不存在**的文件无条件拷贝(`writeFile` 只在 `file.exists()` 且 skipExistFile 时跳过),故升级能拿到新模型;369MB 资产异步释放 + `assetsReady` 门禁(未就绪不得运行)。
@@ -165,7 +165,7 @@ MNNSR:自底向上探测(回退即停, 判据设备自适应)+ 动态切块(吞�
 ### 调优档位 `-T`/`-u`(2026-09-13 真机实测,`-u 1`=NORMAL 已落地)
 - WIDE 118.1s vs NORMAL 18.8s(load 阶段单形状调优,快 6.3 倍);稳态热跑 16.4s vs 17.9s(NORMAL 慢 ~9%);输出 4096² 逐像素完全一致(max diff=0)。
 - 冷跑时调优与图片处理交错(process 遇新形状继续调优,`TUNE_PROGRESS` 与 tile 百分比/ETA 交替,ETA 锯齿)—— 对比结论只看稳态。
-- `-u` 仅 CLI;GUI 语义不变(勾选模型附加 `-T` 即 WIDE)。
+- `-u` 现有三档:`0`=WIDE(CLI 缺省)/ `1`=NORMAL / `2`=FAST;GUI 通过 `-T [-u N]` 注入(默认 FAST,见「1.14.2」)。
 
 ### 勿重试:两次探测提速方案均被真机证伪
 - 方案A「候选轮只查 `RESIZE_STATUS`、赢家才推理」:status 全过但执行期失败不可见(768 误判可用,实跑 73 次 CL 错误、输出全黑),且降档循环多次大尺寸推理更慢(234s vs 完整验证 51s)。
@@ -221,3 +221,20 @@ MNNSR:自底向上探测(回退即停, 判据设备自适应)+ 动态切块(吞�
 - 包:`RealSR-NCNN-Android-GUI-armv8a-1.14.1.apk` **257,665,422B**,sha256 `1f57ea93…`,versionCode **59** / versionName 1.14.1;已上传 GitHub 预发布 `v1.14.1`(API 返回的 asset digest 与本地 sha256 一致)。
 - 58→59 的理由:二进制确实变了(即便语义等价),不递增则已装 58 的用户拿不到;`versionName` 升到 1.14.1 以与既有 `v1.14.0` 发布页区分。
 - **未在真机安装验证**(打包时 `adb devices` 为空),库侧等价性沿用上一轮隔离目录 A/B;下次连机需补 `adb install -r` + 跑图 + GPU/CPU 输出 md5 回归。
+
+### 1.14.2(2026-11-28):FAST 默认调优档 + 首跑省 12s + 审查修复
+- 包:versionCode **60** / versionName 1.14.2;`mnnsr-ncnn` md5 **125f393ce57a1e78c384ddb184602128**(6,540,216B)。**运行时库回退**:仓库里 11-16 那份是 Hexagon 实验分支构建(libMNN.so 2,944,632B,启动会打印 `[MNN::Hexagon] Open libMNN_htpops.so, error=dlopen failed`),已换回 Oct-22 权威三件套(`libMNN.so` 2,493,696 md5 85c79f92… / `libMNN_CL.so` 2,322,312 md5 3fc6830a… / `libMNN_Vulkan.so` 785,320 md5 58137a00…),wip 版留 `*.bak-wiphex-20261128`。
+- **调优档位 `-u`**:0=WIDE(CLI 默认)/1=NORMAL/**2=FAST**(GUI 默认)。GUI 下拉显示顺序「关 / 快速(推荐) / 标准 / 深度」,存储值是 `TUNE_OFF=0, TUNE_FAST=1, TUNE_WIDE=2, TUNE_NORMAL=3`(**WIDE 故意保持 2**:旧 sp 里 1=NORMAL、2=WIDE,保序才不会让显式选深度的用户被静默换档;旧值 1 的用户现在读作 FAST)。默认档 = `DEFAULT_TUNE_MODE = TUNE_FAST`,注入 `-T -u 2`。
+- 实测(8 Gen 3 / Adreno 750,x4.mnn,`-t 256 -s 2 -P 10`,每配置 4 跑):800x600 NORMAL 42.89/27.37/27.60/27.26 vs **FAST 30.38/27.83/27.97/28.19**;1024x768 NORMAL 60.22/45.01/44.93/44.73 vs **FAST 47.96/45.79/45.83/46.23**。即首跑省 12.2~12.5s、稳态只慢 0.6~1.1s(≈2%),累计约 20 次以上才被反超;**三档输出逐字节相同**(8d226b8a72 / f7ceace236)。
+- **首跑白扔 16.6s 的根因(已修)**:`load()` 已 resizeSession 到 tilesize²(mnnsr.cpp:412 附近),但 `process()` 的 `resizeTo` 从 `curW=curH=0` 起步 → 首组形状相同也会再 resize 一次 → OpenCL 重跑算子调优。新增成员 `sessionW_/sessionH_`(mnnsr.h;load/setInputSize/resizeTo 写,refreshSession 清零),首组形状相同则跳过。冷跑 42.7s ≈ 关调优 43.2s(单次不亏),第二跑 27.3s。
+- 否决的方案(数据在 `.dl-tmp/perf/ab2.csv`、`ab3.csv`):`MNN_GPU_MEMORY_BUFFER` 慢 45%(且输出像素不同);`RECORD_OP`/`RECORD_BATCH` 在 Adreno 上零收益。诊断开关 `MNNSR_GPU_MODE` 保留(env 覆盖模式位,不需要重编译就能做真机 A/B)。
+- **CPU 缓存分家**:`gpuBackendTag()` 增加 `.cpu`。此前 CPU 与 AUTO 共用 `<model>.tile`/`.cache`/`.tuned`,CPU 探测出的 rung 表+每档 ms 会被 GPU 运行直接复用(单块 2700ms vs 680ms,数量级不同)。代价:既有 CPU 缓存失效一次(重探)。
+- 审查修复(明细 `.review/REVIEW-2026-11-28.md`,两轮子代理 26 项):`-c 5/6` 输出方向改为 `YCrCb2BGR`/`YUV2BGR`(旧代码把已是 YCrCb 的输出再 BGR→YCrCb);`Gray2YUV/Gray2YCbCr` 不再整幅丢弃模型输出(只搬 Cb/Cr,4 通道走 BGRA2BGR + 并回 alpha);`copyToHostTensor` 返回值检查(失败置 `runFailed_` 并返回空 Mat,调用方中止);blend 阈值 `w>0.5f`→`1e-6f`(`-P 48..64` 时互补斜坡总和最小 0.405,未覆盖像素会读未初始化内存);`outimage` 显式清零;`-s` 校验 1..16;`decensor()` 返回值改成 0/1/<0(**1=未检测到马赛克**,旧代码与真错误同为 -1,`main.cpp` 只能一律保存);GUI `hasFlag` 认粘连写法(`-t128` 不再被追加 `-t 256` 覆盖);`stopCommand()` 无条件复位 busy(服务解绑后按钮不再卡住);自定义模型路径 shellQuote。
+- **真机新发现(P1,GUI 选图在 ColorOS 16 上不可用,已修)**:系统 PhotoPicker 返回 `content://media/picker_get_content/0/<pkg>/media/<id>`,其 `_data` 指向 `/sdcard/.transforms/synthetic/...`(**该文件在本机不存在**),`openInputStream` 抛 `FileNotFoundException: open failed: ENOENT`;旧代码只 `printStackTrace`,用户点"选图"后毫无反应。修法 `openImageStream()`:直读 uri → 用末段 MediaStore id 重开 → DATA 路径兜底,全失败才 `cannot_read_image` 提示。
+  - **补测结论**:直读 picker uri 在本 ROM 上 **100% 失败**(合成目录 `.transforms/synthetic/picker_get_content` 根本不存在),所以"按 id 重开"是**实际生效**路径而非罕见兜底;picker 的 id 就是 MediaStore 行 id(探针图 `_id=9709` 逐字段核对)。已知残留:相册会留**已删文件**的缩略图,选中这种幽灵条目时 id 在 MediaStore 已无对应行(实测 9706/9707),三级降级全落空 → 弹 `cannot_read_image`(旧代码此场景是静默无反应)。
+- 悬案:`-c 5`(YCbCr)/`-c 6`(YUV) 端到端仍不可用 —— 用恒等模型(`x*1.0`,opset 18 → /tmp/identity.mnn 404B)验证:`-c 1` 逐像素相同,`-c 5/6` 输出与输入**不相关**(luma corr 0.087,通道均值 [19.9,132.4,19.6] 饱和),numpy 复刻 MNN 的 BGR→YCrCb 整型公式比对 6 种候选组合都不匹配 → 输入侧 pretreat 或 tensor→Mat 装配另有缺陷。GUI 从不传 `-c`,内置模型全是 RGB,不影响发行物。另:`-c 2`(BGR) 被白名单直接拒(`color space error`),帮助文本已改为"不支持 BGR=2"。
+- APK:`RealSR-NCNN-Android-GUI-armv8a-1.14.2.apk` **257,669,790B**,md5 **a077f4a267baff9af28f70a578765b8a**(设备 `base.apk` 与之逐字节一致;注释级改动不影响 dex,重建后 md5 不变)。未出 GitHub release。
+- 验证:`testDebugUnitTest` **24 例全绿**(CommandParamsTest 14 含新增 gluedFlag 与 tuneLevels 5 例);真机 GUI(v60 覆盖安装)设置页显示 MNN 后端 OPENCL(3) / **GPU 算子调优「快速(推荐)」** / 最大切块 自动择优 / 探测余量 自适应;设备上 assets 的 libMNN.so = 2,493,696(权威库)。CLI 回归:GPU `-u 2` 30.36/30.53s、`-u 1` 42.91s、旧二进制 42.74s,**三者 md5 均 8d226b8a72**;CPU(`-b 0 -t 128 -s 2`)新旧二进制均 65.3s / md5 a0c7b2ba。
+- **GUI 端到端真机跑通(v60, 8 Gen 3)**:选图(经修好的 `openImageStream`)→ 主页显示 800x600 → 运行 → `完成`;命令串 `./mnnsr-ncnn -i input.png -o output.png -m models-Real-ESRGAN/x2.mnn -s 2 -P 10 -b 3 -t 256 -l 0 -T -u 2 -a`;`probe: tile 128 (cached, margin 0, adaptive, cap 256)`、`process tiles: 48 infer ... maxTile: 128`、`Total use time: 8.968`、输出 1600x1200 RGB、`shape cost: 128 161ms -> 156ms/tile (48 tiles, new best)`。即默认档位、自动切块、自校正、颜色管线在真机 GUI 全链路一致。
+- `-b` 的取值解析同样认粘连(`-b7`):`hasFlag` 认了粘连却解析不出值,就会回落设置项把 `-T -u 2` 注进 Vulkan 命令 —— 两处必须同步(单测 `tuneGateFollowsEffectiveBackend` 覆盖)。
+- 真机坑:`com.hymt2.translate` 会反复抢前台把 adb 输入吃掉(测 GUI 时临时 `pm disable-user`,测完已 `pm enable` 恢复);应用启动会删 `input.png`,所以直接往 cache 里拷图**不会**让「运行」可用(`hasInput` 仍是 false),必须走一次真实选图。

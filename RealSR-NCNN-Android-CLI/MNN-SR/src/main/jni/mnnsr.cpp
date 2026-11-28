@@ -115,15 +115,41 @@ void MNNSR::setInfoCallback(std::function<void(const std::string&)> cb) {
 
 // GPU 后端的 cache/tuned 文件后缀: MNN 的 cache 内容与后端绑定, OpenCL/Vulkan
 // 交替写同一个 .cache 会在另一后端加载时崩溃, 因此按后端分文件。
-// CPU/AUTO/其他返回空后缀, 保持历史 ".cache"/".tuned" 文件名兼容。
+// CPU 也要区分: 否则 CPU 的探测结果(.tile rung 表 + 每档 ms)会被 GPU 运行直接复用,
+// 反之亦然 —— 两边可用形状与代价数量级都不同(GPU 单块 680ms vs CPU 2700ms), 复用等于
+// 用一个后端的形状表去猜另一个后端。改名只让既有 CPU 缓存失效一次(重探), 无副作用。
 static std::string gpuBackendTag(MNNForwardType t) {
+    if (t == MNN_FORWARD_CPU) return ".cpu";
     if (t == MNN_FORWARD_OPENCL) return ".cl";
     if (t == MNN_FORWARD_VULKAN) return ".vk";
+    if (t == MNN_FORWARD_HEXAGON) return ".hx";
     return "";
 }
 
 // 定义见下方(探测区): dlopen 直查 CL_DEVICE_* 64 位值
 static unsigned long long queryCLDeviceU64(unsigned param);
+
+// ---- OpenCL 模式位实验开关(诊断用, 不改变默认行为) ----
+// MNNSR_GPU_MODE=<bits> 整体覆盖调度模式: 内存模式(MNN_GPU_MEMORY_BUFFER/IMAGE)、
+// Qualcomm 记录模式(MNN_GPU_RECORD_OP/RECORD_BATCH)与调优档(MNN_GPU_TUNING_*)的任意组合。
+// 目的: 不同 SoC/驱动上最优组合不同(Adreno 的记录模式、image/buffer 各有胜负),
+// 有了这个开关就能在同一份二进制上做真机 A/B, 不必为每种组合重新编译。
+static int gpuModeOverride() {
+    static int cached = -2;
+    if (cached == -2) {
+        const char* e = getenv("MNNSR_GPU_MODE");
+        cached = (e && *e) ? static_cast<int>(strtol(e, nullptr, 0)) : -1;
+    }
+    return cached;
+}
+
+// 去掉调优档位、只留 MNN_GPU_TUNING_NONE: 探测 session 不调优(见 load 内注释),
+// 但内存/记录模式必须与正式 session 一致, 否则探测结论与生产路径不是同一个后端配置。
+static int withTuningNone(int mode) {
+    const int kTuneMask = MNN_GPU_TUNING_NONE | MNN_GPU_TUNING_HEAVY | MNN_GPU_TUNING_WIDE |
+                          MNN_GPU_TUNING_NORMAL | MNN_GPU_TUNING_FAST;
+    return (mode & ~kTuneMask) | MNN_GPU_TUNING_NONE;
+}
 
 #if _WIN32
 #include <codecvt>
@@ -212,12 +238,27 @@ int MNNSR::load(const std::string &modelpath, bool cachemodel,const bool nchw)
         // 选最优 LWS, 大模型首跑极慢且 GPU 满载(用户体验为卡死), 仅 tuneMode=1 时用。
         // MNN_GPU_MEMORY_IMAGE | MNN_GPU_TUNING_NONE —— 跳过调优, 首跑只编译 kernel,
         // 各设备首次运行快速可用(默认)。推理性能略低于调优后, 但可接受。
-        // tuneLevel(CLI -u): 0=WIDE(默认, 与 GUI 一致), 1=NORMAL(有界搜索, 调优时间大减,
-        // 性能待对比)。NORMAL 仅 OpenCL 有效。
-        int tuningLevel = (tuneLevel == 1) ? MNN_GPU_TUNING_NORMAL : MNN_GPU_TUNING_WIDE;
-        config.numThread = tuneMode
-                ? (MNN_GPU_MEMORY_IMAGE | tuningLevel)
-                : (MNN_GPU_MEMORY_IMAGE | MNN_GPU_TUNING_NONE);
+        // tuneLevel(CLI -u): 0=WIDE(默认), 1=NORMAL(有界搜索), 2=FAST(只调热算子)。
+        // 真机(8 Gen 3 / Adreno 750, 800x600 + x4 模型 + tile 256)实测首跑调优耗时:
+        // WIDE 未单独测(历史记录 >100s)、NORMAL 16.7s、FAST 3.2s;稳态每块推理
+        // NORMAL 27.0s、FAST 27.9s(3% 差), 故 GUI 默认用 FAST(见 CommandParams)。
+        int tuningLevel = (tuneLevel == 1) ? MNN_GPU_TUNING_NORMAL
+                        : (tuneLevel == 2) ? MNN_GPU_TUNING_FAST
+                                           : MNN_GPU_TUNING_WIDE;
+        int gpuMode = gpuModeOverride();
+        if (gpuMode < 0) {
+            gpuMode = tuneMode
+                    ? (MNN_GPU_MEMORY_IMAGE | tuningLevel)
+                    : (MNN_GPU_MEMORY_IMAGE | MNN_GPU_TUNING_NONE);
+        } else {
+            fprintf(stderr, "gpu mode override: 0x%x (memory=%s, tuning=%s)\n", gpuMode,
+                    (gpuMode & MNN_GPU_MEMORY_BUFFER) ? "buffer" : "image",
+                    (gpuMode & MNN_GPU_TUNING_NONE) ? "none"
+                        : (gpuMode & MNN_GPU_TUNING_FAST) ? "fast"
+                        : (gpuMode & MNN_GPU_TUNING_NORMAL) ? "normal"
+                        : (gpuMode & MNN_GPU_TUNING_HEAVY) ? "heavy" : "wide");
+        }
+        config.numThread = gpuMode;
     }
 
     fprintf(stderr, "set backend: %s, color type: %s, cpu: %d\n", get_backend_name(config.type).c_str(),
@@ -308,7 +349,7 @@ int MNNSR::load(const std::string &modelpath, bool cachemodel,const bool nchw)
         } else {
             MNN::ScheduleConfig probeCfg = config;
             if (backend_type != MNN_FORWARD_CPU)
-                probeCfg.numThread = (MNN_GPU_MEMORY_IMAGE | MNN_GPU_TUNING_NONE);
+                probeCfg.numThread = withTuningNone(config.numThread);
             const auto pstart = std::chrono::high_resolution_clock::now();
             // 余量(-A)在 probeMaxTileSize 内部扣除(含空洞跳过), 返回即生效值
             int probed = probeMaxTileSize(probeCfg, capLimit, nchw);
@@ -371,6 +412,8 @@ int MNNSR::load(const std::string &modelpath, bool cachemodel,const bool nchw)
     interpreter->resizeTensor(interpreter_input, 1, model_channel, tilesize, tilesize);
     interpreter->resizeSession(session);
     interpreter_output = interpreter->getSessionOutput(session, nullptr);
+    sessionW_ = (int)tilesize;   // 记录真实形状: process() 首组形状相同则跳过重复 resize
+    sessionH_ = (int)tilesize;
 
     if (nchw) {
         input_tensor = new MNN::Tensor(interpreter_input, MNN::Tensor::CAFFE);
@@ -1472,6 +1515,8 @@ int MNNSR::setInputSize(int n) {
         input_buffer = input_tensor->host<float>();
         output_buffer = output_tensor->host<float>();
         tilesize = static_cast<uint>(n);
+        sessionW_ = n;
+        sessionH_ = n;
         fprintf(stderr, "setInputSize: session input resized to %d x %d\n", n, n);
         return 0;
     } catch (const std::exception &e) {
@@ -1481,7 +1526,14 @@ int MNNSR::setInputSize(int n) {
 }
 
 cv::Mat MNNSR::TensorToCvMat(void) {
-    interpreter_output->copyToHostTensor(output_tensor);
+    // 读回失败必须硬失败: 失败时 output_tensor 的 host 缓冲仍是**上一块**的内容(非零),
+    // 下面的"全零块"检查看不出来, 会静默拼出一块重复的"鬼影"。CL 错误在本项目已知不传播
+    // (MNN_CHECK_CL_SUCCESS 只打印), 故这里显式检查返回值并返回空 Mat, 由调用方中止。
+    if (!interpreter_output->copyToHostTensor(output_tensor)) {
+        fprintf(stderr, "[err] copyToHostTensor failed (device->host readback)\n");
+        runFailed_ = true;
+        return cv::Mat();
+    }
     int C = output_tensor->channel();
     int H = output_tensor->height();
     int W = output_tensor->width();
@@ -1512,11 +1564,14 @@ cv::Mat MNNSR::TensorToCvMat(void) {
             cv::merge(channels, rgb);
             rgb.convertTo(rgb, CV_8UC3, 255.0);
 
-            // 转换为目标颜色空间
+            // 转换为目标颜色空间: 网络输入就是 YCrCb/YUV(见 createPretreat), 故输出
+            // 三个平面已经是 Y/Cb/Cr, 这里必须**反向**转回 BGR。旧代码再做一次
+            // BGR->YCrCb, 等于把 YCrCb 当 BGR 解释, 亮度里混进色度(灰阶渐变会出彩色),
+            // 且退出码 0、无任何告警。
             if (color == YCbCr) {
-                cv::cvtColor(rgb, result, cv::COLOR_BGR2YCrCb);
+                cv::cvtColor(rgb, result, cv::COLOR_YCrCb2BGR);
             } else if (color == YUV) {
-                cv::cvtColor(rgb, result, cv::COLOR_BGR2YUV);
+                cv::cvtColor(rgb, result, cv::COLOR_YUV2BGR);
             }
             return result;
         }
@@ -1922,7 +1977,9 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
     // 形状切换: 仅形状变化时 resizeTensor/resizeSession(GPU 后端 resize 开销大);
     // host input/output tensor 同步重建(与 setInputSize 相同流程, 支持非正方形)。
     // 重建前必须排空预取(在途任务引用旧 host tensor)。
-    int curW = 0, curH = 0;
+    // 从会话真实形状起步(而非 0): load() 已按 tilesize² 分配并调优过, 首组形状与之相同
+    // 时跳过 resize —— OpenCL 的 resizeSession 会重跑调优, 同形状重复一次白花 ~16.6s。
+    int curW = sessionW_, curH = sessionH_;
 #ifdef MNN_LOAD_PROFILE
     double prof_resize = 0;
     // 真实 GPU 执行时间: runSession 只提交(异步), 完成等待发生在读回输出张量时。
@@ -1964,6 +2021,8 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
         }
         curW = w;
         curH = h;
+        sessionW_ = w;
+        sessionH_ = h;
 #ifdef MNN_LOAD_PROFILE
         prof_resize += duration_cast<duration<double>>(high_resolution_clock::now() - tp_resize).count();
 #endif
@@ -1998,6 +2057,8 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
         }
         curW = 0;
         curH = 0;   // 强制下一次 resizeTo 真正 resize(新 session 无形状)
+        sessionW_ = 0;
+        sessionH_ = 0;
         sessInf = 0;
         return true;
     };
@@ -2137,6 +2198,11 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
             tp_stage = high_resolution_clock::now();
 #endif
             cv::Mat outputTile = TensorToCvMat();
+            if (outputTile.empty()) {   // 读回失败(TensorToCvMat 已打印原因并置 runFailed_)
+                cancelFlag_ = true;
+                pfCv.notify_all();
+                return -1;
+            }
             {
                 // 按形状累计"块数 + 墙钟": 缓存自校正的输入(见 process 末尾的刷新)
                 const double dt = duration_cast<duration<double>>(
@@ -2405,7 +2471,10 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
             for (int xx = 0; xx < outWidth; xx++)
             {
                 float w = weightMap.at<float>(yy, xx);
-                if (w > 0.5f)
+                // 阈值只用于"有没有覆盖"这一判断: 旧值 0.5 假定互补斜坡总和恒 >0.5,
+                // 该不变量在 -P 48..64(CLI 允许, GUI 不产生)时会破(实测最小 0.405),
+                // 未覆盖像素会保留 outimage 的未初始化堆内容(彩色噪块)。
+                if (w > 1e-6f)
                 {
                     cv::Vec3f a = accum.at<cv::Vec3f>(yy, xx);
                     cv::Vec3b& o = outimage.at<cv::Vec3b>(yy, xx);
@@ -2421,25 +2490,39 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
     }
 
 
-    if (color == Gray2YUV) {
-        // 把inimage转为YCbCr格式，放大scale倍，把通道2通道3复制给outimage的通道2通道3
-        cv::Mat yuv;
-        cv::cvtColor(inimage, yuv, cv::COLOR_BGR2YUV);
-        cv::Mat yuv2;
-        yuv2.create(inimage.rows * scale, inimage.cols * scale, CV_8UC3);
-        cv::resize(yuv, yuv2, cv::Size(inimage.cols * scale, inimage.rows * scale), 0, 0,
-            cv::INTER_CUBIC);
-        cv::cvtColor(yuv2, outimage, cv::COLOR_YUV2BGR);
-    }
-    else if (color == Gray2YCbCr) {
-        // 把inimage转为YCbCr格式，放大scale倍，把通道2通道3复制给outimage的通道2通道3
-        cv::Mat ycc;
-        cv::cvtColor(inimage, ycc, cv::COLOR_BGR2YCrCb);
-        cv::Mat ycc2;
-        ycc2.create(inimage.rows * scale, inimage.cols * scale, CV_8UC3);
-        cv::resize(ycc, ycc2, cv::Size(inimage.cols * scale, inimage.rows * scale), 0, 0,
-            cv::INTER_CUBIC);
-        cv::cvtColor(ycc2, outimage, cv::COLOR_YCrCb2BGR);
+    if (color == Gray2YUV || color == Gray2YCbCr) {
+        // 灰度模型只超分亮度: 保留 outimage 里的模型亮度, 只用**输入图放大**的色度替换
+        // 通道 2/3。旧实现把整幅 outimage 换成"输入图三次放大"(模型输出被整体丢弃),
+        // 等于白跑一次超分, 且退出码 0、进度正常, 只有和三次放大基线逐像素比对才看得出。
+        const int conv = (color == Gray2YUV) ? cv::COLOR_BGR2YUV : cv::COLOR_BGR2YCrCb;
+        const int convBack = (color == Gray2YUV) ? cv::COLOR_YUV2BGR : cv::COLOR_YCrCb2BGR;
+        // 4 通道(outimage 与输入同带 alpha)时只处理 BGR 三通道再并回 alpha,
+        // 否则 cvtColor(BGRA2YCrCb) 直接抛异常。
+        cv::Mat bgrPart = outimage, alphaPart;
+        if (outimage.channels() == 4) {
+            cv::cvtColor(outimage, bgrPart, cv::COLOR_BGRA2BGR);
+            cv::extractChannel(outimage, alphaPart, 3);
+        }
+        cv::Mat chromaIn, chromaUp, outYcc;
+        cv::Mat in3 = inimage;
+        if (inimage.channels() == 4) cv::cvtColor(inimage, in3, cv::COLOR_BGRA2BGR);
+        cv::cvtColor(in3, chromaIn, conv);
+        cv::resize(chromaIn, chromaUp, cv::Size(in3.cols * scale, in3.rows * scale),
+            0, 0, cv::INTER_CUBIC);
+        cv::cvtColor(bgrPart, outYcc, conv);
+        // 只搬 Cb/Cr: chromaUp 的 1,2 → outYcc 的 1,2(0 号平面 = 模型亮度, 保持不动)
+        int fromTo[] = {1, 1, 2, 2};
+        cv::Mat src[] = {chromaUp};
+        cv::Mat dst[] = {outYcc};
+        cv::mixChannels(src, 1, dst, 1, fromTo, 2);
+        cv::cvtColor(outYcc, bgrPart, convBack);
+        if (!alphaPart.empty()) {
+            cv::Mat merged;
+            cv::merge(std::vector<cv::Mat>{bgrPart, alphaPart}, merged);
+            outimage = merged;
+        } else {
+            outimage = bgrPart;
+        }
     }
 
 
@@ -2763,7 +2846,10 @@ int MNNSR::decensor(const cv::Mat &inimage, cv::Mat &outimage, const bool det_bo
         if (cv::countNonZero(card_mask) == 0) {
             fprintf(stderr, "decensor: No mosaic regions detected. Copying input to output.\n");
             inimage.copyTo(outimage);
-            return -1; // Indicate no mosaic found
+            // 1 = 「未检测到马赛克」且 outimage 已是输入副本 —— 这是**正常结果**, 必须与
+            // 真错误区分: 旧代码这里也返回 -1(与空图/不支持通道同值), 调用方无法判断
+            // 该保存还是该丢弃, 只能一律保存。
+            return 1;
         }
         // If mask has non-zero but resolutions don't, something unexpected happened.
         // Proceed anyway, maybe a very large pattern matched the whole image?
