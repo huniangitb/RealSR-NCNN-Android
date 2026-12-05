@@ -6,9 +6,8 @@ public class ProgressLogHelper {
             java.util.regex.Pattern.compile("PROGRESS[:：]?\\s*(\\d+)\\s*/\\s*(\\d+)(?:\\|(\\d+)x(\\d+))?");
 
     /**
-     * MNN 算子调优进度: "TUNE_PROGRESS: sessions=12 total=-1 cand=64 elapsed=34.2s"。
-     * total 恒 -1 表示"MNN 不提供总数"(它只上报已完成的调优 session 数), 此时只能显示已做多少个,
-     * 不能换算百分比 —— 早先按 done/total 显示的那套数字是假的(第二个形状起恒 100%)。
+     * MNN GPU 调优进度: sessions 是已完成的 session 数, cand 是运行时累计实测的候选数。
+     * total 为 -1 时不显示百分比, 因为 MNN 无法提前知道 session 总数。
      */
     private static final java.util.regex.Pattern TUNE_PATTERN =
             java.util.regex.Pattern.compile(
@@ -54,17 +53,18 @@ public class ProgressLogHelper {
             if (!m.find()) return line;
             int sessions = Integer.parseInt(m.group(1));
             int total = Integer.parseInt(m.group(2));
+            int candidates = Integer.parseInt(m.group(3));
             long seconds = Math.round(Double.parseDouble(m.group(4)));
             if (context != null) {
                 if (total > 0 && sessions <= total) {
                     return context.getString(R.string.tune_progress_ratio, sessions, total,
-                            sessions * 100 / total);
+                            sessions * 100 / total, candidates, seconds);
                 }
-                return context.getString(R.string.tune_progress_count, sessions, seconds);
+                return context.getString(R.string.tune_progress_count, sessions, candidates, seconds);
             }
             return total > 0 && sessions <= total
-                    ? sessions + "/" + total
-                    : sessions + " ops";
+                    ? sessions + "/" + total + " · " + candidates + " candidates"
+                    : sessions + " sessions · " + candidates + " candidates";
         }
         if (line.startsWith("PROGRESS:")) {
             java.util.regex.Matcher m = PROGRESS_PATTERN.matcher(line);
@@ -109,7 +109,7 @@ public class ProgressLogHelper {
 
     public synchronized String getProgressText(android.content.Context context) {
         if (lastProgressLine.isEmpty()) return "";
-        // MNN 调优进度: 只有"已调优 N 个算子 · Xs", 没有可信的百分比
+        // MNN 调优进度会带候选计数; 总 session 数未知时不显示百分比。
         if (lastProgressLine.startsWith("TUNE_PROGRESS:")) {
             return getProgressTextFor(context, lastProgressLine);
         }
@@ -137,12 +137,17 @@ public class ProgressLogHelper {
     }
 
     public synchronized String getCompletionSummary(boolean success, String modelName, boolean isNcnnCommand) {
+        return getCompletionSummary(success, modelName, isNcnnCommand, getElapsedTimeSeconds());
+    }
+
+    public synchronized String getCompletionSummary(
+            boolean success, String modelName, boolean isNcnnCommand, float elapsedSeconds) {
         StringBuilder summary = new StringBuilder();
 
         if (!success) {
-            summary.append("\nfail, use ").append(getElapsedTimeSeconds()).append(" second");
+            summary.append("\nfail, use ").append(elapsedSeconds).append(" second");
         } else {
-            summary.append("\nfinish, use ").append(getElapsedTimeSeconds()).append(" second");
+            summary.append("\nfinish, use ").append(elapsedSeconds).append(" second");
         }
 
         if (isNcnnCommand && modelName != null && !modelName.isEmpty()) {

@@ -126,7 +126,18 @@ MNNSR::~MNNSR() {
 }
 
 void MNNSR::setProgressCallback(std::function<bool(int, int, int, int)> cb) {
+    std::lock_guard<std::mutex> lock(tuneProgressMutex_);
     progressCallback_ = std::move(cb);
+}
+
+bool MNNSR::invokeProgressCallback(int done, int total, int tileWidth, int tileHeight) {
+    std::function<bool(int, int, int, int)> callback;
+    {
+        std::lock_guard<std::mutex> lock(tuneProgressMutex_);
+        callback = progressCallback_;
+    }
+    // A progress callback can call back into MNNSR; never invoke it while holding our state lock.
+    return !callback || callback(done, total, tileWidth, tileHeight);
 }
 
 void MNNSR::setInfoCallback(std::function<void(const std::string&)> cb) {
@@ -335,23 +346,35 @@ int MNNSR::load(const std::string &modelpath, bool cachemodel,const bool nchw)
     // 调优前无法得知, 故 total 恒 -1, 宿主不得据此画 100% 进度条(GUI 只显示"已调优 N 个
     // 算子 · 耗时", 见 ProgressLogHelper)。
     // 调优状态在每次 load 重置(同一实例换模型时不残留; 粘性标志尤其必须清)
-    tuningReported_ = false;
-    tuneSessions_ = 0;
-    tuneCandidates_ = 0;
-    tuneElapsedMs_ = 0;
+    {
+        std::lock_guard<std::mutex> lock(tuneProgressMutex_);
+        tuningReported_ = false;
+        tuneSessions_ = 0;
+        tuneCandidates_ = 0;
+        tuneElapsedMs_ = 0;
+    }
     MNN::setGpuTuneProgressCallback([this](const MNN::GpuTuneProgress& info) {
-        if (!tuningReported_) {
+        MNN::GpuTuneProgress reported = info;
+        bool firstReport;
+        {
+            std::lock_guard<std::mutex> lock(tuneProgressMutex_);
+            firstReport = !tuningReported_;
             tuningReported_ = true;
+            // Concurrent reporters may enter this callback out of order after taking their
+            // runtime snapshots. Keep the host-visible cumulative progress monotonic.
+            tuneSessions_ = std::max(tuneSessions_, info.sessions);
+            tuneCandidates_ = std::max(tuneCandidates_, info.candidates);
+            tuneElapsedMs_ = std::max(tuneElapsedMs_, info.elapsedMs);
+            reported.sessions = tuneSessions_;
+            reported.candidates = tuneCandidates_;
+            reported.elapsedMs = tuneElapsedMs_;
+        }
+        if (firstReport) {
             fprintf(stderr, "TUNING|模型算子调优中(首次运行较慢, 进度见下)...\n");
         }
-        tuneSessions_ = info.sessions;
-        tuneCandidates_ = info.candidates;
-        tuneElapsedMs_ = info.elapsedMs;
-        fprintf(stderr, "TUNE_PROGRESS: sessions=%d total=%d cand=%d elapsed=%.1fs\n", info.sessions,
-                info.sessionsTotal, info.candidates, info.elapsedMs / 1000.0);
-        if (progressCallback_) {
-            progressCallback_(info.sessions, info.sessionsTotal > 0 ? info.sessionsTotal : 0, 0, 0);
-        }
+        fprintf(stderr, "TUNE_PROGRESS: sessions=%d total=%d cand=%d elapsed=%.1fs\n", reported.sessions,
+                reported.sessionsTotal, reported.candidates, reported.elapsedMs / 1000.0);
+        invokeProgressCallback(reported.sessions, reported.sessionsTotal > 0 ? reported.sessionsTotal : 0, 0, 0);
     });
 
     // 可能对某些硬件取得正确推理结果有帮助
@@ -2498,7 +2521,7 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
                 end - time_print_progress).count();
             // 进度回调（JNI 桥接使用）：每个 tile 完成后上报 (已完成含跳过, 总数, 当前tile有效宽, 当前tile有效高)；
             // 返回 false 表示请求取消，提前退出整个处理
-            if (progressCallback_ && !progressCallback_(static_cast<int>(doneCnt), static_cast<int>(bestRects.size()), tj.w, tj.h))
+            if (!invokeProgressCallback(static_cast<int>(doneCnt), static_cast<int>(bestRects.size()), tj.w, tj.h))
             {
                 fprintf(stderr, "progress callback cancel requested\n");
                 // 取消同样按失败处理: 部分像素尚未写入(含 blend 权重不完整), 不能当成功落盘
@@ -2657,10 +2680,15 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
         // 是否已调优; .tuned 标记文件显式区分两种状态(未调优运行/缓存命中二次运行不写)。
         // 门控只能做到"本次运行未检测到失败"。
         // 无法判定"调优是否跑满": MNN 侧只上报已完成 session 数(sessions, 单调累加, 跨 resize
-        // 轮次不重置)与当前 session 的候选数, 不报 session 总数 —— 想先验得知总数只能先跑一遍
+        // 轮次不重置)与运行时累计实测候选数, 不报 session 总数 —— 想先验得知总数只能先跑一遍
         // 不调优的 resize 去数键, 代价与回归风险都不值得(见 1.14.3 之后的调优进度重构)。
         // 故 .tuned 标记只表示"本次运行确实发生过调优且未失败", 不代表调优覆盖了全部形状。
-        if (tuningReported_ && !modelpath_.empty()) {
+        bool tuningReported;
+        {
+            std::lock_guard<std::mutex> lock(tuneProgressMutex_);
+            tuningReported = tuningReported_;
+        }
+        if (tuningReported && !modelpath_.empty()) {
             // .tuned 标记与 cache 同样按后端分文件: 调优结果绑定后端,
             // OpenCL 调优完成不代表 Vulkan 可复用(GUI 按当前后端设置查对应标记)。
             std::string tunedPath = modelpath_ + ".tuned" + gpuBackendTag(backend_type);

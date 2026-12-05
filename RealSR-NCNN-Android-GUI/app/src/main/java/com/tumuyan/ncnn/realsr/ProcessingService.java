@@ -10,6 +10,7 @@ import android.content.Intent;
 import android.os.Binder;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.SystemClock;
 import android.util.Log;
 
 import androidx.core.app.NotificationCompat;
@@ -27,8 +28,10 @@ public class ProcessingService extends Service {
     private int notifySetting = 2; // 0: Silent, 1: Result Only, 2: Detailed
     private static final long NOTIFICATION_UPDATE_INTERVAL_MS = 500;
     private long lastNotificationUpdateTime = 0;
-    /** 最后一条进度行(用于 Activity 重建后恢复标题栏文案; 完整日志在 ImageProcessor 里, 不在此处) */
+    /** 最后一条进度行, 供 Activity 重建后恢复标题栏文案。 */
     private volatile String lastProgressLine = "";
+    private volatile String lastTaskCommand = "";
+    private volatile long currentTaskId;
 
     /**
      * 通知栏"停止"按钮被点后的界面回调。
@@ -39,8 +42,55 @@ public class ProcessingService extends Service {
      */
     private volatile Runnable stopListener;
 
+    /** 当前绑定 Activity 的任务完成通知; 配置变更后由新 Activity 重新注册。 */
+    public interface TaskFinishedListener {
+        void onTaskFinished(long taskId, String result, String error, boolean success, long elapsedMs);
+    }
+    public interface TaskProgressListener {
+        void onTaskProgress(long taskId, String line);
+    }
+    private volatile TaskFinishedListener taskFinishedListener;
+    private volatile TaskProgressListener taskProgressListener;
+    private volatile boolean taskFinished = true;
+    private volatile boolean lastTaskSuccess;
+    private volatile boolean lastTaskResultConsumed;
+    private volatile String lastTaskResult = "";
+    private volatile String lastTaskError = "";
+    private volatile long taskStartElapsedRealtime;
+    private volatile long lastTaskElapsedMs;
+
     public void setStopListener(Runnable listener) {
         this.stopListener = listener;
+    }
+
+    public void setTaskFinishedListener(TaskFinishedListener listener) {
+        this.taskFinishedListener = listener;
+        if (listener != null) deliverFinishedTask(listener);
+    }
+
+    public void setTaskProgressListener(TaskProgressListener listener) {
+        this.taskProgressListener = listener;
+    }
+
+    /** Replays a retained terminal result to the currently bound Activity, if one exists. */
+    public void replayFinishedTask() {
+        TaskFinishedListener listener = taskFinishedListener;
+        if (listener != null) deliverFinishedTask(listener);
+    }
+
+    private void deliverFinishedTask(TaskFinishedListener listener) {
+        long taskId = currentTaskId;
+        if (taskId == 0 || !taskFinished) return;
+        listener.onTaskFinished(taskId, lastTaskResult, lastTaskError, lastTaskSuccess, lastTaskElapsedMs);
+    }
+
+    /** Only one Activity instance may claim the side effects for a finished task. */
+    public synchronized boolean consumeTaskResult(long taskId) {
+        if (taskId == 0 || taskId != currentTaskId || !taskFinished || lastTaskResultConsumed) {
+            return false;
+        }
+        lastTaskResultConsumed = true;
+        return true;
     }
 
     /** 任务是否仍在跑。界面重建后靠它恢复 busy/停止按钮(服务比 Activity 活得久)。 */
@@ -52,6 +102,14 @@ public class ProcessingService extends Service {
     public String getLastProgressText() {
         String line = lastProgressLine;
         return line.isEmpty() ? "" : ProgressLogHelper.getProgressTextFor(this, line);
+    }
+
+    public String getLastTaskCommand() {
+        return lastTaskCommand;
+    }
+
+    public long getCurrentTaskId() {
+        return currentTaskId;
     }
 
     public class LocalBinder extends Binder {
@@ -72,9 +130,7 @@ public class ProcessingService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP_TASK.equals(intent.getAction())) {
             Log.i(TAG, "Received stop action");
-            if (imageProcessor != null) {
-                imageProcessor.cancelCurrentTask();
-            }
+            cancelTask();
             stopForeground(true);
             stopSelf();
             // onStartCommand 就在主线程, 可直接回到 Activity 复位 busy/进度文案
@@ -118,20 +174,35 @@ public class ProcessingService extends Service {
         }
     }
 
-    public void startTask(String command, String workingDir, int notifySetting,
+    public synchronized long startTask(String command, String workingDir, int notifySetting,
             ImageProcessor.ProcessCallback callback) {
+        final long taskId = currentTaskId + 1;
+        currentTaskId = taskId;
         this.notifySetting = notifySetting;
         this.lastNotificationUpdateTime = 0;
+        this.taskFinished = false;
+        this.lastTaskResultConsumed = false;
+        this.lastTaskResult = "";
+        this.lastTaskError = "";
+        this.taskStartElapsedRealtime = SystemClock.elapsedRealtime();
+        this.lastTaskElapsedMs = 0;
+        this.lastTaskCommand = command == null ? "" : command;
         // Initial notification
         lastProgressLine = "";
         startForeground(NOTIFICATION_ID,
                 createNotification(getString(R.string.notification_processing), true));
 
+        StringBuilder taskOutput = new StringBuilder();
         imageProcessor.executeCommand(command, workingDir, new ImageProcessor.ProcessCallback() {
             @Override
             public void onProgress(String line) {
+                synchronized (taskOutput) {
+                    taskOutput.append(line).append('\n');
+                }
                 if (ProgressLogHelper.isProgressLine(line)) lastProgressLine = line;
                 updateNotification(line);
+                TaskProgressListener listener = taskProgressListener;
+                if (listener != null) listener.onTaskProgress(taskId, line);
                 if (callback != null) {
                     callback.onProgress(line);
                 }
@@ -139,6 +210,11 @@ public class ProcessingService extends Service {
 
             @Override
             public void onCompleted(String result, boolean success) {
+                String capturedOutput;
+                synchronized (taskOutput) {
+                    capturedOutput = taskOutput.toString();
+                }
+                finishTask(taskId, result == null || result.isEmpty() ? capturedOutput : result, "", success);
                 forceUpdateNotification(success ?
                         getString(R.string.done) :
                         getString(R.string.notification_fail));
@@ -152,6 +228,11 @@ public class ProcessingService extends Service {
 
             @Override
             public void onError(String error) {
+                String capturedOutput;
+                synchronized (taskOutput) {
+                    capturedOutput = taskOutput.toString();
+                }
+                finishTask(taskId, capturedOutput, error, false);
                 forceUpdateNotification(getString(R.string.notification_fail));
                 boolean removeNotification = (notifySetting == 0 || notifySetting == 3);
                 stopForeground(removeNotification);
@@ -161,12 +242,34 @@ public class ProcessingService extends Service {
                 }
             }
         });
+        return taskId;
+    }
+
+    private void finishTask(long taskId, String result, String error, boolean success) {
+        TaskFinishedListener listener;
+        synchronized (this) {
+            // ImageProcessor reports onError and then onCompleted from finally for process failures.
+            // Keep the first terminal event so one failed command cannot be handled twice.
+            if (taskId != currentTaskId || taskFinished) return;
+            lastTaskResult = result == null ? "" : result;
+            lastTaskError = error == null ? "" : error;
+            lastTaskSuccess = success;
+            lastTaskResultConsumed = false;
+            lastTaskElapsedMs = Math.max(0, SystemClock.elapsedRealtime() - taskStartElapsedRealtime);
+            taskFinished = true;
+            listener = taskFinishedListener;
+        }
+        if (listener != null) {
+            listener.onTaskFinished(taskId, lastTaskResult, lastTaskError, success, lastTaskElapsedMs);
+        }
     }
 
     public void cancelTask() {
         if (imageProcessor != null) {
             imageProcessor.cancelCurrentTask();
         }
+        long taskId = currentTaskId;
+        if (taskId != 0 && !taskFinished) finishTask(taskId, "", "Task cancelled", false);
     }
 
     private void updateNotification(String text) {

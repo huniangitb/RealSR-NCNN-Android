@@ -1002,7 +1002,11 @@ int main(int argc, char **argv)
     }
     if (!output_format.empty() && !is_supported_encode_format(output_format))
     {
+#if _WIN32
+        fwprintf(stderr, L"[err] invalid -f format: %ls\n", output_format.c_str());
+#else
         fprintf(stderr, "[err] invalid -f format: %s\n", output_format.c_str());
+#endif
         return -1;
     }
 
@@ -1043,7 +1047,8 @@ int main(int argc, char **argv)
                 prog_name = prog_name.substr(0, prog_name.size() - ncnn_suffix.size());
         }
 
-        int ret = collect_input_output_files(inputpath, outputpath, effective_format, name_pattern, prog_name, input_files, output_files);
+        int ret = collect_input_output_files(inputpath, outputpath, effective_format, name_pattern,
+                                             prog_name, input_files, output_files, false);
         if (ret != 0)
             return -1;
 
@@ -1062,11 +1067,21 @@ int main(int argc, char **argv)
                 {
                     path_t old_path = output_files[i];
                     output_files[i] = output_files[i].substr(0, dot + 1) + output_format;
+#if _WIN32
+                    fwprintf(stderr, L"output format forced by -f: %ls -> %ls\n",
+                             old_path.c_str(), output_files[i].c_str());
+#else
                     fprintf(stderr, "output format forced by -f: %s -> %s\n",
                             old_path.c_str(), output_files[i].c_str());
+#endif
                 }
             }
         }
+
+        // 显式 -f 可能刚刚把输出扩展名改成输入文件本身(例如
+        // -i image.png -o image.jpg -f png), 因此必须在最终路径改写后做别名检查。
+        if (validate_no_input_overwrite(input_files, output_files) != 0)
+            return -1;
 
         ret = filter_files_by_size_threshold(input_files, output_files, skip_size, verbose);
         if (ret != 0)

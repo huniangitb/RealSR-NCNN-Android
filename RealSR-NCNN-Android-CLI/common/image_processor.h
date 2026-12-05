@@ -12,7 +12,7 @@
 // C++17 起用 std::filesystem;更早的标准(含未显式指定 CMAKE_CXX_STANDARD 的旧工具链)
 // 退回 POSIX mkdir 递归, 保证本头文件被 C++11/14 编译单元包含时也不会编译失败。
 #if defined(_WIN32)
-#include <sys/stat.h>   // _wstat64(same_file_path 的 inode 比较)
+#include <sys/stat.h>
 #endif
 #if !defined(_WIN32)
 #include <cerrno>
@@ -281,21 +281,77 @@ static int create_directory_recursive(const path_t& dirpath)
 }
 #endif
 
-// 输入与输出指向同一文件(同一 inode)时不可继续: 单文件模式会先读后写同一路径,
-// 目录模式在 -o 与 -i 相同时输出名恰好等于输入名 —— 旧实现没有任何检查, 用户看到的
-// 是"原图被静默改写"(不可恢复)。用 inode 比较而不是字符串比较: 相对/绝对路径、
-// "a/../a"、符号链接都能归到一起; 任一路径不存在时返回 false(输出不存在就不可能是同一文件)。
-static bool same_file_path(const path_t& a, const path_t& b)
+// 返回已存在文件的稳定身份。批量模式要把每个输出与所有输入比较；先为输入建集合，
+// 避免逐对打开文件造成 O(N²) 次文件系统访问。Windows 文件系统不提供文件索引时，
+// 调用方会拒绝继续，避免用路径字符串漏掉硬链接或重解析点别名。
+static bool get_file_identity_key(const path_t& path, path_t& key)
 {
 #if _WIN32
-    struct _stat64 sa, sb;
-    if (_wstat64(a.c_str(), &sa) != 0 || _wstat64(b.c_str(), &sb) != 0) return false;
-    return sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+    HANDLE file = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION info{};
+    const BOOL ok = GetFileInformationByHandle(file, &info);
+    CloseHandle(file);
+    if (!ok) return false;
+
+    if (info.nFileIndexHigh == 0 && info.nFileIndexLow == 0) return false;
+    key = PATHSTR("I:") + std::to_wstring(info.dwVolumeSerialNumber) + PATHSTR(":") +
+          std::to_wstring(info.nFileIndexHigh) + PATHSTR(":") +
+          std::to_wstring(info.nFileIndexLow);
+    return true;
 #else
-    struct stat sa, sb;
-    if (stat(a.c_str(), &sa) != 0 || stat(b.c_str(), &sb) != 0) return false;
-    return sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+    struct stat info;
+    if (stat(path.c_str(), &info) != 0) return false;
+    key = PATHSTR("I:") + std::to_string(static_cast<unsigned long long>(info.st_dev)) + PATHSTR(":") +
+          std::to_string(static_cast<unsigned long long>(info.st_ino));
+    return true;
 #endif
+}
+
+static int validate_no_input_overwrite(const std::vector<path_t>& input_files,
+                                       const std::vector<path_t>& output_files)
+{
+    std::set<path_t> input_identities;
+    for (size_t i = 0; i < input_files.size(); i++)
+    {
+        path_t identity;
+        if (!get_file_identity_key(input_files[i], identity))
+        {
+#if _WIN32
+            fwprintf(stderr, L"[err] unable to verify input file identity: %ls\n", input_files[i].c_str());
+#else
+            fprintf(stderr, "[err] unable to verify input file identity: %s\n", input_files[i].c_str());
+#endif
+            return -1;
+        }
+        input_identities.insert(identity);
+    }
+
+    for (size_t i = 0; i < output_files.size(); i++)
+    {
+        path_t identity;
+        if (!get_file_identity_key(output_files[i], identity))
+        {
+#if _WIN32
+            if (GetFileAttributesW(output_files[i].c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+            fwprintf(stderr, L"[err] unable to verify output file identity: %ls\n", output_files[i].c_str());
+#else
+            if (errno == ENOENT) continue;
+            fprintf(stderr, "[err] unable to verify output file identity: %s\n", output_files[i].c_str());
+#endif
+            return -1;
+        }
+        if (input_identities.find(identity) == input_identities.end()) continue;
+#if _WIN32
+        fwprintf(stderr, L"[err] output would overwrite the input: %ls\n      use a different -o (another directory or file name)\n", output_files[i].c_str());
+#else
+        fprintf(stderr, "[err] output would overwrite the input: %s\n      use a different -o (another directory or file name)\n", output_files[i].c_str());
+#endif
+        return -1;
+    }
+    return 0;
 }
 
 static int prepare_output_paths(const std::vector<ImageFile>& image_files)
@@ -332,7 +388,8 @@ static int collect_input_output_files(const path_t& inputpath,
                                        const path_t& name_pattern,
                                        const path_t& prog_name,
                                        std::vector<path_t>& input_files,
-                                       std::vector<path_t>& output_files)
+                                       std::vector<path_t>& output_files,
+                                       bool validate_aliases = true)
 {
     input_files.clear();
     output_files.clear();
@@ -504,21 +561,10 @@ static int collect_input_output_files(const path_t& inputpath,
         output_files.push_back(final_output);
     }
 
-    // 最后一道闸: 输入与输出落在同一文件上时拒绝执行(否则原图被静默改写)。
-    for (size_t i = 0; i < input_files.size() && i < output_files.size(); i++)
-    {
-        if (same_file_path(input_files[i], output_files[i]))
-        {
-#if _WIN32
-            fwprintf(stderr, L"[err] output would overwrite the input: %ls\n      use a different -o (another directory or file name)\n", output_files[i].c_str());
-#else
-            fprintf(stderr, "[err] output would overwrite the input: %s\n      use a different -o (another directory or file name)\n", output_files[i].c_str());
-#endif
-            input_files.clear();
-            output_files.clear();
-            return -1;
-        }
-    }
+    // 某些调用方(目前只有 MNNSR 的显式 -f)会在收集后再改扩展名, 需等最终输出路径
+    // 确定后检查; 其它调用方在此处即可完成验证。
+    if (validate_aliases && validate_no_input_overwrite(input_files, output_files) != 0)
+        return -1;
 
     return 0;
 }

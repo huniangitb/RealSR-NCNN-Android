@@ -48,6 +48,23 @@ import kotlinx.coroutines.launch
  */
 
 class MainActivity : ComponentActivity() {
+    private var hasRestorableTaskContext = false
+    private var restoredTaskCommand = ""
+    private var restoredTaskModelName = ""
+    private var restoredTaskNcnn = false
+    private var restoredTaskSaveOutput = false
+    private var restoredTaskExportDirectory = false
+    private var restoredTaskOutputSavePath = ""
+    private var restoredTaskInputIsGif = false
+    private var restoredTaskBenchmark = false
+    private var restoredTaskBenchmarkIndex = 0
+    private var restoredTaskId = 0L
+    private var restoredTaskResultHandled = false
+    private var benchmarkInProgress = false
+    private var completionReplayNeeded = false
+    @Volatile private var activityDestroyed = false
+    @Volatile private var activityStateSaved = false
+
     internal var selectCommand by mutableStateOf(0)
     internal var log by mutableStateOf("")
     internal var progressText by mutableStateOf("")
@@ -83,6 +100,11 @@ class MainActivity : ComponentActivity() {
             f.isDirectory -> (f.listFiles()?.size ?: 0) > 0
             else -> f.isFile
         }
+    }
+
+    internal fun invalidateRestorableTaskResult() {
+        hasRestorableTaskContext = false
+        benchmarkInProgress = false
     }
 
     internal val galleryPath = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM)
@@ -137,6 +159,7 @@ class MainActivity : ComponentActivity() {
 
     internal var processingService: ProcessingService? = null
     internal var isBound = false
+    @Volatile private var restoredTaskActive = false
 
     internal val snackbarHostState = SnackbarHostState()
 
@@ -151,13 +174,50 @@ class MainActivity : ComponentActivity() {
             isBound = true
             // Activity 重建(转屏/小窗/改字号)后 busy/progressText 都是新的默认值, 而任务仍在
             // 服务里跑: 不回填就显示"空闲" —— 停止按钮消失, 再点运行会先把上一轮 SIGKILL 掉。
-            if (processingService?.isTaskRunning() == true) {
+            restoredTaskActive = processingService?.isTaskRunning() == true
+            val serviceTaskId = processingService?.currentTaskId ?: 0L
+            if (restoredTaskId == 0L && hasRestorableTaskContext) restoredTaskId = serviceTaskId
+            // 旧 Activity 可能刚好在状态保存后推进了 benchmark 的下一步。
+            // Service 中的当前命令是权威状态，按命令恢复步骤并接管新 taskId。
+            if (benchmarkInProgress && serviceTaskId > restoredTaskId) {
+                val currentCommand = processingService?.lastTaskCommand ?: ""
+                val currentStep = BENCH_MARK_COMMANDS.indexOfFirst { currentCommand.contains(it) }
+                if (currentStep >= 0) {
+                    restoredTaskId = serviceTaskId
+                    restoredTaskBenchmarkIndex = currentStep
+                    restoredTaskCommand = currentCommand
+                    restoredTaskBenchmark = true
+                    hasRestorableTaskContext = true
+                    restoredTaskResultHandled = false
+                }
+            }
+            if (restoredTaskCommand.isEmpty()) {
+                restoredTaskCommand = processingService?.lastTaskCommand ?: ""
+            }
+            if (restoredTaskActive) {
                 busy = true
                 if (progressLogHelper == null) progressLogHelper = ProgressLogHelper().also { it.reset() }
                 progressText = processingService?.lastProgressText ?: ""
             }
             // 通知栏"停止": 服务侧杀任务后经此回调复位界面(否则界面永远停在"处理中")
             processingService?.setStopListener { stopCommandState() }
+            registerTaskFinishedListener()
+            processingService?.setTaskProgressListener { taskId, line ->
+                if (taskId == restoredTaskId && isBound && !activityDestroyed && !activityStateSaved) {
+                    runOnUiThread {
+                        if (!isBound || activityDestroyed || activityStateSaved || taskId != restoredTaskId) return@runOnUiThread
+                        if (progressLogHelper == null) progressLogHelper = ProgressLogHelper().also { it.reset() }
+                        progressLogHelper?.appendLine(line)
+                        if (ProgressLogHelper.isProgressLine(line))
+                            progressText = ProgressLogHelper.getProgressTextFor(this@MainActivity, line)
+                        val now = System.currentTimeMillis()
+                        if (now - lastLogUiUpdate >= 100) {
+                            lastLogUiUpdate = now
+                            log = progressLogHelper?.getDisplayText() ?: line
+                        }
+                    }
+                }
+            }
         }
 
         override fun onServiceDisconnected(arg0: ComponentName) {
@@ -167,6 +227,24 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState != null) {
+            hasRestorableTaskContext = savedInstanceState.getBoolean(
+                STATE_TASK_CONTEXT,
+                savedInstanceState.getBoolean(STATE_TASK_PENDING, false),
+            )
+            restoredTaskCommand = savedInstanceState.getString(STATE_TASK_COMMAND, "") ?: ""
+            restoredTaskModelName = savedInstanceState.getString(STATE_TASK_MODEL, "") ?: ""
+            restoredTaskNcnn = savedInstanceState.getBoolean(STATE_TASK_NCNN, false)
+            restoredTaskSaveOutput = savedInstanceState.getBoolean(STATE_TASK_SAVE, false)
+            restoredTaskExportDirectory = savedInstanceState.getBoolean(STATE_TASK_EXPORT_DIR, false)
+            restoredTaskOutputSavePath = savedInstanceState.getString(STATE_TASK_SAVE_PATH, "") ?: ""
+            restoredTaskInputIsGif = savedInstanceState.getBoolean(STATE_TASK_INPUT_GIF, false)
+            restoredTaskBenchmark = savedInstanceState.getBoolean(STATE_TASK_BENCHMARK, false)
+            restoredTaskBenchmarkIndex = savedInstanceState.getInt(STATE_TASK_BENCHMARK_INDEX, 0)
+            restoredTaskId = savedInstanceState.getLong(STATE_TASK_ID, 0L)
+            restoredTaskResultHandled = savedInstanceState.getBoolean(STATE_TASK_RESULT_HANDLED, false)
+            benchmarkInProgress = savedInstanceState.getBoolean(STATE_BENCHMARK_IN_PROGRESS, false)
+        }
         enableEdgeToEdge()
         setContent {
             AppTheme {
@@ -238,6 +316,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        activityStateSaved = false
         formats = resources.getStringArray(R.array.format)
         val sp = getSharedPreferences("config", Activity.MODE_PRIVATE)
         tileSize = sp.getInt("tileSize", 0)
@@ -274,6 +353,10 @@ class MainActivity : ComponentActivity() {
             if (!file.exists()) file.mkdirs()
         } catch (e: Exception) {
             e.printStackTrace()
+        }
+        if (completionReplayNeeded && isBound) {
+            completionReplayNeeded = false
+            processingService?.replayFinishedTask()
         }
     }
 
@@ -327,10 +410,13 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        activityDestroyed = true
         super.onDestroy()
         if (isBound) {
             // 先摘掉回调再解绑: 服务可能比 Activity 活得久, 留着就是一个指向已销毁 Activity 的引用
             processingService?.setStopListener(null)
+            processingService?.setTaskFinishedListener(null)
+            processingService?.setTaskProgressListener(null)
             unbindService(connection)
             isBound = false
         }
@@ -340,6 +426,86 @@ class MainActivity : ComponentActivity() {
             deleteFile(outputFile)
             deleteFile(outputGif)
             deleteFile(inputFile)
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        activityStateSaved = true
+        if (hasRestorableTaskContext && (busy || restoredTaskActive || !progressText.isEmpty())) {
+            outState.putBoolean(STATE_TASK_CONTEXT, true)
+            outState.putBoolean(STATE_TASK_PENDING, !restoredTaskResultHandled)
+            outState.putString(STATE_TASK_COMMAND, restoredTaskCommand)
+            outState.putString(STATE_TASK_MODEL, restoredTaskModelName)
+            outState.putBoolean(STATE_TASK_NCNN, restoredTaskNcnn)
+            outState.putBoolean(STATE_TASK_SAVE, restoredTaskSaveOutput)
+            outState.putBoolean(STATE_TASK_EXPORT_DIR, restoredTaskExportDirectory)
+            outState.putString(STATE_TASK_SAVE_PATH, restoredTaskOutputSavePath)
+            outState.putBoolean(STATE_TASK_INPUT_GIF, restoredTaskInputIsGif)
+            outState.putBoolean(STATE_TASK_BENCHMARK, restoredTaskBenchmark)
+            outState.putInt(STATE_TASK_BENCHMARK_INDEX, restoredTaskBenchmarkIndex)
+            outState.putLong(STATE_TASK_ID, restoredTaskId)
+            outState.putBoolean(STATE_TASK_RESULT_HANDLED, restoredTaskResultHandled)
+            outState.putBoolean(STATE_BENCHMARK_IN_PROGRESS, benchmarkInProgress)
+        }
+    }
+
+    private fun registerTaskFinishedListener() {
+        processingService?.setTaskFinishedListener { taskId, result, error, success, elapsedMs ->
+            runOnUiThread { handleServiceTaskFinished(taskId, result, error, success, elapsedMs) }
+        }
+    }
+
+    /** Rebuilds the visible result while running one time only actions for its first delivery. */
+    private fun showRestoredTaskResult(
+        success: Boolean,
+        result: String,
+        error: String,
+        elapsedMs: Long,
+        runSideEffects: Boolean,
+    ) {
+        busy = false
+        shareEnabled = success
+        progressText = getString(if (success) R.string.done else R.string.notification_fail)
+
+        val helper = ProgressLogHelper().also { it.reset() }
+        if (restoredTaskBenchmark && success) {
+            helper.appendLine("benchmark completed")
+        } else {
+            result.lineSequence().forEach { helper.appendLine(it) }
+            if (error.isNotEmpty()) helper.appendLine("Error: $error")
+            helper.appendLine(
+                helper.getCompletionSummary(success, restoredTaskModelName, restoredTaskNcnn, elapsedMs / 1000f)
+            )
+        }
+        log = helper.getFullLog()
+
+        if (!success) return
+
+        if (runSideEffects) {
+            if (restoredTaskSaveOutput) {
+                outputSavePath = restoredTaskOutputSavePath
+                if (File(outputSavePath).exists()) checkSaveOutput()
+                else showSnackbar(getString(R.string.output_not_exits))
+            } else if (restoredTaskExportDirectory && inputFile?.isDirectory == true) {
+                showSnackbar(getString(R.string.save_succeed) + "\n" + savePath.ifEmpty { galleryPath })
+                val files = inputFile?.listFiles()
+                if (files != null) {
+                    scanFiles(files.map { savePath + File.separator + it.name }.toTypedArray())
+                }
+            }
+        }
+
+        if (restoredTaskCommand.contains("output.png")) {
+            when {
+                outputFile?.isFile == true -> updateImage(outputFile!!.path, "${getString(R.string.hr)}\n$log", false)
+                restoredTaskInputIsGif && outputFile?.isDirectory == true &&
+                    (outputFile?.listFiles()?.size ?: 0) > 1 ->
+                    updateImage(outputFile!!.listFiles()!![0].path, "${getString(R.string.hr)}\n$log", false)
+                else -> updateImage(dir + "/input.png", "${getString(R.string.lr)}\n$log", false)
+            }
+        } else {
+            showImagePreview = false
         }
     }
 
@@ -405,12 +571,22 @@ class MainActivity : ComponentActivity() {
         busy = true
         shareEnabled = false
         progressText = ""
+        benchmarkInProgress = true
+        restoredTaskBenchmark = true
+        restoredTaskBenchmarkIndex = 0
         startBenchmarkStep(0)
     }
 
     private fun startBenchmarkStep(index: Int) {
         // busy 兼作"基准未取消"标志: stopCommand() 会把它置 false, 取消后不再串下一步
-        if (!busy || index >= BENCH_MARK_COMMANDS.size || processingService == null || !isBound) {
+        if (index >= BENCH_MARK_COMMANDS.size) {
+            benchmarkInProgress = false
+            busy = false
+            progressText = ""
+            return
+        }
+        if (!busy || processingService == null || !isBound) {
+            benchmarkInProgress = false
             busy = false
             progressText = ""
             return
@@ -419,25 +595,73 @@ class MainActivity : ComponentActivity() {
         progressText = ""
         // 统一注入参数(后端/切块/加载优化/调优等)
         val cmd = buildMnnsrCommand(BENCH_MARK_COMMANDS[index])
-        processingService?.startTask(cmd, dir, notify, object : ImageProcessor.ProcessCallback {
-            override fun onProgress(line: String) {
-                runOnUiThread { log = line }
+        setRestorableTaskContext(cmd, true, index)
+        progressLogHelper = ProgressLogHelper().also { it.reset() }
+        restoredTaskId = processingService?.startTask(cmd, dir, notify, null) ?: 0L
+    }
+
+    private fun setRestorableTaskContext(command: String, benchmark: Boolean, benchmarkIndex: Int) {
+        completionReplayNeeded = false
+        hasRestorableTaskContext = true
+        restoredTaskCommand = command
+        restoredTaskModelName = extractModelName(command)
+        restoredTaskNcnn = true
+        restoredTaskSaveOutput = false
+        restoredTaskExportDirectory = false
+        restoredTaskOutputSavePath = ""
+        restoredTaskInputIsGif = inputIsGifAnimation
+        restoredTaskBenchmark = benchmark
+        restoredTaskBenchmarkIndex = benchmarkIndex
+        restoredTaskResultHandled = false
+        benchmarkInProgress = benchmark
+    }
+
+    private fun handleServiceTaskFinished(
+        taskId: Long,
+        result: String,
+        error: String,
+        success: Boolean,
+        elapsedMs: Long,
+    ) {
+        if (activityStateSaved) {
+            completionReplayNeeded = true
+            return
+        }
+        if (!isBound || activityDestroyed || taskId == 0L || taskId != restoredTaskId ||
+            processingService?.currentTaskId != taskId || !hasRestorableTaskContext) return
+
+        restoredTaskActive = false
+        busy = false
+        val firstDelivery = processingService?.consumeTaskResult(taskId) == true
+        restoredTaskResultHandled = true
+
+        if (restoredTaskBenchmark) {
+            val step = restoredTaskBenchmarkIndex
+            log = "benchmark 第 ${step + 1} 步: " + if (success) "完成" else "失败" +
+                (if (error.isNotEmpty()) "\n$error" else "")
+            progressText = if (success) getString(R.string.done) else getString(R.string.notification_fail)
+            if (firstDelivery && success && benchmarkInProgress && step + 1 < BENCH_MARK_COMMANDS.size) {
+                busy = true
+                startBenchmarkStep(step + 1)
+                return
             }
-            override fun onCompleted(result: String, success: Boolean) {
-                runOnUiThread {
-                    log = "benchmark 第 ${index + 1} 步: " + if (success) "完成" else "失败"
-                    progressText = if (success) getString(R.string.done) else getString(R.string.notification_fail)
-                }
-                startBenchmarkStep(index + 1)
-            }
-            override fun onError(error: String) {
-                runOnUiThread {
-                    busy = false
-                    progressText = getString(R.string.notification_fail)
-                    log = "benchmark 错误: $error"
-                }
-            }
-        })
+            benchmarkInProgress = false
+            if (success) log = "benchmark completed"
+            hasRestorableTaskContext = true
+            return
+        }
+
+        if (firstDelivery) {
+            sendNotification(
+                this,
+                if (success) getString(R.string.done) else getString(R.string.notification_fail),
+                !success && notify == 3,
+            )
+            showRestoredTaskResult(success, result, error, elapsedMs, true)
+        } else {
+            // The result is retained for UI restoration; its save and media effects run only once.
+            showRestoredTaskResult(success, result, error, elapsedMs, false)
+        }
     }
 
     internal fun extractModelName(cmd: String): String = CommandParams.extractModelName(cmd)
@@ -575,6 +799,10 @@ class MainActivity : ComponentActivity() {
 
     /** 只复位界面状态(不发取消请求): 供通知栏"停止"回调使用, 那边的进程树已由服务杀掉。 */
     internal fun stopCommandState() {
+        restoredTaskActive = false
+        hasRestorableTaskContext = false
+        benchmarkInProgress = false
+        completionReplayNeeded = false
         busy = false
         progressText = ""
     }
@@ -738,6 +966,22 @@ class MainActivity : ComponentActivity() {
         val effectivelyFinalCmd = finalCmd
         val finalExportDir = exportDir
 
+        if (isBound && processingService != null) {
+            completionReplayNeeded = false
+            hasRestorableTaskContext = true
+            restoredTaskCommand = effectivelyFinalCmd
+            restoredTaskModelName = modelName
+            restoredTaskNcnn = runNcnn
+            restoredTaskSaveOutput = save
+            restoredTaskExportDirectory = finalExportDir
+            restoredTaskOutputSavePath = outputSavePath
+            restoredTaskInputIsGif = inputIsGifAnimation
+            restoredTaskBenchmark = benchMarkMode
+            restoredTaskBenchmarkIndex = 0
+            restoredTaskResultHandled = false
+            benchmarkInProgress = benchMarkMode
+        }
+
         progressLogHelper = ProgressLogHelper()
 
         if (isBound && processingService != null) {
@@ -748,108 +992,7 @@ class MainActivity : ComponentActivity() {
             } catch (e: Exception) {
                 Log.w("run20", "startService failed: ${e.message}")
             }
-            processingService?.startTask(executionCmd, dir, notify, object : ImageProcessor.ProcessCallback {
-                override fun onProgress(line: String) {
-                    progressLogHelper?.appendLine(line)
-                    // 每行都整串重建 log 会让主页每行日志重扫一遍 assets(整段 Text 重排版 O(n²));
-                    // 限流到 ~10Hz, 进度行照常更新(它只影响标题栏百分比), 最终日志仍由 onCompleted 给全量。
-                    val now = System.currentTimeMillis()
-                    if (now - lastLogUiUpdate < 100) return
-                    lastLogUiUpdate = now
-                    runOnUiThread {
-                        log = progressLogHelper?.getDisplayText() ?: ""
-                        if (progressLogHelper?.hasProgress() == true) {
-                            progressText = progressLogHelper?.getProgressText(this@MainActivity) ?: ""
-                        }
-                    }
-                }
-
-                override fun onCompleted(result: String, success: Boolean) {
-                    var logResult = progressLogHelper?.getCompletionSummary(success, modelName, runNcnn) ?: ""
-                    if (benchMarkMode) {
-                        logResult = logResult.replace(
-                            "\n",
-                            ", Benchmark run on ${DeviceInfo.getConfigStr(useCPU, tileSize)}\n" +
-                                DeviceInfo.getInfo(this@MainActivity),
-                        )
-                    }
-                    progressLogHelper?.appendLine(logResult)
-                    val finalLog = progressLogHelper?.getFullLog() ?: ""
-                    log = finalLog
-
-                    runOnUiThread {
-                        busy = false
-                        shareEnabled = success
-                        progressText = if (success) getString(R.string.done) else getString(R.string.notification_fail)
-                        val forceShow = !success && notify == 3
-                        sendNotification(
-                            this@MainActivity,
-                            if (success) getString(R.string.done) else getString(R.string.notification_fail),
-                            forceShow,
-                        )
-
-                        if (success) {
-                            if (save) {
-                                if (!outputFile?.exists()!!) {
-                                    showSnackbar(getString(R.string.output_not_exits))
-                                } else {
-                                    checkSaveOutput()
-                                }
-                            } else if (finalExportDir) {
-                                // exportDir 分支会把 outputSavePath 清空(CLI 直接写到 savePath),
-                                // 提示里应显示真实导出目录, 而不是一个空行
-                                showSnackbar(
-                                    getString(R.string.save_succeed) + "\n" +
-                                        savePath.ifEmpty { galleryPath }
-                                )
-                            }
-
-                            if (!save && inputFile?.isDirectory == true) {
-                                if (inputIsGifAnimation) {
-                                    scanFiles(arrayOf(outputSavePath))
-                                } else {
-                                    val files = inputFile?.listFiles()
-                                    if (files != null) {
-                                        val outputPaths = ArrayList<String>()
-                                        for (file in files) {
-                                            outputPaths.add(savePath + File.separator + file.name)
-                                        }
-                                        scanFiles(outputPaths.toTypedArray())
-                                    }
-                                }
-                            }
-
-                            val showImgView = effectivelyFinalCmd.contains("output.png")
-                            if (showImgView) {
-                                if (outputFile?.exists() == true && outputFile?.isFile == true) {
-                                    updateImage(dir + "/output.png", "${getString(R.string.hr)}\n$log", false)
-                                } else if (inputIsGifAnimation && outputFile?.exists() == true
-                                    && outputFile?.isDirectory == true && (outputFile?.listFiles()?.size ?: 0) > 1
-                                ) {
-                                    updateImage(outputFile?.listFiles()!![0].path, "${getString(R.string.hr)}\n$log", false)
-                                } else {
-                                    updateImage(dir + "/input.png", "${getString(R.string.lr)}\n$log", false)
-                                }
-                            }
-                            if (!effectivelyFinalCmd.contains("output.png")) showImagePreview = false
-                        } else {
-                            if (!effectivelyFinalCmd.contains("output.png")) showImagePreview = false
-                        }
-                    }
-                }
-
-                override fun onError(error: String) {
-                    // 写进 helper(而不是直接拼 log): 紧接着到达的 onCompleted 会用 getFullLog()
-                    // 整体替换 log, 直接拼会被覆盖掉(目录不存在等异常只剩一句 "fail")。
-                    progressLogHelper?.appendLine("Error: $error")
-                    runOnUiThread {
-                        busy = false
-                        shareEnabled = false
-                        log = progressLogHelper?.getFullLog() ?: (log + "\nError: $error")
-                        sendNotification(this@MainActivity, getString(R.string.notification_fail), true)
-                    }
-                }
-            })
+            restoredTaskId = processingService?.startTask(executionCmd, dir, notify, null) ?: 0L
         } else {
             // busy 在上面已置 true: 未绑定分支必须回滚, 否则"运行"永久禁用
             busy = false
@@ -903,6 +1046,20 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         internal const val SELECT_MULTI_IMAGE = 2
+        private const val STATE_TASK_PENDING = "task_pending"
+        private const val STATE_TASK_CONTEXT = "task_context"
+        private const val STATE_TASK_COMMAND = "task_command"
+        private const val STATE_TASK_MODEL = "task_model"
+        private const val STATE_TASK_NCNN = "task_ncnn"
+        private const val STATE_TASK_SAVE = "task_save"
+        private const val STATE_TASK_EXPORT_DIR = "task_export_dir"
+        private const val STATE_TASK_SAVE_PATH = "task_save_path"
+        private const val STATE_TASK_INPUT_GIF = "task_input_gif"
+        private const val STATE_TASK_BENCHMARK = "task_benchmark"
+        private const val STATE_TASK_BENCHMARK_INDEX = "task_benchmark_index"
+        private const val STATE_TASK_ID = "task_id"
+        private const val STATE_TASK_RESULT_HANDLED = "task_result_handled"
+        private const val STATE_BENCHMARK_IN_PROGRESS = "benchmark_in_progress"
         private const val MY_PERMISSIONS_REQUEST = 100
         private val BENCH_MARK_COMMANDS = arrayOf(
             // 输出写到 img/ 下, 不覆盖用户已选的 input.png(旧实现会把基准图当输入留下)

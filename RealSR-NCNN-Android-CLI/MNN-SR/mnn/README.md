@@ -6,7 +6,7 @@
 - **主线**:`alibaba/MNN` `master` @ `73d5297b`(2026-11-28 的 `origin/master`;上一轮基线是
   `85c9ba38`,已落后 117 个提交)。本地克隆 `~/MNN-master` 的主工作树停在 Hexagon 实验分支,
   不是本补丁的基线;分支工作树在 `~/mnn-port-runtime`。
-- **改动以 git 分支维护**:`feature/mnnsr-runtime`(基于 `73d5297b`,6 个提交)是**唯一事实来源**;
+- **改动以 git 分支维护**:`feature/mnnsr-runtime`(基于 `73d5297b`,10 个提交)是**唯一事实来源**;
   `mnnsr-mainline.patch` 由它生成,不再手工维护:
   ```bash
   git -C ~/mnn-port-runtime diff --no-color origin/master..feature/mnnsr-runtime > mnnsr-mainline.patch
@@ -16,16 +16,16 @@
   git -C ~/MNN-master fetch origin
   git -C ~/MNN-master rebase origin/master feature/mnnsr-runtime   # 冲突按提交意图解决
   ```
-  6 个提交彼此独立(不共享文件),冲突能直接定位到其中一项;rebase 通过后重新生成补丁 + 重建。
+  调优进度相关提交会修改相同文件;rebase 时按提交意图解决冲突,通过后重新生成补丁 + 重建。
 - 旧的 3.6.1 fork(`~/MNN-3.6.1-tune`,分支 `mnnsr-accounting`)不再用于出包。
 
-## 分支内容(相对 73d5297b 的 6 个提交,25 个文件 +412/−24)
+## 分支内容(相对 73d5297b 的 10 个提交,24 个文件 +619/−70)
 | 提交 | 作用 |
 |---|---|
 | `[Infra:Chore]` | 桌面(Linux)构建去掉 `-D__STRICT_ANSI__`(现代 libstdc++ 的 `__int128` 重定义;Android 不受影响) |
 | `[Core:Bugfix]` | `Pad` 的负 pad(裁剪)不得走 `makeFullRef` 恒等捷径,否则整块切片越界 |
 | `[Core:Feature]` | 进程级显存统计 `SessionInfoCode::MEMORY_LIVE=6 / MEMORY_PEAK=7`(`source/core/ProcessMemory.*` + OpenCL 各内存池注册) |
-| `[Core:Feature]` | 全局 GPU 调优进度回调 `setGpuTuneProgressCallback/Total`(OpenCL + Vulkan 都接) |
+| `[Core:Feature]` | 全局 GPU 调优进度回调 `setGpuTuneProgressCallback/Total`(OpenCL + Vulkan 都接,上报 session 和已测候选) |
 | `[CV:Bugfix]` | `ImageProcessUtils::choose(destFormat, dstBpp)` 缺 YCrCb/YUV/XYZ/HSV 的 float blitter,导致 uint8 样本被直接写进 float 张量;顺带给 `bpp == 4`(NC4HW4 的中转张量)返回 C4 版本,并让 `ImageProcess::convert` 不再吞掉 `resizeFunc` 的错误 |
 | `[CPU:Bugfix]` | `MNNC3ToYUV` 的 arm64 汇编用 `uqrshrn/uqxtn`(无符号饱和)收窄可为负的色度差,负值全部塌成 128;改用 `sqrshrn` + `sqxtun`,标量尾部路径同样改为 clamp(原来 250 之类会回绕成 0) |
 

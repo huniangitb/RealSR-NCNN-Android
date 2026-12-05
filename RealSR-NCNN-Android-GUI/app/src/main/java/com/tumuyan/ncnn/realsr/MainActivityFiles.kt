@@ -251,6 +251,7 @@ private fun MainActivity.whiteFileFromUri(uri: Uri?, path: String): Boolean {
 // 处理选中的多个文件
 internal fun MainActivity.handleSelectedImages(uris: ArrayList<Uri>?) {
     if (uris == null || uris.isEmpty()) return
+    invalidateRestorableTaskResult()
     deleteFile(inputFile)
     if (uris.size == 1) {
         val url = uris[0]
@@ -479,6 +480,7 @@ private fun MainActivity.getGifFrameDelay(path: String): Int {
  */
 internal fun MainActivity.saveInputImage(inputStream: InputStream, path: String): Boolean {
     Log.i("saveInputImage", "start ")
+    invalidateRestorableTaskResult()
     inputIsGifAnimation = false
     var inputOneImage = false
     var p = path

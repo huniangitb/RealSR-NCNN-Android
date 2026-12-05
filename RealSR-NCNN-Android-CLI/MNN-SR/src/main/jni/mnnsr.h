@@ -8,6 +8,7 @@
 #include <map>
 #include <functional>
 #include <atomic>
+#include <mutex>
 
 #include <opencv2/opencv.hpp>
 
@@ -206,6 +207,8 @@ public:
 
 
 private:
+    bool invokeProgressCallback(int done, int total, int tileWidth, int tileHeight);
+
     MNN::Interpreter *interpreter = nullptr;
     MNN::Session *session = nullptr;
     MNN::Tensor *interpreter_input = nullptr;
@@ -229,8 +232,11 @@ private:
 
     std::function<bool(int, int, int, int)> progressCallback_ = nullptr;  // 进度回调 (已完成, 总数, tile宽, tile高); 返回 false 表示取消
     std::function<void(const std::string&)> infoCallback_ = nullptr;       // 文本信息回调 (探针进度等实时上报)
+    // MNN GPU tuning callbacks may arrive concurrently from independent tuning workers.
+    // Protect the callback object and tuning snapshot; never invoke user code while holding it.
+    mutable std::mutex tuneProgressMutex_;
     bool tuningReported_ = false;  // TUNING| 状态行是否已打印(仅实际发生算子调优时置位, 缓存命中二次运行不打印)
-    // 调优进度快照(最后一次 TUNE_PROGRESS 回调): 已完成 tuning session 数、当前 session 已测候选数、
+    // 调优进度快照(并发回调报告值取最大): 已完成 tuning session 数、运行时累计已测候选数、
     // 累计耗时。MNN 侧不提供 session 总数(要精确知道只能先跑一遍不调优的 resize, 代价与复杂度都不划算),
     // 故没有 done/total 这类"完成度"可判, 只做展示与日志。
     int tuneSessions_ = 0;

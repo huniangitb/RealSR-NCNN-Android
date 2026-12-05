@@ -15,7 +15,7 @@ index 3205e19e..0717f858 100644
          add_definitions(-mfpu=neon)    #please define in project/cross-compile/arm.toolchain.cmake
      endif()
 diff --git a/include/MNN/Interpreter.hpp b/include/MNN/Interpreter.hpp
-index 7ff4cc40..cc3d1ce1 100644
+index 7ff4cc40..36621159 100644
 --- a/include/MNN/Interpreter.hpp
 +++ b/include/MNN/Interpreter.hpp
 @@ -460,7 +460,11 @@ public:
@@ -47,9 +47,9 @@ index 7ff4cc40..cc3d1ce1 100644
 + * @c sessionsTotal stays -1 until the host supplies an exact value with
 + * setGpuTuneProgressTotal(). Hosts must treat -1 as "unknown" instead of assuming 100%.
 + *
-+ * @c candidates counts the candidates measured inside the session that is currently running
-+ * (reset to 0 when a session finishes). It is the only signal that moves while a single long
-+ * session is being benchmarked, so hosts should show it next to the session count.
++ * @c candidates is the cumulative number of candidates measured by this runtime. This remains
++ * accurate when independent tuning workers overlap, and is the signal that moves during a long
++ * session while the session count stays unchanged.
 + * @c elapsedMs is monotonic milliseconds since the first session started.
 + */
 +struct GpuTuneProgress {
@@ -299,24 +299,8 @@ index 0b326f42..35b86537 100644
      return exe;
  }
  
-diff --git a/source/backend/opencl/core/OpenCLBackend.hpp b/source/backend/opencl/core/OpenCLBackend.hpp
-index 56220830..8f99a898 100644
---- a/source/backend/opencl/core/OpenCLBackend.hpp
-+++ b/source/backend/opencl/core/OpenCLBackend.hpp
-@@ -200,6 +200,11 @@ private:
-     
-     std::shared_ptr<OpenCLRuntime> mOpenCLRuntime;
- 
-+    // Number of OpenCL executions created at schedule time; used to
-+    // auto-estimate the autotuning progress total (set into the runtime
-+    // before the first inference run).
-+
-+
-     mutable std::pair<int, std::shared_ptr<cl::Buffer>> mHostBuffer;
-     BackendConfig::PrecisionMode mPrecision;
-     BackendConfig::MemoryMode mMemory;
 diff --git a/source/backend/opencl/core/OpenCLGemmTune.cpp b/source/backend/opencl/core/OpenCLGemmTune.cpp
-index 5d65daf0..54dee5a3 100644
+index 5d65daf0..fa77d961 100644
 --- a/source/backend/opencl/core/OpenCLGemmTune.cpp
 +++ b/source/backend/opencl/core/OpenCLGemmTune.cpp
 @@ -566,6 +566,23 @@ std::vector<uint32_t> getGemmParams(const std::vector<uint32_t>& gemmSize, OpenC
@@ -352,21 +336,21 @@ index 5d65daf0..54dee5a3 100644
      for (auto& combo : candidates) {
          auto buildOptions = makeGemmBuildOptions(combo, layoutType, biasType, mixPrecision, runtime->getGpuType());
          // Foreground compile populates the shared in-process mBuildProgramMap: when the runtime
-@@ -590,6 +609,13 @@ std::vector<GemmTuneCandidate> prepareGemmTuneCandidates(const std::vector<uint3
+@@ -590,17 +609,21 @@ std::vector<GemmTuneCandidate> prepareGemmTuneCandidates(const std::vector<uint3
          cand.kernelName = kernelName;
          cand.params = combo;
          prepared.push_back(std::move(cand));
 +        compiled++;
-+        runtime->reportTuneCandidates(1);
-+    }
-+    // One gemm key is one tuning session: it was prepared (compiled) here and will be measured on
-+    // the tuner's worker thread.
-+    if (!prepared.empty()) {
-+        runtime->reportTuneSession();
      }
      return prepared;
  }
-@@ -601,6 +627,8 @@ std::vector<uint32_t> measureGemmTuneCandidates(const std::vector<GemmTuneCandid
+ 
+ std::vector<uint32_t> measureGemmTuneCandidates(const std::vector<GemmTuneCandidate>& candidates,
+                                                 const std::vector<uint32_t>& gemmSize, cl::Device& device,
+-                                                cl::CommandQueue& queue, const std::vector<cl::Buffer>& tensorMemory) {
++                                                cl::CommandQueue& queue, const std::vector<cl::Buffer>& tensorMemory,
++                                                OpenCLRuntime* runtime) {
+     std::vector<uint32_t> best;
      if (candidates.empty()) {
          return best;
      }
@@ -375,19 +359,70 @@ index 5d65daf0..54dee5a3 100644
      int layoutType = gemmSize[3] % 10;
      int biasType = gemmSize[5] % 10;
      int groupSize = gemmSize[5] / 10 + 1;
-@@ -637,6 +665,7 @@ std::vector<uint32_t> measureGemmTuneCandidates(const std::vector<GemmTuneCandid
-         if (enqueueGemmCandidate(*kernels[i], queue, candidates[i].params, gemmSize, layoutType, biasType, groupSize,
-                                  tensorMemory, events[i]) == CL_SUCCESS) {
-             dispatched[i] = true;
+@@ -626,35 +649,33 @@ std::vector<uint32_t> measureGemmTuneCandidates(const std::vector<GemmTuneCandid
+         kernels[i] = std::move(kernel);
+     }
+ 
+-    // Enqueue every candidate back-to-back, then finish the queue once. One finish() is cheaper
+-    // than waiting for each event separately.
+-    std::vector<cl::Event> events(candidates.size());
+-    std::vector<bool> dispatched(candidates.size(), false);
+-    for (size_t i = 0; i < candidates.size(); ++i) {
+-        if (kernels[i] == nullptr) {
+-            continue;
+-        }
+-        if (enqueueGemmCandidate(*kernels[i], queue, candidates[i].params, gemmSize, layoutType, biasType, groupSize,
+-                                 tensorMemory, events[i]) == CL_SUCCESS) {
+-            dispatched[i] = true;
+-        }
+-    }
+-    cl_int wres = queue.finish();
+-    MNN_CHECK_CL_SUCCESS(wres, "xgemm async tune");
+-
++    constexpr size_t kMeasureBatch = 32;
+     uint32_t minCost = UINT_MAX;
+-    for (size_t i = 0; i < candidates.size(); ++i) {
+-        if (!dispatched[i]) {
+-            continue;
++    for (size_t base = 0; base < candidates.size(); base += kMeasureBatch) {
++        const size_t end = std::min(base + kMeasureBatch, candidates.size());
++        std::vector<cl::Event> events(end - base);
++        std::vector<bool> dispatched(end - base, false);
++        for (size_t i = base; i < end; ++i) {
++            if (kernels[i] == nullptr) continue;
++            if (enqueueGemmCandidate(*kernels[i], queue, candidates[i].params, gemmSize, layoutType, biasType, groupSize,
++                                     tensorMemory, events[i - base]) == CL_SUCCESS)
++                dispatched[i - base] = true;
+         }
+-        auto startNanos = events[i].getProfilingInfo<CL_PROFILING_COMMAND_START>();
+-        auto stopNanos = events[i].getProfilingInfo<CL_PROFILING_COMMAND_END>();
+-        uint32_t cost = static_cast<uint32_t>((stopNanos - startNanos) / 1000);
+-        if (cost > 0 && cost < minCost) {
+-            minCost = cost;
+-            best = candidates[i].params;
++        MNN_CHECK_CL_SUCCESS(queue.finish(), "xgemm async tune");
++        for (size_t i = base; i < end; ++i) {
++            if (!dispatched[i - base]) continue;
++            auto startNanos = events[i - base].getProfilingInfo<CL_PROFILING_COMMAND_START>();
++            auto stopNanos = events[i - base].getProfilingInfo<CL_PROFILING_COMMAND_END>();
++            uint32_t cost = static_cast<uint32_t>((stopNanos - startNanos) / 1000);
 +            measured++;
++            if (runtime != nullptr) runtime->reportTuneCandidates(1);
++            if (cost > 0 && cost < minCost) {
++                minCost = cost;
++                best = candidates[i].params;
++            }
          }
      }
-     cl_int wres = queue.finish();
++    if (runtime != nullptr) runtime->reportTuneSession();
+     return best;
+ }
+ 
 diff --git a/source/backend/opencl/core/OpenCLRunningUtils.cpp b/source/backend/opencl/core/OpenCLRunningUtils.cpp
-index 1fa32a2f..d0d2b49b 100644
+index 1fa32a2f..73a4be9d 100644
 --- a/source/backend/opencl/core/OpenCLRunningUtils.cpp
 +++ b/source/backend/opencl/core/OpenCLRunningUtils.cpp
-@@ -76,10 +76,33 @@ private:
+@@ -76,12 +76,35 @@ private:
  // stay identical to timing each candidate inline.
  constexpr size_t kTuneBatch = 32;
  
@@ -413,15 +448,17 @@ index 1fa32a2f..d0d2b49b 100644
      if (candidates.empty()) {
          return;
      }
+     cl_int res = candidates.back().event.wait();
+     MNN_CHECK_CL_SUCCESS(res, "lws tune");
 +    if (measured != nullptr) {
 +        *measured += static_cast<int>(candidates.size());
 +    }
 +    if (runtime != nullptr) {
 +        runtime->reportTuneCandidates(static_cast<int>(candidates.size()));
 +    }
-     cl_int res = candidates.back().event.wait();
-     MNN_CHECK_CL_SUCCESS(res, "lws tune");
      for (auto& candidate : candidates) {
+         cl_int startRes = CL_SUCCESS;
+         cl_int stopRes = CL_SUCCESS;
 @@ -130,6 +153,10 @@ localWS3DDefault(const std::vector<uint32_t>& gws, const uint32_t maxWorkGroupSi
      bool heuristicUsed = false;
      std::vector<LwsCandidate> candidates;
@@ -592,7 +629,7 @@ index 1fa32a2f..d0d2b49b 100644
      auto& tunedLws = runtime->tunedLwsMap();
      std::pair<std::string, std::vector<uint32_t>> info = std::make_pair(kernelName, gws);
      TuneInfo tuneInfoStruct;
-@@ -920,6 +956,7 @@ void setTunedInfo(const std::string kernelName, const std::vector<uint32_t>& gws
+@@ -920,7 +956,8 @@ void setTunedInfo(const std::string kernelName, const std::vector<uint32_t>& gws
      tuneInfoStruct.localSize = tuneInfo.first;
      tuneInfoStruct.timeCost = tuneInfo.second;
      tunedLws[info] = tuneInfoStruct;
@@ -600,8 +637,32 @@ index 1fa32a2f..d0d2b49b 100644
  }
  
  } // namespace OpenCL
+-} // namespace MNN
+\ No newline at end of file
++} // namespace MNN
+diff --git a/source/backend/opencl/core/OpenCLRunningUtils.hpp b/source/backend/opencl/core/OpenCLRunningUtils.hpp
+index 71466c8f..937bfac3 100644
+--- a/source/backend/opencl/core/OpenCLRunningUtils.hpp
++++ b/source/backend/opencl/core/OpenCLRunningUtils.hpp
+@@ -133,7 +133,8 @@ std::vector<GemmTuneCandidate> prepareGemmTuneCandidates(const std::vector<uint3
+ // returns the fastest 14 params (empty when nothing could be measured).
+ std::vector<uint32_t> measureGemmTuneCandidates(const std::vector<GemmTuneCandidate>& candidates,
+                                                 const std::vector<uint32_t>& gemmSize, cl::Device& device,
+-                                                cl::CommandQueue& queue, const std::vector<cl::Buffer>& tensorMemory);
++                                                cl::CommandQueue& queue, const std::vector<cl::Buffer>& tensorMemory,
++                                                OpenCLRuntime* runtime);
+ // A Wide sweep dispatches hundreds of group sizes. Ops that already know which sizes ever win on
+ // real devices pass their own shortlist instead; the tables stay in the op, this only picks the one
+ // matching the GPU (unknown vendors try both, in Adreno-then-Mali order).
+@@ -212,4 +213,4 @@ void copyBufferToImage(OpenCLRuntime* runtime, const cl::Buffer& buffer, const c
+ 
+ } // namespace OpenCL
+ } // namespace MNN
+-#endif /* OpenCLRunningUtils_hpp */
+\ No newline at end of file
++#endif /* OpenCLRunningUtils_hpp */
 diff --git a/source/backend/opencl/core/runtime/OpenCLRuntime.cpp b/source/backend/opencl/core/runtime/OpenCLRuntime.cpp
-index a6888e65..96292c01 100644
+index a6888e65..5a0f71b0 100644
 --- a/source/backend/opencl/core/runtime/OpenCLRuntime.cpp
 +++ b/source/backend/opencl/core/runtime/OpenCLRuntime.cpp
 @@ -7,7 +7,10 @@
@@ -625,7 +686,16 @@ index a6888e65..96292c01 100644
  extern const std::map<std::string, const char*> OpenCLProgramMap;
  static std::mutex gCLMutex;
  static std::weak_ptr<::cl::Context> globalContext;
-@@ -1440,6 +1446,86 @@ unsigned int OpenCLRuntime::getEventTime(cl::Event& event) {
+@@ -492,7 +498,7 @@ void OpenCLRuntime::gemmTuneWorker() {
+         }
+ 
+         auto params = OpenCL::measureGemmTuneCandidates(job.candidates, job.gemmSize, *mFirstGPUDevicePtr, *tuneQueue,
+-                                                        tensorMemory);
++                                                        tensorMemory, this);
+         if (params.size() != 14) {
+             continue;
+         }
+@@ -1440,6 +1446,91 @@ unsigned int OpenCLRuntime::getEventTime(cl::Event& event) {
      return (unsigned int)((StopNanos - StartNanos) / 1000.0);
  }
  
@@ -679,9 +749,10 @@ index a6888e65..96292c01 100644
 +    GpuTuneProgress info;
 +    info.sessions = mTuneSessions.fetch_add(1, std::memory_order_relaxed) + 1;
 +    info.sessionsTotal = mTuneSessionsTotal.load(std::memory_order_relaxed);
-+    // Candidates measured *in this session* (counter restarts at every session boundary, so a
-+    // session that ends reports its own total instead of a hardcoded 0).
-+    info.candidates = mTuneCandidates.exchange(0, std::memory_order_relaxed);
++    // Candidate count is cumulative for this runtime. OpenCL LWS and GEMM tuning can overlap,
++    // so resetting the shared counter at a session boundary would attribute measurements to the
++    // wrong session.
++    info.candidates = mTuneCandidates.load(std::memory_order_relaxed);
 +    info.elapsedMs = now - start;
 +    mTuneLastReportMs.store(now, std::memory_order_relaxed);
 +    fireGpuTuneProgress(info);
@@ -701,19 +772,30 @@ index a6888e65..96292c01 100644
 +    }
 +    mTuneLastReportMs.store(now, std::memory_order_relaxed);
 +    long long start = mTuneStartMs.load(std::memory_order_relaxed);
++    if (start == 0) {
++        mTuneStartMs.compare_exchange_strong(start, now, std::memory_order_relaxed);
++        start = mTuneStartMs.load(std::memory_order_relaxed);
++    }
 +    GpuTuneProgress info;
 +    info.sessions = mTuneSessions.load(std::memory_order_relaxed);
 +    info.sessionsTotal = mTuneSessionsTotal.load(std::memory_order_relaxed);
 +    info.candidates = candidates;
-+    info.elapsedMs = start == 0 ? 0 : now - start;
++    info.elapsedMs = now - start;
 +    fireGpuTuneProgress(info);
 +}
 +
  void OpenCLRuntime::printEventTime() {
  #ifdef ENABLE_OPENCL_TIME_PROFILER
      if (mEvents.empty()) {
+@@ -1528,4 +1619,4 @@ void OpenCLRuntime::printEventTime() {
+     mEvents.clear();
+ #endif
+ }
+-} // namespace MNN
+\ No newline at end of file
++} // namespace MNN
 diff --git a/source/backend/opencl/core/runtime/OpenCLRuntime.hpp b/source/backend/opencl/core/runtime/OpenCLRuntime.hpp
-index c25e62ce..dc823e3b 100644
+index c25e62ce..d1664ceb 100644
 --- a/source/backend/opencl/core/runtime/OpenCLRuntime.hpp
 +++ b/source/backend/opencl/core/runtime/OpenCLRuntime.hpp
 @@ -9,6 +9,7 @@
@@ -724,13 +806,14 @@ index c25e62ce..dc823e3b 100644
  #include <condition_variable>
  #include <deque>
  #include <map>
-@@ -137,6 +138,19 @@ public:
+@@ -137,6 +138,20 @@ public:
      void setCommandQueueProfileEnable();
      void setCommandQueueProfileDisable();
  
 +    // Autotuning progress: a session is one kernel/geometry pair whose candidates are
 +    // benchmarked. Sessions are counted monotonically for the lifetime of the runtime (it is
-+    // shared by every session of the process), and the candidates counter is reset per session.
++    // shared by every session of the process); the candidate count is cumulative because tuning
++    // workers may overlap.
 +    void reportTuneSession();
 +    void reportTuneCandidates(int count);
 +
@@ -744,7 +827,7 @@ index c25e62ce..dc823e3b 100644
      unsigned int mQueueCount = 0;
      unsigned int getQueueNum();
  
-@@ -262,6 +276,14 @@ private:
+@@ -262,6 +277,14 @@ private:
      std::vector<uint8_t> mBuffer;
      RuntimeInitInfo mInitInfo;
  
@@ -759,7 +842,7 @@ index c25e62ce..dc823e3b 100644
      struct GemmTuneJob {
          std::vector<uint32_t> gemmSize;
          int precision;
-@@ -303,5 +325,30 @@ private:
+@@ -303,5 +326,30 @@ private:
      bool mPrebuildStop = false;
  };
  
@@ -789,93 +872,43 @@ index c25e62ce..dc823e3b 100644
 +};
 +
  } // namespace MNN
- #endif /* OpenCLRuntime_hpp */
+-#endif /* OpenCLRuntime_hpp */
 \ No newline at end of file
++#endif /* OpenCLRuntime_hpp */
 diff --git a/source/backend/vulkan/buffer/backend/VulkanBackend.cpp b/source/backend/vulkan/buffer/backend/VulkanBackend.cpp
-index 75f1b6bf..a6a0c917 100644
+index 75f1b6bf..bcd19474 100644
 --- a/source/backend/vulkan/buffer/backend/VulkanBackend.cpp
 +++ b/source/backend/vulkan/buffer/backend/VulkanBackend.cpp
-@@ -8,6 +8,7 @@
- 
- #include "VulkanBackend.hpp"
- #include <algorithm>
-+#include <sstream>
- #include "core/Execution.hpp"
- #include "core/Macro.h"
- #include <MNN/Tensor.hpp>
-@@ -308,6 +309,13 @@ Execution* VulkanBackend::onCreate(const std::vector<Tensor*>& inputs, const std
-     originExecution->setName(EnumNameOpType(op->type()));
- #endif
- 
-+    // Only the fused-conv execution (VulkanFuse, registered for OpType_Extra)
-+    // performs LWS autotuning in this backend, so it is the one counted
-+    // for the tuning-progress total estimate.
-+    if (op->type() == OpType_Extra) {
-+
-+    }
-+
-     if (mDirect) {
-         return new VulkanBasicExecutionDirect(originExecution);
-     }
-@@ -651,6 +659,14 @@ std::vector<uint32_t> VulkanBackend::autoTunePipeline(const VulkanPipeline* pipe
+@@ -636,6 +636,7 @@ std::vector<uint32_t> VulkanBackend::autoTunePipeline(const VulkanPipeline* pipe
+                     
+                     pipeline->changePipeline(lws);
+                     auto cost_time = getPipelineTime(pipeline, des, groupSize);
++                    mRuntime->reportTuneCandidates(1);
+                     if(cost_time < min_cost || min_cost < 0.0f) {
+                         min_cost = cost_time;
+                         lws_prefer[0] = lws[0];
+@@ -651,6 +652,8 @@ std::vector<uint32_t> VulkanBackend::autoTunePipeline(const VulkanPipeline* pipe
      }
      
      pipeline->changePipeline(lws_prefer);
-+    // One tuning session (LWS enumeration for this pipeline) finished; report
-+    // progress once per (pipeline, gws) pair -- this backend has no tuneMap
-+    // cache, so repeated resizes with the same gws would otherwise re-report.
-+    std::ostringstream tuneId;
-+    tuneId << pipeline->mName << ':' << gws[0] << ',' << gws[1] << ',' << gws[2];
-+    if (mTuneReportedKeys.insert(tuneId.str()).second) {
-+        mRuntime->reportTuneSession();
-+    }
++    // This backend has no tune map, so every invocation performed the full tuning session.
++    mRuntime->reportTuneSession();
      return lws_prefer;
  }
  
-diff --git a/source/backend/vulkan/buffer/backend/VulkanBackend.hpp b/source/backend/vulkan/buffer/backend/VulkanBackend.hpp
-index 2b663b2a..60d13277 100644
---- a/source/backend/vulkan/buffer/backend/VulkanBackend.hpp
-+++ b/source/backend/vulkan/buffer/backend/VulkanBackend.hpp
-@@ -19,6 +19,7 @@
- #endif
- 
- #include <map>
-+#include <unordered_set>
- #include <vector>
- #include <MNN/ErrorCode.hpp>
- #include "MNN_generated.h"
-@@ -169,6 +170,11 @@ private:
-     bool mDirect;
-     const VulkanRuntime* mRuntime;
-     bool mUseAutoTune = true;
-+    // Number of executions created at schedule time, used to auto-estimate
-+    // the autotuning progress total (same approach as OpenCLBackend).
-+
-+    // (pipeline, gws) pairs whose autotuning progress has already been reported.
-+    std::unordered_set<std::string> mTuneReportedKeys;
-     static constexpr int kIndirectSegmentOpLimit = 10;
- 
-     bool mUseFP16{false};
 diff --git a/source/backend/vulkan/image/backend/VulkanBackend.cpp b/source/backend/vulkan/image/backend/VulkanBackend.cpp
-index 33f35f54..398282ee 100644
+index 33f35f54..e52c82b9 100644
 --- a/source/backend/vulkan/image/backend/VulkanBackend.cpp
 +++ b/source/backend/vulkan/image/backend/VulkanBackend.cpp
-@@ -256,6 +256,14 @@ Execution* VulkanBackend::onCreate(const std::vector<Tensor*>& inputs, const std
-     originExecution->setName(EnumNameOpType(op->type()));
- #endif
- 
-+    // Only conv-type executions perform LWS autotuning in this backend
-+    // (VulkanConvolution / VulkanConvolution1x1 / VulkanMatrixMultier4x4),
-+    // so they are the ones counted for the tuning-progress total estimate.
-+    if (op->type() == OpType_Convolution || op->type() == OpType_ConvolutionDepthwise ||
-+        op->type() == OpType_Deconvolution || op->type() == OpType_MatMul) {
-+
-+    }
-+
-     if (mDirect) {
-         return new VulkanBasicExecutionDirect(std::shared_ptr<VulkanBasicExecution>(originExecution));
-     }
-@@ -648,6 +656,8 @@ std::vector<uint32_t> VulkanBackend::autoTunePipeline(SharedPtr<VulkanPipeline>
+@@ -625,6 +625,7 @@ std::vector<uint32_t> VulkanBackend::autoTunePipeline(SharedPtr<VulkanPipeline>
+                 workGroupCount[2] = UP_DIV(gws[2], z);
+                 pipeline->changePipeline({x, y, z});
+                 auto costTime = getPipelineTime(pipeline.get(), des, {workGroupCount[0], workGroupCount[1], workGroupCount[2]});
++                mRuntime->reportTuneCandidates(1);
+                 // MNN_PRINT("LWS[%4u,%4u,%4u]---Time[%4.2f]ms\n", x, y, z, costTime);
+                 if(costTime < minCost || minCost < 0.0f) {
+                     minCost = costTime;
+@@ -648,6 +649,8 @@ std::vector<uint32_t> VulkanBackend::autoTunePipeline(SharedPtr<VulkanPipeline>
      }
  
      tuneMap[tuneKey] = {{lwsOptimal[0], lwsOptimal[1], lwsOptimal[2]}, minCost};
@@ -884,23 +917,8 @@ index 33f35f54..398282ee 100644
  
      return lwsOptimal;
  }
-diff --git a/source/backend/vulkan/image/backend/VulkanBackend.hpp b/source/backend/vulkan/image/backend/VulkanBackend.hpp
-index 88e98af8..4658e00c 100644
---- a/source/backend/vulkan/image/backend/VulkanBackend.hpp
-+++ b/source/backend/vulkan/image/backend/VulkanBackend.hpp
-@@ -121,6 +121,10 @@ private:
-     const VulkanRuntime* mRuntime;
-     std::shared_ptr<VulkanMemoryPool> mDynamicMemoryPool;
- 
-+    // Number of executions created at schedule time, used to auto-estimate
-+    // the autotuning progress total (same approach as OpenCLBackend).
-+
-+
- #ifdef ENABLE_VULKAN_TIME_PROFILE
-     std::shared_ptr<VulkanTimeProfiler> mTimeProfiler;
- #endif
 diff --git a/source/backend/vulkan/runtime/VulkanRuntime.cpp b/source/backend/vulkan/runtime/VulkanRuntime.cpp
-index 676895fc..866629d1 100644
+index 676895fc..46192113 100644
 --- a/source/backend/vulkan/runtime/VulkanRuntime.cpp
 +++ b/source/backend/vulkan/runtime/VulkanRuntime.cpp
 @@ -8,7 +8,13 @@
@@ -917,7 +935,7 @@ index 676895fc..866629d1 100644
  class VulkanBufferAllocator : public BufferAllocator::Allocator {
  public:
      VulkanBufferAllocator(const VulkanDevice& device, const VulkanMemoryPool& pool) : mDevice(device), mPool(pool) {
-@@ -138,6 +144,25 @@ VulkanRuntime::~VulkanRuntime() {
+@@ -138,6 +144,49 @@ VulkanRuntime::~VulkanRuntime() {
      mDevice = nullptr;
      mInstance = nullptr;
  }
@@ -928,15 +946,39 @@ index 676895fc..866629d1 100644
 +                        .count();
 +    long long start = mTuneStartMs.load(std::memory_order_relaxed);
 +    if (start == 0) {
-+        mTuneStartMs.store(now, std::memory_order_relaxed);
-+        start = now;
++        mTuneStartMs.compare_exchange_strong(start, now, std::memory_order_relaxed);
++        start = mTuneStartMs.load(std::memory_order_relaxed);
 +    }
 +    GpuTuneProgress info;
 +    info.sessions = mTuneSessions.fetch_add(1, std::memory_order_relaxed) + 1;
 +    info.sessionsTotal = -1;
-+    info.candidates = 0;
++    info.candidates = mTuneCandidates.load(std::memory_order_relaxed);
 +    info.elapsedMs = now - start;
++    mTuneLastReportMs.store(now, std::memory_order_relaxed);
 +    // Notify the host-registered global callback (libMNN.so), shared with OpenCL.
++    fireGpuTuneProgress(info);
++}
++
++void VulkanRuntime::reportTuneCandidates(int count) const {
++    if (count <= 0) return;
++    const int candidates = mTuneCandidates.fetch_add(count, std::memory_order_relaxed) + count;
++    const long long now = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
++                              std::chrono::steady_clock::now().time_since_epoch())
++                              .count();
++    long long start = mTuneStartMs.load(std::memory_order_relaxed);
++    if (start == 0) {
++        mTuneStartMs.compare_exchange_strong(start, now, std::memory_order_relaxed);
++        start = mTuneStartMs.load(std::memory_order_relaxed);
++    }
++    const long long last = mTuneLastReportMs.load(std::memory_order_relaxed);
++    if (last != 0 && now - last < 100) return;
++    mTuneLastReportMs.store(now, std::memory_order_relaxed);
++
++    GpuTuneProgress info;
++    info.sessions = mTuneSessions.load(std::memory_order_relaxed);
++    info.sessionsTotal = -1;
++    info.candidates = candidates;
++    info.elapsedMs = now - start;
 +    fireGpuTuneProgress(info);
 +}
 +
@@ -944,7 +986,7 @@ index 676895fc..866629d1 100644
      std::shared_ptr<VulkanBuffer> res;
      int allocSize = size;
 diff --git a/source/backend/vulkan/runtime/VulkanRuntime.hpp b/source/backend/vulkan/runtime/VulkanRuntime.hpp
-index 8af56d2a..4d6fe648 100644
+index 8af56d2a..d8b5e9b3 100644
 --- a/source/backend/vulkan/runtime/VulkanRuntime.hpp
 +++ b/source/backend/vulkan/runtime/VulkanRuntime.hpp
 @@ -10,6 +10,7 @@
@@ -955,7 +997,7 @@ index 8af56d2a..4d6fe648 100644
  #include <functional>
  #include <unordered_map>
  #include "VKCache_generated.h"
-@@ -88,10 +89,18 @@ private:
+@@ -88,10 +89,21 @@ private:
      mutable float mLastGpuTimeMs = -1.0f;
      GPUType mGpuType = OTHER;
      int mGpuMode;
@@ -965,17 +1007,21 @@ index 8af56d2a..4d6fe648 100644
 +    // pipeline geometry whose local work sizes are enumerated; the counter is monotonic and the
 +    // total stays unknown (-1) because Vulkan tuning cannot pre-count its sessions.
 +    void reportTuneSession() const;
++    void reportTuneCandidates(int count) const;
 +
 +    // member variables related to auto tuning
  private:
      mutable std::unordered_map<VKTuneKey, VKTuneValue, VkTuneHash> mTuneMap;
      std::vector<uint8_t> mTuneBuffer;
 +    mutable std::atomic<int> mTuneSessions{0};
++    mutable std::atomic<int> mTuneCandidates{0};
 +    mutable std::atomic<long long> mTuneStartMs{0};
++    mutable std::atomic<long long> mTuneLastReportMs{0};
  };
  }
- #endif
+-#endif
 \ No newline at end of file
++#endif
 diff --git a/source/core/Interpreter.cpp b/source/core/Interpreter.cpp
 index 4f816f45..c3a3b17d 100644
 --- a/source/core/Interpreter.cpp
