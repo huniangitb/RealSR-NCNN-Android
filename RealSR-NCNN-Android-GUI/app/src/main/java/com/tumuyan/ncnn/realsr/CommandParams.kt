@@ -43,11 +43,11 @@ object CommandParams {
          */
         val tuneMode: Int = DEFAULT_TUNE_MODE,
         /**
-         * 最大切块自动择优(默认 false=手动固定用 maxTileSize, 保守)。
+         * 最大切块自动择优(默认 true; false 时手动固定用 maxTileSize)。
          * true 时注入 -a 自动探测最大可用 tile(结果缓存 <model>.tile<backend>, 首跑有探测成本)。
          * -t 仍同时注入作为探测失败/无缓存时的回落值。
          */
-        val autoTile: Boolean = false,
+        val autoTile: Boolean = true,
         /**
          * 自动择优的显存余量档(仅 autoTile=true 时透传 CLI -A):
          *  -1 = 自适应(默认, 不注入 -A; 探测水位贴近单次分配上限 10% 内才扣 1 档);
@@ -164,7 +164,7 @@ object CommandParams {
                 TUNE_WIDE -> if (!hasFlag(b, "-T")) b.append(" -T")   // WIDE: CLI 默认级别
             }
         }
-        if (o.autoTile && !hasFlag(b, "-a")) b.append(" -a")   // 自动择优(需用户手动开启)
+        if (o.autoTile && !hasFlag(b, "-a")) b.append(" -a")   // 自动择优
         // 余量仅在自动择优下有意义: 默认 -1=自适应(不注入, 用 CLI 默认), >=0 固定档位透传
         if (o.autoTile && o.autoTileMargin >= 0 && !hasFlag(b, "-A"))
             b.append(" -A ").append(o.autoTileMargin)

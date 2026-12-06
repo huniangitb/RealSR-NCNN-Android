@@ -5,6 +5,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.util.Locale
 
 /**
  * extraCommand(设置页"在命令列表中添加命令")的回归测试。
@@ -114,5 +115,19 @@ class CommandListManagerTest {
         )
         val idx = mgr.commandList.indexOf(x4)
         assertEquals(CommandListManager.commandFingerprint(x4), mgr.defaultLabels[idx])
+    }
+
+    @Test
+    fun programDetectionUsesLocaleIndependentCaseFolding() {
+        val previousLocale = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.forLanguageTag("tr-TR"))
+            assertEquals(
+                CommandListManager.PROGRAM_ANIME4K,
+                CommandListManager.getProgramType("./Anime4k -i input.png -o output.png"),
+            )
+        } finally {
+            Locale.setDefault(previousLocale)
+        }
     }
 }

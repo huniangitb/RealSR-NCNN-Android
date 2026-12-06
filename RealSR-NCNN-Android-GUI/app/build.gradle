@@ -4,7 +4,11 @@ plugins {
 }
 
 android {
-    compileSdk 37
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 2
+        }
+    }
 
     defaultConfig {
         applicationId "com.tumuyan.ncnn.realsr"
@@ -33,8 +37,10 @@ android {
         // 62: 调优进度契约改为"session + 候选数"(不再伪造百分比),CLI 补齐一批参数校验/
         //     越界/静默覆盖防护,GUI 修通知栏"停止"与若干状态不同步。运行时与 CLI 二进制
         //     都变了 → 递增。
-        versionCode 62
-        versionName '1.14.4'
+        // 63: MNN CLI 新增内存校准 profile; 升级时必须释放新版 CLI。
+        // 64: 无校准内存规划与完整运行时分配统计; 升级时刷新 CLI 和 MNN 库。
+        versionCode 64
+        versionName '1.14.5'
 
         // 只保留 arm64-v8a 编译
         ndk {
@@ -53,9 +59,9 @@ android {
         }
 
         release {
-            minifyEnabled true
-            shrinkResources true
-            signingConfig signingConfigs.debug
+            minifyEnabled = true
+            shrinkResources = true
+            signingConfig = signingConfigs.debug
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
     }
@@ -68,18 +74,14 @@ android {
         }
     }
 
-    lint {
-        baseline = file("lint-baseline.xml")
-    }
-
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }
-    namespace 'com.tumuyan.ncnn.realsr'
+    namespace = 'com.tumuyan.ncnn.realsr'
     buildFeatures {
-        buildConfig true
-        compose true
+        buildConfig = true
+        compose = true
     }
 }
 
@@ -90,17 +92,19 @@ kotlin {
 }
 
 dependencies {
-    implementation(libs.androidx.appcompat)
-    implementation(libs.google.material)
-    implementation(libs.androidx.test.monitor)
+    implementation(libs.androidx.core.ktx)
+    androidTestImplementation(libs.androidx.test.runner)
+    androidTestImplementation(libs.androidx.test.junit)
     testImplementation(libs.junit)
-    implementation(libs.subsampling.scale.image.view)
+    implementation(libs.subsampling.scale.image.view) {
+        exclude group: 'androidx.appcompat', module: 'appcompat'
+    }
 
     // Compose + Miuix
     implementation(libs.androidx.activity.compose)
     implementation(libs.miuix.ui)
     implementation(libs.miuix.preference)
-    implementation(libs.miuix.icons)
+    implementation(libs.miuix.icons.symbol)
 }
 
 // ==================== 运行期产物齐全断言 ====================

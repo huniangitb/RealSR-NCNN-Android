@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="ui_general_settings">General</string>
+    <string name="ui_advanced_settings">Advanced settings</string>
+    <string name="ui_advanced_settings_hint">Custom commands, interpolation filters and reset</string>
+    <string name="ui_advanced_commands">Custom commands</string>
+    <string name="ui_settings_save_policy">Switches and selections apply immediately. The Save button appears at the bottom right when saved fields change.</string>
+    <string name="ui_tile_size_hint">Tile size in pixels: 0 selects automatically; a fixed tile must be at least 32. Tap Save to apply.</string>
+    <string name="ui_tile_size_error">Enter 0 for automatic tiles, or a whole number of at least 32.</string>
+    <string name="ui_tuning_requires_opencl">Operator tuning is available on OpenCL. The saved value is kept while Vulkan is selected.</string>
+    <string name="ui_interp_area">AREA (default)</string>
+    <string name="ui_interp_lanczos">LANCZOS4 (sharper)</string>
+    <string name="ui_downscale_interpolation">Downscale interpolation</string>
+    <string name="ui_downscale_interpolation_hint">Used when the native model scale exceeds the selected output scale.</string>
+    <string name="ui_tile_manual">Fixed size</string>
+    <string name="ui_tile_auto">Automatic (probe available memory)</string>
+    <string name="ui_tile_mode">Maximum tile mode</string>
+    <string name="ui_margin_auto">Adaptive (recommended)</string>
+    <string name="ui_margin_none">No reserved margin</string>
+    <string name="ui_margin_one">Reserve one step</string>
+    <string name="ui_margin_two">Reserve two steps</string>
+    <string name="ui_probe_margin">Memory probe margin</string>
+    <string name="ui_reset_confirmation">Restore processing and output settings to defaults? Custom commands and paths will be cleared. Model labels and image files will be kept.</string>
+    <string name="ui_back">Back</string>
+    <string name="ui_label_actions">Model label actions</string>
+    <plurals name="ui_labels_changed">
+        <item quantity="one">%1$d model changed</item>
+        <item quantity="other">%1$d models changed</item>
+    </plurals>
+    <string name="ui_undo">Undo</string>
+    <string name="ui_undo_clear">Undo clear</string>
+    <string name="ui_unsaved_labels">Unsaved model labels</string>
+    <string name="ui_unsaved_labels_hint">Keep editing to save your changes, or discard them and leave.</string>
+    <string name="ui_keep_editing">Keep editing</string>
+    <string name="ui_discard">Discard</string>
+</resources>

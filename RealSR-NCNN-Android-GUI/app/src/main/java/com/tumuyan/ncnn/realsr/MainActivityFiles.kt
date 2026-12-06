@@ -4,31 +4,33 @@ import android.content.ContentUris
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.ImageDecoder
 import android.icu.text.SimpleDateFormat
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import android.util.Log
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.core.content.FileProvider
-import top.yukonga.miuix.kmp.icon.extended.Share
-import java.io.BufferedReader
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
-import java.io.InputStreamReader
 import java.util.ArrayList
 import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import androidx.lifecycle.lifecycleScope
 
 internal fun MainActivity.openImagePicker() {
+    if (busy || fileOperationActive || !assetsReady) return
     // 主页选图统一走多选: 选 1 张按单图处理, 多张则整批导出到相册(替代原"目录批处理"页)。
     // 用 ACTION_GET_CONTENT + EXTRA_ALLOW_MULTIPLE: 只选 1 张时系统只回 data(无 clipData),
     // 结果处理里两种形态都接(见 onActivityResult)。
@@ -39,6 +41,7 @@ internal fun MainActivity.openImagePicker() {
 }
 
 internal fun MainActivity.runSelectedCommand() {
+    if (busy || fileOperationActive || !assetsReady) return
     // 未选图时不启动处理(主页"运行"按钮已置灰, 这里兜住其它调用路径)
     if (!hasInput) {
         showSnackbar(getString(R.string.select_image_first))
@@ -47,11 +50,7 @@ internal fun MainActivity.runSelectedCommand() {
     stopCommand()
     log = ""
     val cmds = command
-    val cmdHead: String = if (cmds != null && selectCommand < cmds.size) {
-        cmds[selectCommand]
-    } else {
-        displayLabels.getOrNull(selectCommand) ?: return
-    }
+    val cmdHead = cmds?.getOrNull(selectCommand) ?: return
     // 统一参数注入(mnnsr 后端/切块/调优, ncnn -t/-g, Anime4k -p), 规则集中 in CommandParams
     val cmd = StringBuilder(CommandParams.injectParams(cmdHead, tileSize, useCPU, mnnsrOptions()))
     deleteFile(outputFile)
@@ -65,27 +64,74 @@ internal fun MainActivity.runSelectedCommand() {
     run20(cmd.toString(), false, true)
 }
 
+internal fun MainActivity.cancelFileOperation() {
+    fileOperationJob?.cancel()
+}
+
 internal fun MainActivity.saveOutput() {
-    val f = if (inputIsGifAnimation) outputGif else outputFile
-    if (f == null || !f.exists()) {
+    if (busy || fileOperationActive || !shareEnabled) return
+    val source = if (inputIsGifAnimation) outputGif?.takeIf { it.isFile }
+        ?: outputSavePath.takeIf { it.isNotBlank() }?.let(::File) else outputFile
+    if (source?.isFile != true) {
         showSnackbar(getString(R.string.output_not_exits))
         return
-    } else if (f.isDirectory) {
-        val files = f.listFiles()
-        if (files == null || files.size == 0) {
-            showSnackbar(getString(R.string.output_not_exits))
-        } else {
-            showSnackbar(getString(R.string.output_is_dir))
+    }
+    // Capture the destination and format before dispatching; settings may change while saving.
+    val previousSavePath = outputSavePath
+    saveOutputCmd()
+    val destination = File(outputSavePath)
+    outputSavePath = previousSavePath
+    val selectedFormat = format
+    val animated = inputIsGifAnimation
+    val quality = formats.getOrNull(selectedFormat)?.replace(Regex("[a-zA-Z%\\s]+"), "") ?: ""
+    fileOperationText = getString(R.string.file_saving)
+    fileOperationJob = lifecycleScope.launch {
+        try {
+            val saved = withContext(Dispatchers.IO) {
+                if (!destination.parentFile!!.isDirectory && !destination.parentFile!!.mkdirs())
+                    throw IOException("Cannot create output directory")
+                val stage = File(destination.parentFile, ".save-${java.util.UUID.randomUUID()}.${if (selectedFormat == 3 && !animated) "png" else destination.extension}")
+                var heicStage: File? = null
+                try {
+                    if (animated || selectedFormat == 0 || selectedFormat == 3) {
+                        copyImageStream(source.inputStream(), stage)
+                    } else {
+                        val args = mutableListOf(source.absolutePath)
+                        if (quality.isNotBlank()) args += listOf("-quality", quality)
+                        args += stage.absolutePath
+                        runImageTool(File(dir), *args.toTypedArray())
+                    }
+                    currentCoroutineContext().ensureActive()
+                    var actualDestination = destination
+                    var stagedResult = stage
+                    if (!animated && selectedFormat == 3) {
+                        val candidate = File(stage.path.removeSuffix(".png") + ".heic")
+                        heicStage = candidate
+                        if (convertOutputToHeic(candidate.path)) stagedResult = candidate
+                        else actualDestination = File(destination.path.removeSuffix(".heic") + ".png")
+                    }
+                    currentCoroutineContext().ensureActive()
+                    actualDestination = availableOutputFile(actualDestination)
+                    if (stagedResult.length() <= 0 || !stagedResult.renameTo(actualDestination))
+                        throw IOException("Cannot install saved output")
+                    actualDestination
+                } finally {
+                    stage.delete()
+                    heicStage?.delete()
+                }
+            }
+            outputSavePath = saved.absolutePath
+            checkSaveOutput()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e("saveOutput", "Saving failed", e)
+            showSnackbar(getString(R.string.save_fail))
+        } finally {
+            fileOperationText = ""
+            fileOperationJob = null
         }
-        return
     }
-    runCommand(saveOutputCmd())
-    if (format == 3 && !convertOutputToHeic(outputSavePath)) {
-        // 转码未成功(图太大/设备不支持 HEIF/编码失败): 已保留同名 .png,
-        // 把 outputSavePath 指回真实文件, 让"保存成功"提示/媒体扫描/分享都对准它。
-        outputSavePath = outputSavePath.removeSuffix(".heic") + ".png"
-    }
-    checkSaveOutput()
 }
 
 /** HEIF 转码允许的最大长边: 超过则整幅解码必然 OOM(8192² ARGB_8888 ≈ 268MB)。 */
@@ -172,21 +218,37 @@ internal fun baseNameOf(raw: String?): String {
 }
 
 internal fun MainActivity.readFileFromShare() {
-    val intent = intent
-    val action = intent.action
-    if (Intent.ACTION_SEND == action) {
-        deleteFile(inputFile)
-        val uri = intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
-        inputFileName = baseNameOf(UriUntils.getFileName(uri, this))
-        Log.i("input file name", inputFileName)
-        whiteFileFromUri(uri, "")
-    } else if (Intent.ACTION_SEND_MULTIPLE == action) {
-        handleSelectedImages(intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM))
+    when (intent.action) {
+        Intent.ACTION_SEND -> intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)?.let {
+            handleSelectedImages(arrayListOf(it))
+        }
+        Intent.ACTION_SEND_MULTIPLE -> handleSelectedImages(intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM))
     }
 }
 
+internal data class MediaStoreImageRecoveryTarget(val volumeName: String?, val id: Long)
+
+internal fun mediaStoreImageTargetForRecovery(
+    scheme: String?,
+    authority: String?,
+    pathSegments: List<String>,
+): MediaStoreImageRecoveryTarget? {
+    if (!scheme.equals("content", ignoreCase = true) || authority != "media") return null
+    val id = pathSegments.lastOrNull()?.toLongOrNull() ?: return null
+    val imagesIndex = pathSegments.lastIndex - 2
+    val isMediaStoreImage = imagesIndex >= 0 &&
+        pathSegments[imagesIndex] == "images" && pathSegments[imagesIndex + 1] == "media"
+    if (isMediaStoreImage) {
+        return MediaStoreImageRecoveryTarget(pathSegments.getOrNull(imagesIndex - 1), id)
+    }
+    val isPhotoPickerImage = pathSegments.size >= 4 &&
+        pathSegments.first() in setOf("picker", "picker_get_content") &&
+        pathSegments[pathSegments.lastIndex - 1] == "media"
+    return if (isPhotoPickerImage) MediaStoreImageRecoveryTarget(null, id) else null
+}
+
 /**
- * 打开所选图片的输入流, 按"直接读 uri → 用同一 MediaStore id 重开 → DATA 路径兜底"逐级降级。
+ * 打开所选图片的输入流；支持文件 URI，并对内容 URI 按 Photo Picker/MediaStore id 和 DATA 路径逐级降级。
  *
  * 背景(真机 ColorOS 16 / Android 16 实测): PhotoPicker(GET_CONTENT)返回的 uri 形如
  * `content://media/picker_get_content/0/<pkg>/media/9695`, 其 `_data` 列指向
@@ -197,22 +259,36 @@ internal fun MainActivity.readFileFromShare() {
  * 旧代码直接 openInputStream 并只 printStackTrace, 用户点"选图"后**毫无反应**。
  */
 private fun MainActivity.openImageStream(uri: Uri): InputStream? {
+    if (uri.scheme == "file") {
+        val file = uri.path?.let(::File) ?: return null
+        return try {
+            FileInputStream(file)
+        } catch (e: Exception) {
+            Log.w("openImageStream", "file URI open failed: ${e.message}")
+            null
+        }
+    }
     try {
         contentResolver.openInputStream(uri)?.let { return it }
         Log.w("openImageStream", "openInputStream returned null for $uri")
     } catch (e: Exception) {
         Log.w("openImageStream", "direct open failed: ${e.message}")
     }
-    // 兜底 1: 路径末段就是 MediaStore 行 id(provider 自造 uri 的通用形态)
-    uri.lastPathSegment?.toLongOrNull()?.let { id ->
-        val mediaUri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+    // 兜底 1: 仅把系统 media provider 的 Photo Picker/Images URI 末段作为 MediaStore 行 id。
+    mediaStoreImageTargetForRecovery(uri.scheme, uri.authority, uri.pathSegments)?.let { target ->
+        val mediaBaseUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && target.volumeName != null) {
+            MediaStore.Images.Media.getContentUri(target.volumeName)
+        } else {
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        }
+        val mediaUri = ContentUris.withAppendedId(mediaBaseUri, target.id)
         try {
             contentResolver.openInputStream(mediaUri)?.let {
-                Log.w("openImageStream", "recovered via MediaStore id $id")
+                Log.w("openImageStream", "recovered via MediaStore volume=${target.volumeName} id=${target.id}")
                 return it
             }
         } catch (e: Exception) {
-            Log.w("openImageStream", "MediaStore id $id failed: ${e.message}")
+            Log.w("openImageStream", "MediaStore id ${target.id} failed: ${e.message}")
         }
     }
     // 兜底 2: 直接读 DATA 列给的路径(仅当确实可读)
@@ -227,76 +303,101 @@ private fun MainActivity.openImageStream(uri: Uri): InputStream? {
     return null
 }
 
-private fun MainActivity.whiteFileFromUri(uri: Uri?, path: String): Boolean {
-    if (uri != null) {
-        try {
-            val inputStream = openImageStream(uri)
-            if (inputStream != null) {
-                saveInputImage(inputStream, path)
-                return true
-            }
-            // 读不到就明确告诉用户: 静默返回会让"选图"看起来毫无反应
-            showSnackbar(getString(R.string.cannot_read_image))
-        } catch (e: IOException) {
-            Log.w("whiteFileFromUri", "save failed: ${e.message}")
-            showSnackbar(getString(R.string.cannot_read_image))
-        }
-    }
-    // 导入失败但 input.png 已被 deleteFile 删掉: 必须刷新"已选图"状态, 否则 hasInput 停在 true,
-    // 运行按钮仍可点、预览还是上一张图, 一点运行就必然失败。
-    refreshHasInput()
-    return false
-}
-
-// 处理选中的多个文件
 internal fun MainActivity.handleSelectedImages(uris: ArrayList<Uri>?) {
-    if (uris == null || uris.isEmpty()) return
-    invalidateRestorableTaskResult()
-    deleteFile(inputFile)
-    if (uris.size == 1) {
-        val url = uris[0]
-        inputFileName = baseNameOf(UriUntils.getFileName(url, this))
-        Log.i("input file name", inputFileName)
-        // 与分享入口共用同一套"读不到就逐级兜底, 全失败给提示"的逻辑
-        whiteFileFromUri(url, "")
+    if (uris.isNullOrEmpty()) return
+    if (busy || fileOperationActive) {
+        showSnackbar(getString(R.string.file_wait_for_task))
         return
     }
-
-    inputFile?.mkdirs()
-    outputFile?.delete()
-
-    val f = SimpleDateFormat("MMdd_HHmmss")
-    val time = f.format(Date())
-    // 附加算法名称的档位(4/5)用当前所选命令的算法名; 取不到时不加后缀(避免出现尾部 "-")
-    val algoSuffix = CommandParams.algorithmNameOf(
-        command?.getOrNull(selectCommand) ?: "",
-        displayLabels.getOrNull(selectCommand) ?: "",
-    ).let { if (it.isEmpty()) "" else "-$it" }
-    for (i in uris.indices) {
-        val uri = uris[i]
-        inputFileName = baseNameOf(UriUntils.getFileName(uri, this))
-        when (name2) {
-            0 -> inputFileName = String.format("%s_%s", inputFileName, time)
-            1 -> inputFileName = String.format("%s_%d", inputFileName, i)
-            2 -> inputFileName = String.format("%s_%d", time, i)
-            3 -> inputFileName = time + "_" + inputFileName
-            4 -> inputFileName += algoSuffix
-            5 -> inputFileName += algoSuffix + "-" + time
+    val request = uris.toList()
+    val preprocess = prePng
+    val splitAnimation = preFrame
+    val naming = name2
+    val selected = command?.getOrNull(selectCommand) ?: ""
+    val label = displayLabels.getOrNull(selectCommand) ?: ""
+    val targetInput = inputFile ?: return
+    fileOperationText = getString(R.string.file_importing, 0, request.size)
+    cancelMemoryEstimate()
+    fileOperationJob = lifecycleScope.launch {
+        val transaction = InputFileTransaction(targetInput)
+        try {
+            // A share can arrive during first-run asset extraction; conversion needs magick.
+            while (!assetsReady) {
+                if (assetsPreparationFailed) throw IOException("Assets unavailable")
+                if (fileOperationText != getString(R.string.assets_preparing))
+                    fileOperationText = getString(R.string.assets_preparing)
+                delay(100)
+            }
+            val imported = withContext(Dispatchers.IO) {
+                if (request.size > 1 && !transaction.stage.mkdirs()) throw IOException("Cannot stage batch")
+                val time = SimpleDateFormat("MMdd_HHmmss", Locale.ROOT).format(Date())
+                val algorithm = CommandParams.algorithmNameOf(selected, label).let { if (it.isEmpty()) "" else "-$it" }
+                var last = ImportedImage()
+                var lastName = ""
+                val progressInterval = (request.size - 1) / 100 + 1
+                request.forEachIndexed { index, uri ->
+                    currentCoroutineContext().ensureActive()
+                    if (index == 0 || index == request.lastIndex || (index + 1) % progressInterval == 0) {
+                        withContext(Dispatchers.Main) {
+                            fileOperationText = getString(R.string.file_importing, index + 1, request.size)
+                        }
+                    }
+                    val original = baseNameOf(UriUntils.getFileName(uri, this@handleSelectedImages))
+                        .substringAfterLast('/').substringAfterLast('\\').ifBlank { "image" }
+                    lastName = original
+                    val target = if (request.size == 1) transaction.stage else {
+                        val stem = when (naming) {
+                            0 -> "${original}_$time"
+                            1 -> "${original}_$index"
+                            2 -> "${time}_$index"
+                            3 -> "${time}_$original"
+                            4 -> original + algorithm
+                            5 -> original + algorithm + "-" + time
+                            else -> original
+                        }
+                        var candidate = File(transaction.stage, "$stem.png")
+                        var suffix = 0
+                        while (candidate.exists()) candidate = File(transaction.stage, "${stem}_${++suffix}.png")
+                        candidate
+                    }
+                    val stream = openImageStream(uri) ?: throw IOException("Cannot read image")
+                    last = importImage(stream, target, File(dir), preprocess, splitAnimation && request.size == 1)
+                    currentCoroutineContext().ensureActive()
+                }
+                last to lastName
+            }
+            currentCoroutineContext().ensureActive()
+            // Only atomic renames run on Main; cleanup of the previous batch remains on IO.
+            transaction.commit()
+            invalidateRestorableTaskResult()
+            inputFileName = imported.second
+            inputIsGifAnimation = imported.first.animated
+            inputGifDelay = imported.first.frameDelay
+            shareEnabled = false
+            taskFeedback = ""
+            taskFailed = false
+            outputSavePath = ""
+            previewFullscreen = false
+            refreshHasInput()
+            updateImage(inputFile!!.path, if (request.size == 1) getString(R.string.lr)
+                else getString(R.string.input_file_size, request.size), false, request.size == 1 && !inputIsGifAnimation)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e("importImage", "Import failed", e)
+            showSnackbar(getString(R.string.cannot_read_image))
+        } catch (e: OutOfMemoryError) {
+            Log.e("importImage", "Import exhausted memory", e)
+            showSnackbar(getString(R.string.cannot_read_image))
+        } finally {
+            withContext(NonCancellable) {
+                withContext(Dispatchers.IO) { transaction.close() }
+                fileOperationText = ""
+                fileOperationJob = null
+            }
         }
-        var inputFilePath = String.format("%s/input.png/%s.png", dir, inputFileName)
-        var j = 0
-        while (File(inputFilePath).exists()) {
-            j++
-            inputFilePath = dir + "/input.png/" + inputFileName + "_" + j + ".png"
-        }
-        whiteFileFromUri(uri, inputFilePath)
     }
-    val inputFileSize = inputFile?.listFiles()?.size ?: 0
-    // 逐张写入后统一刷新: 全部写入失败时也不会残留上一次的"已选图"状态
-    refreshHasInput()
-    log = String.format(getString(R.string.input_file_size), inputFileSize)
 }
-
 
 /**
  * 取可分享的 content:// uri。
@@ -304,7 +405,7 @@ internal fun MainActivity.handleSelectedImages(uris: ArrayList<Uri>?) {
  * IllegalArgumentException 导致分享直接崩溃; 这里兜底复制到 cache/realsr/share/ 再取 uri,
  * 仍失败返回 null, 由调用方提示"文件不存在", 不再崩溃。
  */
-private fun MainActivity.uriForShare(file: File): Uri? {
+private suspend fun MainActivity.uriForShare(file: File): Uri? {
     val authority = BuildConfig.APPLICATION_ID + ".fileprovider"
     try {
         return FileProvider.getUriForFile(this, authority, file)
@@ -315,10 +416,10 @@ private fun MainActivity.uriForShare(file: File): Uri? {
         val shareDir = File(cacheDir, "realsr/share")
         if (!shareDir.isDirectory && !shareDir.mkdirs()) return null
         val dst = File(shareDir, file.name)
-        file.inputStream().use { input ->
-            dst.outputStream().use { output -> input.copyTo(output) }
-        }
+        copyImageStream(file.inputStream(), dst)
         FileProvider.getUriForFile(this, authority, dst)
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: Exception) {
         Log.e("shareImage()", "fallback share copy failed", e)
         null
@@ -326,43 +427,40 @@ private fun MainActivity.uriForShare(file: File): Uri? {
 }
 
 internal fun MainActivity.shareImage(path: String) {
-    val shareIntent = Intent()
-    var contentUri: Uri? = null
-    var file: File? = null
-    if (outputSavePath.isNotEmpty()) {
-        file = File(outputSavePath)
-        if (file.exists()) {
-            contentUri = uriForShare(file)
+    if (busy || fileOperationActive || !shareEnabled) return
+    val savedPath = outputSavePath
+    val cachedFile = File(dir, path)
+    fileOperationText = getString(R.string.file_sharing)
+    fileOperationJob = lifecycleScope.launch {
+        try {
+            val share = withContext(Dispatchers.IO) {
+                val file = savedPath.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.isFile }
+                    ?: cachedFile.takeIf { it.isFile } ?: throw IOException("Missing output")
+                val uri = uriForShare(file) ?: throw IOException("Cannot share output")
+                file.extension.lowercase(Locale.ROOT) to uri
+            }
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = when (share.first) {
+                    "png" -> "image/png"
+                    "jpg", "jpeg" -> "image/jpeg"
+                    "webp" -> "image/webp"
+                    "heif", "heic" -> "image/heif"
+                    "gif" -> "image/gif"
+                    else -> "image/*"
+                }
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                putExtra(Intent.EXTRA_STREAM, share.second)
+            }
+            startActivity(Intent.createChooser(shareIntent, getString(R.string.home_share)))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e("shareImage", "Share failed", e)
+            showSnackbar(getString(R.string.output_not_exits))
+        } finally {
+            fileOperationText = ""
+            fileOperationJob = null
         }
-    }
-
-    if (contentUri == null) {
-        file = File(dir, path)
-        if (file.exists()) {
-            contentUri = uriForShare(file)
-        }
-    }
-
-    if (contentUri != null) {
-        val suffix = file?.name?.replaceFirst(".+\\.([^.]+)$".toRegex(), "$1")
-            ?.lowercase(Locale.ROOT)
-        shareIntent.type = when (suffix) {
-            "png" -> "image/png"
-            "jpg" -> "image/jpg"
-            "webp" -> "image/webp"
-            "heif" -> "image/heif"
-            "gif" -> "image/gif"
-            else -> "image/*"
-        }
-        shareIntent.action = Intent.ACTION_SEND
-        shareIntent.addFlags(
-            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-        )
-        shareIntent.putExtra(Intent.EXTRA_STREAM, contentUri)
-        Log.i("shareImage()", "uri = $contentUri")
-        startActivity(Intent.createChooser(shareIntent, "Share"))
-    } else {
-        showSnackbar(getString(R.string.output_not_exits))
     }
 }
 
@@ -389,7 +487,7 @@ internal fun MainActivity.checkSaveOutput() {
 
 // 生成输出图片的保存命令。采用"延迟转义"策略：在字符串构建阶段不进行转义，仅在最终返回时统一转义。
 internal fun MainActivity.saveOutputCmd(): String {
-    val f = SimpleDateFormat("MMdd_HHmmss")
+    val f = SimpleDateFormat("MMdd_HHmmss", Locale.ROOT)
     outputSavePath = savePath + File.separator
     when (name) {
         0 -> outputSavePath += modelName + "_" + f.format(Date())
@@ -408,7 +506,7 @@ internal fun MainActivity.saveOutputCmd(): String {
         outputSavePath += ".png"
         cmd = "cp " + dir + "/output.png"
     } else {
-        // 其他格式需要使用image magic进行转换，会额外消耗时间。但是为了方便，没有写到新线程上。
+        // Automatic task export is appended to the service command; manual export uses the IO worker.
         if (format == 1) {
             outputSavePath += ".webp"
             cmd = "./magick output.png"
@@ -429,254 +527,143 @@ internal fun MainActivity.saveOutputCmd(): String {
     return cmd + " " + ShellUtils.escapeShellArgument(outputSavePath)
 }
 
-// 在主进程执行命令但是不刷新UI，也不被打断
-private fun MainActivity.getGifFrameDelay(path: String): Int {
-    val con = StringBuilder()
-    var result: String?
-    try {
-        val processBuilder = ProcessBuilder("sh")
-        processBuilder.redirectErrorStream(true)
-        val process = processBuilder.start()
-        val os = process.outputStream
-        // dir 来自应用缓存目录，参数来源可信；path 为用户文件需转义
-        val cmd = "cd $dir; export LD_LIBRARY_PATH=$dir" +
-            "; ./magick identify -format \"%T \" " + ShellUtils.escapeShellArgument(path) + " "
-        os.write((cmd + "\n").toByteArray())
-        os.write("exit\n".toByteArray())
-        os.flush()
-        os.close()
-        val br = BufferedReader(InputStreamReader(process.inputStream))
-        while (br.readLine().also { result = it } != null) {
-            con.append(result).append('\n')
-        }
-        process.waitFor()
-    } catch (e: Exception) {
-        e.printStackTrace()
-        Log.d("get_gif_frame_delay()", "crash; result=$con")
-        return -1
-    }
-
-    val data = con.toString().trim().split("\\s+".toRegex())
-    if (data.size < 2) return 0
-
-    var avg = data[1].toInt()
-    var dif = 0
-    for (s in data) {
-        dif += (s.toInt() - avg)
-    }
-    avg = avg + dif / data.size
-    Log.d("get_gif_frame_delay()", "finish; result=$con")
-    return avg
+internal fun MainActivity.cancelMemoryEstimate() {
+    memoryPlanner.cancel()
+    memoryEstimateJob?.cancel()
+    memoryEstimateJob = null
 }
 
-// ==================== 图片处理 ====================
-
-/**
- * 保存文件
- *
- * @param in   输出的文件流
- * @param path 输出的文件路径，路径为空时保存为input.png
- * @return 是否保存成功
- */
-internal fun MainActivity.saveInputImage(inputStream: InputStream, path: String): Boolean {
-    Log.i("saveInputImage", "start ")
-    invalidateRestorableTaskResult()
-    inputIsGifAnimation = false
-    var inputOneImage = false
-    var p = path
-    if (p.isEmpty()) {
-        inputOneImage = true
-        p = dir + "/input.png"
+internal fun MainActivity.refreshMemoryEstimate() {
+    cancelMemoryEstimate()
+    val path = memoryEstimateInput ?: return
+    if (busy || fileOperationActive || !assetsReady) return
+    val baseCommand = command?.getOrNull(selectCommand) ?: return
+    if (!baseCommand.trim().startsWith("./mnnsr-ncnn")) {
+        log = memoryEstimateBase
+        return
     }
-    var file = File(p)
-    if (file.exists()) {
-        file.delete()
-    }
-    try {
-        val buffer = ByteArray(4112)
-        var read: Int
-        var match = -1
-        read = inputStream.read(buffer)
-        if (read != -1) {
-            if (prePng) {
-                match = PreprocessToPng.match(buffer)
-                if (match >= 0) {
-                    file = File(dir + "/tmp")
-                    if (file.exists()) {
-                        file.delete()
-                    }
-                }
-            } else {
-                // prePng 关闭时: 仅 HEIF/AVIF 需转码(OpenCV 不支持), 其他格式直接复制
-                match = PreprocessToPng.match(buffer)
-                if (match >= 0 && (PreprocessToPng.isHeif(match) || PreprocessToPng.isAVIF(match))) {
-                    file = File(dir + "/tmp")
-                    if (file.exists()) {
-                        file.delete()
-                    }
-                } else {
-                    match = -1   // 非 HEIF/AVIF: 直接复制, 不进入预处理分支
-                }
-            }
+    val currentCommand = CommandParams.buildMnnsrCommand(baseCommand, mnnsrOptions())
+    val base = memoryEstimateBase
+    val pending = "$base, 正在预估 MNN 内存…"
+    log = pending
+    memoryEstimateJob = lifecycleScope.launch {
+        val suffix = withContext(Dispatchers.IO) { estimateMemorySuffix(File(path), currentCommand) }
+        val latest = command?.getOrNull(selectCommand)?.let {
+            CommandParams.buildMnnsrCommand(it, mnnsrOptions())
         }
-
-        file.createNewFile()
-        val outStream = FileOutputStream(file)
-        // 0 字节输入流: read 仍是 -1, write(buffer, 0, -1) 抛 IndexOutOfBoundsException
-        // (不是 IOException, 旧代码只 catch 了 IOException → 选图直接崩)
-        if (read > 0) outStream.write(buffer, 0, read)
-        while (inputStream.read(buffer).also { read = it } != -1) {
-            outStream.write(buffer, 0, read)
+        if (!busy && memoryEstimateInput == path && latest == currentCommand && log == pending) {
+            log = base + suffix
         }
-        outStream.flush()
-        outStream.close()
-
-        if (match >= 0) {
-            if (PreprocessToPng.isHeif(match) || PreprocessToPng.isAVIF(match)) {
-                // HEIF/AVIF 转码: ImageDecoder(API 28+, 原生支持 HEIF)解码 → PNG。
-                // 超大图(如 48MP heic)直接解码会 OOM(OutOfMemoryError 非 Exception, 不被捕获),
-                // 故先读尺寸按 >4096 降采样; 失败原因输出到 UI 信息框便于诊断。
-                var decodeError = ""
-                var bitmap: Bitmap? = null
-                try {
-                    if (Build.VERSION.SDK_INT >= 28) {
-                        val src = ImageDecoder.createSource(File(dir + "/tmp"))
-                        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                        BitmapFactory.decodeFile(dir + "/tmp", bounds)
-                        var sample = 1
-                        while ((bounds.outWidth > 0 && bounds.outWidth / sample > 4096) ||
-                            (bounds.outHeight > 0 && bounds.outHeight / sample > 4096)
-                        ) sample *= 2
-                        bitmap = ImageDecoder.decodeBitmap(src) { decoder, _, _ ->
-                            if (sample > 1) decoder.setTargetSampleSize(sample)
-                        }
-                    } else {
-                        bitmap = BitmapFactory.decodeFile(dir + "/tmp")
-                    }
-                } catch (e: OutOfMemoryError) {
-                    decodeError = "OutOfMemory(图片过大)"
-                } catch (e: Exception) {
-                    decodeError = e.message ?: e.javaClass.simpleName
-                }
-                if (bitmap != null) {
-                    try {
-                        val out = FileOutputStream(p)
-                        bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
-                        out.flush()
-                        out.close()
-                    } catch (e: IOException) {
-                        decodeError = e.message ?: "compress failed"
-                    }
-                    bitmap.recycle()
-                } else {
-                    decodeError = if (decodeError.isEmpty()) "decode null" else decodeError
-                }
-                if (decodeError.isNotEmpty()) {
-                    val msg = "HEIF 转码失败: $decodeError (tmp=$dir/tmp)"
-                    Log.e("saveInputImage", msg)
-                    log = msg   // 信息卡常驻显示(snackbar 短暂易被忽略)
-                    showSnackbar(msg)
-                }
-            } else if (preFrame && inputOneImage && PreprocessToPng.isGIF(match)) {
-                // 如果输入一个文件，且文件为多帧gif，则预处理为多个图片
-                inputGifDelay = getGifFrameDelay(dir + "/tmp")
-                inputIsGifAnimation = inputGifDelay > 0
-                Log.i("inputGifDelay", "$inputGifDelay, $inputIsGifAnimation")
-                if (inputIsGifAnimation) {
-                    deleteFile(inputFile)
-                    inputFile?.mkdirs()
-                    runCommand("./magick tmp -coalesce -delay 0 input.png/%04d.png")
-                } else {
-                    runCommand("./magick tmp " + ShellUtils.escapeShellArgument(p))
-                }
-            } else {
-                runCommand("./magick tmp " + ShellUtils.escapeShellArgument(p))
-            }
-        }
-    } catch (e: IOException) {
-        e.printStackTrace()
-        return false
     }
-    try {
-        inputStream.close()
-    } catch (e: Exception) {
-        e.printStackTrace()
-    }
-    updateImage(dir + "/input.png", getString(R.string.lr), false, true)
-    // 导入成功(含 GIF 拆帧为 input.png/ 目录): 刷新"已选图"状态, 主页"运行"按钮随之可用
-    refreshHasInput()
-    return true
 }
 
-/** 选中图片后立即估算预计内存消耗(仅 MNN 显示: 模型文件 + 输入 + 输出 + 混合缓冲 + 推理峰值) */
-private fun MainActivity.estimateMemorySuffix(file: File): String {
+private suspend fun MainActivity.estimateMemorySuffix(file: File, cur: String): String {
     try {
-        // 仅 mnnsr 命令显示内存估算, 其他程序(realcugan / resize / Anime4k 等)不显示
-        val cur = command?.getOrNull(selectCommand) ?: return ""
-        if (!cur.trim().startsWith("./mnnsr-ncnn")) return ""
+        fun intOption(flag: String): Int? = Regex("(?:^|\\s)" + Regex.escape(flag) + "\\s*(-?\\d+)")
+            .findAll(cur).lastOrNull()?.groupValues?.get(1)?.toIntOrNull()
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, opts)
         val w = opts.outWidth
         val h = opts.outHeight
         if (w <= 0 || h <= 0) return ""
-        val s = Regex("\\s-s\\s+(\\d+)").find(cur)?.groupValues?.get(1)?.toIntOrNull() ?: 4
-        // -m 支持含空格路径(惰性匹配到下一个 flag 或串尾)
-        val m = Regex("\\s-m\\s+(.+?)(?=\\s+-[a-zA-Z]|$)").find(cur)?.groupValues?.get(1)?.trim()
+        if ((intOption("-d") ?: -1) != -1) return ", 当前模式暂不支持内存预估"
+        var alphaSample = 1
+        while ((maxOf(w, h).toLong() + alphaSample - 1L) / alphaSample > 16L) alphaSample *= 2
+        val hasAlpha = try {
+            val probe = BitmapFactory.decodeFile(file.absolutePath, BitmapFactory.Options().apply {
+                inSampleSize = alphaSample
+                inScaled = false
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            })
+            if (probe == null) true else try { probe.hasAlpha() } finally { probe.recycle() }
+        } catch (_: Exception) {
+            true
+        } catch (_: OutOfMemoryError) {
+            true
+        }
+        val s = intOption("-s") ?: 4
+
+        // -m 支持含空格路径; 去除 shell 引号后与 CLI 的工作目录 dir 对齐。
+        val rawModel = Regex("(?:^|\\s)-m\\s+(.+?)(?=\\s+-[a-zA-Z]|$)").findAll(cur)
+            .lastOrNull()?.groupValues?.get(1)?.trim()
+        val modelArg = rawModel?.let {
+            if (it.length >= 2 && (it.first() == '\'' || it.first() == '"') && it.last() == it.first())
+                it.substring(1, it.length - 1)
+            else it
+        } ?: "models-MNN/ESRGAN-MoeSR-jp_Illustration-x4.mnn"
         var modelFile: File? = null
         var modelBytes = 0L
-        if (m != null) {
-            val f = if (m.startsWith("/")) File(m) else File(dir, m)
-            if (f.exists()) {
-                modelFile = f
-                modelBytes = f.length()
+        for (modelPath in MnnMemoryEstimator.modelCandidates(modelArg, s)) {
+            val candidate = if (modelPath.startsWith("/")) File(modelPath) else File(dir, modelPath)
+            if (candidate.isFile) {
+                modelFile = candidate
+                modelBytes = candidate.length()
+                break
             } else {
-                // 内置模型尚未解压到 dir: 读 assets 长度
                 try {
-                    assets.openFd("realsr/$m").use { modelBytes = it.length }
+                    assets.openFd("realsr/$modelPath").use { modelBytes = it.length }
+                    break
                 } catch (_: Exception) {
                 }
             }
         }
-        // 自动择优模式滑杆已隐藏: 用 <model>.tile<tag> 探测缓存值估算, 无缓存才用回落值
-        val auto = (mnnAutoTile == 1)
-        var tile = maxTileSize.coerceIn(128, 512)
-        var tileSrc = "回落值"
-        if (auto && modelFile != null) {
-            val tag = when (mnnBackend) {
-                3 -> ".cl"
-                7 -> ".vk"
-                else -> ""
-            }
+        if (modelBytes <= 0L) return ""
+
+        val backend = MnnMemoryEstimator.effectiveBackend(cur)
+        val configuredTile = MnnMemoryEstimator.normalizedTile(intOption("-t") ?: 0) ?: return ""
+        val auto = Regex("(?:^|\\s)-a(?:\\s|$|\\d)").containsMatchIn(cur)
+        // getopt's optional -a argument must be attached (-a768).
+        val autoCap = Regex("(?:^|\\s)-a(\\d+)").findAll(cur).lastOrNull()
+            ?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it in 64..8192 } ?: 1024
+        val tileCap = if (auto) minOf(configuredTile, autoCap) else configuredTile
+        val backendTag = when (backend) {
+            0 -> ".cpu"
+            3 -> ".cl"
+            7 -> ".vk"
+            else -> ""
+        }
+
+        var tile = tileCap
+        var tileSource = "回落值"
+        if (auto && modelFile != null && backendTag.isNotEmpty()) {
             try {
-                val txt = File(modelFile.absolutePath + ".tile" + tag).readText().trim()
-                // v5 "v5 <maxSafe> <margin> <rung:ms,...>" / v4 "v4 <maxSafe> <margin> <rung,...>"
-                // / v3 "v3 <tile> <rung,...>" / v2 "v2 <tile>" / v1 裸数字, 依次兼容。
-                // 注: 引擎现在会按每档实测单块耗时动态选形状(可能小于 maxSafe), 这里仍用 maxSafe
-                // 作内存估算 —— 偏保守(上界), 不会低估。
-                val cached = Regex("^v[2-5]\\s+(\\d+)").find(txt)?.groupValues?.get(1)?.toIntOrNull()
-                    ?: txt.toIntOrNull()
-                if (cached != null && cached in 64..8192) {
+                val tileText = File(modelFile.absolutePath + ".tile" + backendTag).readText().trim()
+                val cached = MnnMemoryEstimator.resolveAutoTile(tileText, tileCap, intOption("-A") ?: -1)
+                if (cached != null) {
                     tile = cached
-                    tileSrc = "探测值"
+                    tileSource = "探测值"
                 }
             } catch (_: Exception) {
             }
         }
-        val inBytes = w.toLong() * h * 3
-        val outBytes = w.toLong() * s * h * s * 3
-        val blendBytes = w.toLong() * s * h * s * 16
-        // 与 JNI 处理时预算公式一致(模型+输入+输出+混合+推理), 再乘后端运行内存放大系数:
-        // 实测 480x480/模型33MB 时基础估算 116MB vs 实际峰值 1474MB(约 ×12.7)。
-        // 放大主要来自 MNN GPU 后端(OpenCL/Vulkan): 权重多份拷贝、GPU Featuremaps 缓冲、
-        // CPU↔GPU 数据拷贝等(阿里云实践/MNN issue #2870: GPU 后端 CPU 内存反而更高)。
-        val tileBytes = tile.toLong() * tile * s * s * 3 * 4
-        val totalMB = (modelBytes + inBytes + outBytes + blendBytes + tileBytes) * 12L / 1_000_000L
-        // 单块输出缓冲(fp32, GPU 侧): 越大越易触单次分配上限(-38/-52 根因), 仅作风险提示
-        val tileOutMB = tile.toLong() * tile * s * s * 3 * 4 / 1_000_000L
-        val tileNote = if (auto) "自动择优($tileSrc$tile)" else "切块$tile"
-        return ", 预计内存约 $totalMB MB (x$s, $tileNote, 单块输出约 $tileOutMB MB, 模型 ${modelBytes / 1_000_000L}MB)"
+
+        val actualModel = modelFile ?: return ", 暂无法预估内存（模型尚未就绪）"
+        val plan = memoryPlanner.prepare(File(dir), actualModel, backend, tile, intOption("-c") ?: 0)
+            ?: return ", 暂无法预估内存（内存规划未完成）"
+        val blendEnabled = (intOption("-B") ?: 1) == 1
+        val estimate = MnnMemoryEstimator.estimatePlan(
+            width = w,
+            height = h,
+            scale = s,
+            modelBytes = modelBytes,
+            blendEnabled = blendEnabled,
+            plan = plan,
+            padding = intOption("-P") ?: intOption("-p") ?: 12,
+            reflectPadding = MnnMemoryEstimator.reflectionEnabled(cur),
+            prefetch = (intOption("-l") ?: 0) >= 1,
+            hasAlpha = hasAlpha,
+        ) ?: return ""
+        val tileNote = if (auto && tileSource != "探测值") "自动切块上限${plan.tile}"
+            else "切块${plan.tile}"
+        val backendName = when (plan.backend) { 0 -> "CPU"; 3 -> "OpenCL"; 7 -> "Vulkan"; else -> "MNN" }
+        val alphaNote = if (hasAlpha) ", 透明通道按上限计" else ""
+        return ", 预计内存约 ${estimate.totalMb} MB（模型内存规划, $backendName, x$s, $tileNote, " +
+            "单块输出约 ${estimate.tileOutputMb} MB$alphaNote）"
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: Exception) {
-        return ""
+        Log.w("MnnMemoryEstimate", "Memory planning failed", e)
+        return ", 暂无法预估内存"
     }
 }
 
@@ -684,39 +671,61 @@ internal fun MainActivity.updateImage(path: String, text: String, keepScreen: Bo
     Log.i("saveInputImage", "runOnUiThread")
     val file = File(path)
     runOnUiThread {
+        cancelMemoryEstimate()
+        memoryEstimateInput = null
+        imageRevision++
         if (file.exists()) {
             if (file.isDirectory) {
-                if ((file.listFiles()?.size ?: 0) > 0) {
-                    showImagePreview = true
-                    imagePath = file.listFiles()!![0].path
+                val firstImage = file.listFiles()?.firstOrNull()
+                if (firstImage != null) {
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeFile(firstImage.absolutePath, bounds)
+                    previewUnavailable = bounds.outWidth <= 0 || bounds.outHeight <= 0
+                    showImagePreview = !previewUnavailable
+                    imagePath = firstImage.path
                     Log.i("saveInputImage", "finish, directory")
                 } else {
+                    previewUnavailable = false
                     showImagePreview = false
                     Log.i("saveInputImage", "finish, empty directory")
                 }
                 log = text
             } else {
-                showImagePreview = true
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(path, bounds)
+                previewUnavailable = bounds.outWidth <= 0 || bounds.outHeight <= 0
+                showImagePreview = !previewUnavailable
                 imagePath = path
                 // 仅在选中输入图片时估算内存; 处理完成后显示输出图不估算(避免对输出图重复放大)
-                log = getImageResolution(file, text) + if (withEstimate) estimateMemorySuffix(file) else ""
+                log = getImageResolution(file, text)
+                memoryEstimateBase = log
+                memoryEstimateInput = if (withEstimate) path else null
                 Log.i("saveInputImage", "finish, file")
             }
         } else {
+            previewUnavailable = false
             Log.i("saveInputImage", "skip")
         }
     }
 }
 
 internal fun MainActivity.showImage(file: File?, info: String) {
+    imageRevision++
+    cancelMemoryEstimate()
+    memoryEstimateInput = null
     if (file == null) {
+        previewUnavailable = false
         showImagePreview = false
         log = info
     } else if (file.exists() && !file.isDirectory) {
-        showImagePreview = true
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        previewUnavailable = bounds.outWidth <= 0 || bounds.outHeight <= 0
+        showImagePreview = !previewUnavailable
         imagePath = file.absolutePath
         log = getImageResolution(file, info)
     } else if (file.isDirectory) {
+        previewUnavailable = false
         showImagePreview = false
         val files = file.listFiles()
         if (files?.size ?: 0 < 1) {
@@ -725,6 +734,7 @@ internal fun MainActivity.showImage(file: File?, info: String) {
             log = getString(R.string.image_is_directory)
         }
     } else {
+        previewUnavailable = false
         showImagePreview = false
         log = getString(R.string.image_not_exists)
     }

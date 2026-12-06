@@ -1,0 +1,27 @@
+<resources>
+    <string name="preview_close">退出全屏</string>
+    <string name="preview_compare_position">原图显示比例</string>
+    <string name="preview_compare_loading">正在加载原图对比…</string>
+    <string name="preview_compare_unavailable">原图对比加载失败，仍可查看处理结果。</string>
+    <string name="preview_before">原图</string>
+    <string name="preview_after">处理结果</string>
+    <string name="preview_unavailable">此图片格式无法预览，但仍可继续处理</string>
+    <string name="preview_fullscreen">全屏对比</string>
+    <string name="file_saving">正在保存图片…</string>
+    <string name="file_importing">正在导入第 %1$d / %2$d 张图片…</string>
+    <string name="file_wait_for_task">请等待当前操作结束后再导入图片。</string>
+    <string name="home_input">输入图片</string>
+    <string name="home_input_selected">已选择图片</string>
+    <string name="home_task_stopped">任务已停止</string>
+    <string name="home_result_ready">处理结果已就绪 · 可全屏查看对比</string>
+    <string name="home_stop">停止</string>
+    <string name="home_share">分享</string>
+    <string name="home_more">更多</string>
+    <string name="home_hide_log">收起诊断日志</string>
+    <string name="home_show_log">展开诊断日志</string>
+    <string name="home_image_tools">图像工具</string>
+    <string name="home_task_files">图像与文件</string>
+    <string name="home_diagnostics">诊断工具</string>
+    <string name="file_sharing">正在准备分享图片…</string>
+    <string name="file_assets_failed">资源准备失败，请检查剩余空间后重启应用。</string>
+</resources>

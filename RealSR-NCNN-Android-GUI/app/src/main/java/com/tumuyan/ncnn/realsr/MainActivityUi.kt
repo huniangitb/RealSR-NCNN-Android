@@ -6,25 +6,35 @@ import android.app.Activity
 import androidx.activity.compose.BackHandler
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.PointF
-import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.text.ClickableText
 import androidx.compose.foundation.shape.CircleShape
@@ -32,34 +42,43 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.IntOffset
-import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.layout.ContentScale
 import kotlin.math.roundToInt
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
-import com.davemorrissey.labs.subscaleview.ImageSource
-import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.IconButton
@@ -70,10 +89,12 @@ import top.yukonga.miuix.kmp.basic.SmallTopAppBar
 import top.yukonga.miuix.kmp.basic.SnackbarHost
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.extended.Close
-import top.yukonga.miuix.kmp.icon.extended.Home
-import top.yukonga.miuix.kmp.icon.extended.Info
-import top.yukonga.miuix.kmp.icon.extended.Settings
+import top.yukonga.miuix.kmp.icon.symbol.Close1
+import top.yukonga.miuix.kmp.icon.symbol.HomeScreen
+import top.yukonga.miuix.kmp.icon.symbol.Info
+import top.yukonga.miuix.kmp.icon.symbol.Settings
+import top.yukonga.miuix.kmp.symbol.rememberSymbolPainter
+import top.yukonga.miuix.kmp.symbol.toImageVector
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
 import top.yukonga.miuix.kmp.basic.TopAppBar
@@ -86,7 +107,12 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.runtime.rememberCoroutineScope
 import kotlinx.coroutines.launch
-import androidx.compose.runtime.LaunchedEffect
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.delay
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.lazy.LazyColumn
@@ -101,15 +127,42 @@ import java.io.File
 
 @Composable
 internal fun MainActivity.MainScreen() {
+    val memoryCommand = command?.getOrNull(selectCommand)?.let {
+        CommandParams.buildMnnsrCommand(it, mnnsrOptions())
+    }
+    LaunchedEffect(memoryEstimateInput, memoryCommand, assetsReady, busy, fileOperationActive, imageRevision) {
+        if (busy || fileOperationActive) cancelMemoryEstimate()
+        else if (memoryEstimateInput != null && assetsReady) refreshMemoryEstimate()
+    }
     val pagerState = rememberPagerState(pageCount = { 3 })
     val coroutineScope = rememberCoroutineScope()
+    val homeIcon = remember { MiuixIcons.Symbol.HomeScreen.toImageVector() }
+    val settingsIcon = remember { MiuixIcons.Symbol.Settings.toImageVector() }
+    val infoIcon = remember { MiuixIcons.Symbol.Info.toImageVector() }
+    var navigationTarget by remember { mutableStateOf<Int?>(null) }
+    var navigationJob by remember { mutableStateOf<Job?>(null) }
+    var navigationRequestId by remember { mutableIntStateOf(0) }
+    val selectedPage = navigationTarget ?: pagerState.currentPage
+    val selectPage: (Int) -> Unit = { page ->
+        val requestId = navigationRequestId + 1
+        navigationRequestId = requestId
+        navigationJob?.cancel()
+        navigationTarget = page
+        navigationJob = coroutineScope.launch {
+            try {
+                pagerState.scrollToPage(page)
+            } finally {
+                if (navigationRequestId == requestId) navigationTarget = null
+            }
+        }
+    }
     // 返回键: 全屏预览优先退出全屏; 否则停在非首页时先回主页(对应 miuix demo 的 MainScreenBackHandler),
     // 避免在"设置/关于"页按返回直接退出应用。
-    BackHandler(enabled = previewFullscreen || pagerState.currentPage != 0) {
+    BackHandler(enabled = previewFullscreen || selectedPage != 0) {
         if (previewFullscreen) {
             previewFullscreen = false
         } else {
-            coroutineScope.launch { pagerState.animateScrollToPage(0) }
+            selectPage(0)
         }
     }
     val view = LocalView.current
@@ -140,7 +193,7 @@ internal fun MainActivity.MainScreen() {
             val containerWidth = maxWidth
             val containerHeight = maxHeight
             val isWideScreen = containerWidth >= 840.dp ||
-                (containerWidth >= 600.dp && containerHeight / containerWidth < 1.2f)
+                (containerWidth >= 600.dp && containerWidth > 0.dp && containerHeight / containerWidth < 1.2f)
             // 侧栏展开阈值与 demo 的 shouldExpandNavigationRail 一致(宽度 >= 1200dp)
             val expandRail = containerWidth >= 1200.dp
             Scaffold(
@@ -150,21 +203,21 @@ internal fun MainActivity.MainScreen() {
             bottomBar = {
                 if (!isWideScreen) NavigationBar {
                     NavigationBarItem(
-                        selected = pagerState.targetPage == 0,
-                        onClick = { coroutineScope.launch { pagerState.animateScrollToPage(0) } },
-                        icon = MiuixIcons.Home,
+                        selected = selectedPage == 0,
+                        onClick = { selectPage(0) },
+                        icon = homeIcon,
                         label = getString(R.string.nav_home),
                     )
                     NavigationBarItem(
-                        selected = pagerState.targetPage == 1,
-                        onClick = { coroutineScope.launch { pagerState.animateScrollToPage(1) } },
-                        icon = MiuixIcons.Settings,
+                        selected = selectedPage == 1,
+                        onClick = { selectPage(1) },
+                        icon = settingsIcon,
                         label = getString(R.string.setting),
                     )
                     NavigationBarItem(
-                        selected = pagerState.targetPage == 2,
-                        onClick = { coroutineScope.launch { pagerState.animateScrollToPage(2) } },
-                        icon = MiuixIcons.Info,
+                        selected = selectedPage == 2,
+                        onClick = { selectPage(2) },
+                        icon = infoIcon,
                         label = getString(R.string.nav_about),
                     )
                 }
@@ -176,8 +229,6 @@ internal fun MainActivity.MainScreen() {
                     .imePadding(),
             ) {
                 if (isWideScreen) {
-                    // miuix 的经典 rail(state=null)选中与未选中样式完全一致(同色同字重), 看不出当前页;
-                    // 传入 state 进入可展开模式后, 选中项才绘制高亮胶囊(miuix demo 的做法)。
                     val railState = rememberNavigationRailState(
                         initialValue = if (expandRail) NavigationRailValue.Expanded else NavigationRailValue.Collapsed,
                     )
@@ -185,9 +236,9 @@ internal fun MainActivity.MainScreen() {
                         if (expandRail) railState.expand() else railState.collapse()
                     }
                     NavigationRail(state = railState) {
-                        NavigationRailItem(selected = pagerState.targetPage == 0, onClick = { coroutineScope.launch { pagerState.animateScrollToPage(0) } }, icon = MiuixIcons.Home, label = getString(R.string.nav_home))
-                        NavigationRailItem(selected = pagerState.targetPage == 1, onClick = { coroutineScope.launch { pagerState.animateScrollToPage(1) } }, icon = MiuixIcons.Settings, label = getString(R.string.setting))
-                        NavigationRailItem(selected = pagerState.targetPage == 2, onClick = { coroutineScope.launch { pagerState.animateScrollToPage(2) } }, icon = MiuixIcons.Info, label = getString(R.string.nav_about))
+                        NavigationRailItem(selected = selectedPage == 0, onClick = { selectPage(0) }, icon = homeIcon, label = getString(R.string.nav_home))
+                        NavigationRailItem(selected = selectedPage == 1, onClick = { selectPage(1) }, icon = settingsIcon, label = getString(R.string.setting))
+                        NavigationRailItem(selected = selectedPage == 2, onClick = { selectPage(2) }, icon = infoIcon, label = getString(R.string.nav_about))
                     }
                 }
                 // Tab 容器: HorizontalPager(与 miuix demo 一致) — 连续滑动过渡,
@@ -196,10 +247,12 @@ internal fun MainActivity.MainScreen() {
                     modifier = Modifier
                         .weight(1f)
                         .then(if (isWideScreen) Modifier.navigationBarsPadding() else Modifier)
-                        .padding(padding),
+                        .padding(padding)
+                        .consumeWindowInsets(padding),
                 ) {
                     HorizontalPager(
                         state = pagerState,
+                        overscrollEffect = null,
                         verticalAlignment = Alignment.Top,
                         modifier = Modifier.fillMaxSize(),
                     ) { page ->
@@ -213,8 +266,13 @@ internal fun MainActivity.MainScreen() {
             }
             }
         }
-        // 全屏预览覆盖层(类似视频全屏:覆盖整个窗口)
-        if (previewFullscreen) {
+        // Keep the overlay composed while its exit transition runs.  This also avoids
+        // abruptly tearing down the zoomable image when the user presses Back or Close.
+        AnimatedVisibility(
+            visible = previewFullscreen,
+            enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.96f, animationSpec = tween(180)),
+            exit = fadeOut(tween(160)) + scaleOut(targetScale = 0.96f, animationSpec = tween(160)),
+        ) {
             FullscreenPreviewOverlay()
         }
     }
@@ -225,7 +283,7 @@ internal fun MainActivity.MainScreen() {
  * MAX_COMPARE_BITMAP_SIZE(硬件纹理上限), 避免 "trying to draw too large bitmap" 崩溃。
  * @return (位图, 降采样比例 = 位图宽 / 原处理后图片宽)
  */
-private fun MainActivity.decodeScaledCompareBitmap(inputPath: String, outputPath: String): Pair<Bitmap, Float>? {
+private fun decodeScaledCompareBitmap(inputPath: String, outputPath: String): Pair<Bitmap, Float>? {
     // 读取处理后图片尺寸(仅边界, 不分配内存)
     val outOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeFile(outputPath, outOpts)
@@ -241,202 +299,246 @@ private fun MainActivity.decodeScaledCompareBitmap(inputPath: String, outputPath
     val inOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeFile(inputPath, inOpts)
     if (inOpts.outWidth <= 0 || inOpts.outHeight <= 0) return null
-    // inSampleSize 粗解码避免 OOM, 再精确缩放到目标尺寸
+    // 输入与输出的长宽比可能不同, 两个方向都限制后才做精确缩放。
+    val maxDecodeDimension = (maxOf(targetW, targetH) * 2).coerceAtMost(maxDim)
     var sampleSize = 1
-    while (inOpts.outWidth / (sampleSize * 2) >= targetW * 2 &&
-        inOpts.outHeight / (sampleSize * 2) >= targetH * 2
+    while (
+        inOpts.outWidth / sampleSize > maxDecodeDimension ||
+        inOpts.outHeight / sampleSize > maxDecodeDimension
     ) {
         sampleSize *= 2
     }
     val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
     val inBmp = BitmapFactory.decodeFile(inputPath, decodeOpts) ?: return null
-    val scaled = Bitmap.createScaledBitmap(inBmp, targetW, targetH, true)
-    if (scaled !== inBmp) inBmp.recycle()
-    return Pair(scaled, ratio)
+    var scaled: Bitmap? = null
+    try {
+        scaled = Bitmap.createScaledBitmap(inBmp, targetW, targetH, true)
+        return Pair(scaled, ratio)
+    } finally {
+        if (scaled !== inBmp) inBmp.recycle()
+    }
 }
 
 /** 全屏预览覆盖层:黑底全窗口显示处理结果, 支持左右拖动虚线对比处理前后图片 */
 @Composable
 private fun MainActivity.FullscreenPreviewOverlay() {
-    var dividerX by remember { mutableFloatStateOf(-1f) }
+    val previewPath = imagePath
+    val inputPath = File(dir, "input.png").absolutePath
+    val outputPath = File(dir, "output.png").absolutePath
+    val transitionSnapshot = previewTransitionBitmap
+    var showTransitionSnapshot by remember(transitionSnapshot) {
+        mutableStateOf(transitionSnapshot != null)
+    }
+    var fullscreenImageReady by remember(previewPath) { mutableStateOf(false) }
+    LaunchedEffect(transitionSnapshot, fullscreenImageReady) {
+        val snapshot = transitionSnapshot ?: return@LaunchedEffect
+        if (!fullscreenImageReady) {
+            delay(1_600)
+            if (!fullscreenImageReady) {
+                showTransitionSnapshot = false
+                delay(240)
+                if (previewTransitionBitmap === snapshot) {
+                    previewTransitionBitmap = null
+                    snapshot.recycle()
+                }
+                return@LaunchedEffect
+            }
+        }
+        showTransitionSnapshot = false
+        delay(240)
+        if (previewTransitionBitmap === snapshot) {
+            previewTransitionBitmap = null
+            snapshot.recycle()
+        }
+    }
+    DisposableEffect(transitionSnapshot) {
+        onDispose {
+            val snapshot = transitionSnapshot
+            if (snapshot != null && previewTransitionBitmap === snapshot) {
+                previewTransitionBitmap = null
+                snapshot.recycle()
+            }
+        }
+    }
+    var dividerFraction by remember { mutableFloatStateOf(0.5f) }
     var previewWidth by remember { mutableIntStateOf(0) }
-    // 记录底层 view 的缩放/平移, 用于 Canvas 同步绘制处理前图片(同步拖动)。
-    // 0 / (0,0) 表示"底层还没报过状态", 绘制时回退到 fit 理论值。
-    var bottomScale by remember { mutableFloatStateOf(0f) }
-    var bottomCenter by remember { mutableStateOf(PointF(0f, 0f)) }
-    // 底层 view 引用: Canvas 绘制时实时读取 scale/center, 避免依赖回调时序导致错位
-    var bottomView by remember { mutableStateOf<SubsamplingScaleImageView?>(null) }
-    // 静态降采样对比位图(≤2048, 防超大位图崩溃) + 降采样比例
-    val compareData = remember(dir, outputFile, imagePath) {
-        val inFile = File(dir + "/input.png")
-        val outFile = File(dir + "/output.png")
-        if (inFile.exists() && outFile.exists()) {
-            decodeScaledCompareBitmap(inFile.absolutePath, outFile.absolutePath)
-        } else null
+    val previewViewRef = remember { arrayOfNulls<ComparisonPreviewContainer>(1) }
+    var compareData by remember(inputPath, outputPath, previewPath, imageRevision) {
+        mutableStateOf<Pair<Bitmap, Float>?>(null)
+    }
+    var comparisonLoading by remember(inputPath, outputPath, previewPath, imageRevision) {
+        mutableStateOf(true)
+    }
+    LaunchedEffect(inputPath, outputPath, previewPath, imageRevision) {
+        var decoded: Pair<Bitmap, Float>? = null
+        try {
+            withContext(Dispatchers.IO) {
+                // Keep ownership here even if cancellation discards withContext's return value.
+                decoded = decodeScaledCompareBitmap(inputPath, outputPath)
+            }
+            compareData = decoded
+            comparisonLoading = false
+            awaitCancellation()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: RuntimeException) {
+            comparisonLoading = false
+        } catch (_: OutOfMemoryError) {
+            comparisonLoading = false
+        } finally {
+            val bitmap = decoded?.first
+            val view = previewViewRef[0]
+            if (view?.comparisonBitmap === bitmap) view?.comparisonBitmap = null
+            bitmap?.recycle()
+        }
     }
     val compareBitmap = compareData?.first
     val compareRatio = compareData?.second ?: 1f
-    val imgW = compareBitmap?.width ?: 0
-    val imgH = compareBitmap?.height ?: 0
-    // 处理后图片原始尺寸(用于 fit 缩放换算)
-    val outW = if (compareRatio > 0f) (imgW / compareRatio).toInt() else 0
-    val outH = if (compareRatio > 0f) (imgH / compareRatio).toInt() else 0
+    val comparisonDescription = getString(R.string.preview_compare_position)
+    val comparisonInteraction = remember { MutableInteractionSource() }
+    val comparisonFocused by comparisonInteraction.collectIsFocusedAsState()
+    val handleWidthPx = with(LocalDensity.current) { 48.dp.toPx() }
+    val handleLeft = {
+        (dividerFraction * previewWidth - handleWidthPx / 2f)
+            .coerceIn(0f, (previewWidth - handleWidthPx).coerceAtLeast(0f))
+    }
+    val setDividerFraction: (Float) -> Unit = { fraction ->
+        dividerFraction = fraction.coerceIn(0f, 1f)
+        previewViewRef[0]?.dividerX = dividerFraction * previewWidth
+    }
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
             .onSizeChanged {
                 previewWidth = it.width
-                if (dividerX < 0f) dividerX = it.width / 2f
+                previewViewRef[0]?.dividerX = dividerFraction * it.width
             },
     ) {
-        // 底层:处理后图片, SubsamplingScaleImageView 分块渲染(支持超大图), 可交互缩放平移;
-        // 通过 OnStateChangedListener 暴露 scale+center, 供对比层同步拖动
         AndroidView(
-            factory = { ctx ->
-                SubsamplingScaleImageView(ctx).apply {
-                    setMinimumDpi(40)
-                }
-            },
+            factory = { ctx -> ComparisonPreviewContainer(ctx) },
             update = { view ->
-                bottomView = view
-                // 图片加载完成后主动同步一次初始 scale/center,
-                // 避免进入全屏时对比层因初始状态未同步而显示空白
-                view.setOnImageEventListener(object : SubsamplingScaleImageView.OnImageEventListener {
-                    override fun onReady() {
-                        bottomScale = view.getScale()
-                        view.getCenter()?.let { bottomCenter = PointF(it.x, it.y) }
-                    }
-
-                    override fun onImageLoaded() {
-                        bottomScale = view.getScale()
-                        view.getCenter()?.let { bottomCenter = PointF(it.x, it.y) }
-                    }
-
-                    override fun onPreviewLoadError(e: Exception?) {}
-                    override fun onImageLoadError(e: Exception?) {}
-                    override fun onTileLoadError(e: Exception?) {}
-                    override fun onPreviewReleased() {}
-                })
-                val path = imagePath
-                if (path != null && File(path).exists()) {
-                    view.setImage(ImageSource.uri(path))
-                }
-                // 底层缩放/平移变化时同步到状态, 供 Canvas 绘制处理前图片
-                // 注意: 库回调里的 PointF 可能被复用, 必须**拷贝**再存, 否则状态引用不变
-                // (数据类/引用相等) → Compose 认为没变化, 对比层不重绘。
-                view.setOnStateChangedListener(object : SubsamplingScaleImageView.OnStateChangedListener {
-                    override fun onScaleChanged(newScale: Float, origin: Int) {
-                        bottomScale = newScale
-                        view.getCenter()?.let { bottomCenter = PointF(it.x, it.y) }
-                    }
-
-                    override fun onCenterChanged(newCenter: PointF, origin: Int) {
-                        bottomScale = view.getScale()
-                        bottomCenter = PointF(newCenter.x, newCenter.y)
-                    }
-                })
+                previewViewRef[0] = view
+                if (previewPath != null) view.setImagePath(previewPath, imageRevision)
+                view.onImageReady = { fullscreenImageReady = true }
+                view.comparisonBitmap = compareBitmap
+                view.comparisonRatio = compareRatio
+                view.dividerX = dividerFraction * previewWidth
             },
-            // 离开组合(退出全屏)时释放解码器与分块位图, 不等 GC
-            onRelease = { view -> view.recycle() },
+            onRelease = { view ->
+                previewViewRef[0] = null
+                view.onImageReady = null
+                view.release()
+            },
             modifier = Modifier.fillMaxSize(),
         )
-        if (compareBitmap != null && outW > 0 && outH > 0) {
-            // 对比层:处理前图片用 Compose Canvas 绘制(无触摸拦截, 触摸穿透到底层),
-            // 按底层 view 的 scale/center 同步缩放平移, 保证两图始终对齐(同步拖动);
-            // 绘制时按可见区域裁剪(降采样位图 ≤2048, 不会触发超大位图崩溃)
-            Canvas(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .drawWithContent {
-                        clipRect(right = dividerX.coerceAtLeast(0f)) {
-                            this@drawWithContent.drawContent()
-                        }
-                    },
+        if (transitionSnapshot != null) {
+            AnimatedVisibility(
+                visible = showTransitionSnapshot,
+                enter = fadeIn(tween(0)),
+                exit = fadeOut(tween(240)),
             ) {
-                // getScale() 是绝对缩放(源图像素→屏幕像素比率, fit 时即为 fitScale)。
-                // **在这里读 bottomScale / bottomCenter 是绘制依赖的全部意义**: 这两个状态由
-                // onScaleChanged/onCenterChanged 更新, 绘制 lambda 读取它们后, 底层拖动/缩放
-                // 才会让 Compose 主动失效并重绘对比层(此前只写不读, 能否重绘取决于底层 View
-                // 的失效是否恰好传播到 ComposeView —— 属实现细节, 不可依赖)。
-                // 状态尚未上报时依次回退: 底层 view 的实时值 → fit 理论值(避免初始帧错位)。
-                val stateScale = bottomScale
-                val stateCenter = bottomCenter
-                val liveScale = stateScale.takeIf { it > 0f }
-                    ?: bottomView?.getScale()?.takeIf { it > 0f }
-                    ?: minOf(size.width / outW, size.height / outH)
-                val liveCenter = if (stateCenter.x > 0f || stateCenter.y > 0f) stateCenter
-                    else bottomView?.getCenter() ?: PointF(outW / 2f, outH / 2f)
-                // 对比位图已降采样(尺寸 = output * compareRatio), 绘制缩放需除以 compareRatio,
-                // 使显示尺寸与处理后图片完全一致(等比对齐)
-                val scale = liveScale / compareRatio
-                val canvasCx = liveCenter.x * compareRatio
-                val canvasCy = liveCenter.y * compareRatio
-                val left = size.width / 2f - canvasCx * scale
-                val top = size.height / 2f - canvasCy * scale
-                // 可见区域对应的源图片范围, 只绘制可见部分
-                val srcLeft = ((0f - left) / scale).coerceIn(0f, imgW.toFloat())
-                val srcTop = ((0f - top) / scale).coerceIn(0f, imgH.toFloat())
-                val srcRight = ((size.width - left) / scale).coerceIn(0f, imgW.toFloat())
-                val srcBottom = ((size.height - top) / scale).coerceIn(0f, imgH.toFloat())
-                if (srcRight > srcLeft && srcBottom > srcTop) {
-                    drawImage(
-                        image = compareBitmap.asImageBitmap(),
-                        srcOffset = IntOffset(srcLeft.toInt(), srcTop.toInt()),
-                        srcSize = IntSize(
-                            (srcRight - srcLeft).toInt(),
-                            (srcBottom - srcTop).toInt(),
-                        ),
-                        dstOffset = IntOffset(
-                            (left + srcLeft * scale).toInt(),
-                            (top + srcTop * scale).toInt(),
-                        ),
-                        dstSize = IntSize(
-                            ((srcRight - srcLeft) * scale).toInt().coerceAtLeast(1),
-                            ((srcBottom - srcTop) * scale).toInt().coerceAtLeast(1),
-                        ),
-                    )
-                }
+                Image(
+                    bitmap = transitionSnapshot.asImageBitmap(),
+                    contentDescription = null,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize(),
+                )
             }
-            // 虚线 + 拖动手柄(窄条, 只拦截水平拖动, 不干扰底层缩放)
+        }
+        if (compareBitmap != null) {
             Box(
                 modifier = Modifier
+                    .align(AbsoluteAlignment.TopLeft)
                     .fillMaxHeight()
-                    .width(40.dp)
-                    .offset { IntOffset(dividerX.roundToInt() - 20.dp.toPx().roundToInt(), 0) }
-                    .pointerInput(Unit) {
+                    .width(48.dp)
+                    .absoluteOffset { IntOffset(handleLeft().roundToInt(), 0) }
+                    .semantics {
+                        contentDescription = comparisonDescription
+                        progressBarRangeInfo = ProgressBarRangeInfo(dividerFraction, 0f..1f)
+                        setProgress { fraction ->
+                            if (!fraction.isFinite()) false
+                            else {
+                                setDividerFraction(fraction)
+                                true
+                            }
+                        }
+                    }
+                    .onKeyEvent { event ->
+                        if (event.type != KeyEventType.KeyDown) false
+                        else when (event.key) {
+                            Key.DirectionLeft -> { setDividerFraction(dividerFraction - 0.05f); true }
+                            Key.DirectionRight -> { setDividerFraction(dividerFraction + 0.05f); true }
+                            Key.MoveHome -> { setDividerFraction(0f); true }
+                            Key.MoveEnd -> { setDividerFraction(1f); true }
+                            else -> false
+                        }
+                    }
+                    .focusable(interactionSource = comparisonInteraction)
+                    .pointerInput(previewWidth) {
                         detectHorizontalDragGestures { change, dragAmount ->
                             change.consume()
-                            dividerX = (dividerX + dragAmount).coerceIn(
-                                0f, previewWidth.toFloat()
-                            )
+                            setDividerFraction(dividerFraction + dragAmount / previewWidth.coerceAtLeast(1))
                         }
                     },
             ) {
                 Box(
                     modifier = Modifier
-                        .align(Alignment.Center)
+                        .align(AbsoluteAlignment.CenterLeft)
+                        .absoluteOffset { IntOffset((dividerFraction * previewWidth - handleLeft()).roundToInt() - 1.dp.roundToPx(), 0) }
                         .width(2.dp)
                         .fillMaxHeight()
                         .background(Color.White.copy(alpha = 0.9f)),
                 )
                 Box(
                     modifier = Modifier
-                        .align(Alignment.Center)
-                        .size(24.dp)
-                        .background(Color.White, CircleShape),
+                        .align(AbsoluteAlignment.CenterLeft)
+                        .absoluteOffset { IntOffset((dividerFraction * previewWidth - handleLeft()).roundToInt() - 16.dp.roundToPx(), 0) }
+                        .size(32.dp)
+                        .background(Color.White, CircleShape)
+                        .then(if (comparisonFocused) Modifier.border(3.dp, MiuixTheme.colorScheme.primary, CircleShape) else Modifier),
                 )
             }
+            Text(
+                getString(R.string.preview_before),
+                color = Color.White,
+                modifier = Modifier
+                    .align(AbsoluteAlignment.BottomLeft)
+                    .padding(16.dp)
+                    .background(Color.Black.copy(alpha = 0.6f))
+                    .padding(8.dp),
+            )
+            Text(
+                getString(R.string.preview_after),
+                color = Color.White,
+                modifier = Modifier
+                    .align(AbsoluteAlignment.BottomRight)
+                    .padding(16.dp)
+                    .background(Color.Black.copy(alpha = 0.6f))
+                    .padding(8.dp),
+            )
+        } else {
+            Text(
+                text = getString(if (comparisonLoading) R.string.preview_compare_loading else R.string.preview_compare_unavailable),
+                color = Color.White,
+                style = MiuixTheme.textStyles.body2,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(16.dp)
+                    .background(Color.Black.copy(alpha = 0.6f))
+                    .padding(8.dp),
+            )
         }
-        // 退出全屏按钮(右上角)
         IconButton(
             onClick = { previewFullscreen = false },
             modifier = Modifier
                 .align(Alignment.TopEnd)
-                .padding(8.dp),
+                .displayCutoutPadding()
+                .padding(8.dp)
+                .size(48.dp),
             backgroundColor = Color.Black.copy(alpha = 0.5f),
         ) {
-            Icon(MiuixIcons.Close, "退出全屏", tint = Color.White)
+            Icon(painter = rememberSymbolPainter(MiuixIcons.Symbol.Close1), contentDescription = getString(R.string.preview_close), tint = Color.White)
         }
     }
 }
@@ -454,9 +556,10 @@ internal fun AdaptiveTopAppBar(
     isWideScreen: Boolean,
     scrollBehavior: ScrollBehavior,
     subtitle: String = "",
+    forceCompact: Boolean = false,
     actions: @Composable RowScope.() -> Unit = {},
 ) {
-    if (isWideScreen) {
+    if (isWideScreen || forceCompact) {
         SmallTopAppBar(
             title = title,
             subtitle = subtitle,
@@ -496,9 +599,10 @@ private fun MainActivity.AboutContent(isWideScreen: Boolean) {
                 state = listState,
                 modifier = Modifier
                     .fillMaxSize()
-                    .overScrollVertical()
+                    .overScrollVertical(onOffsetChanged = { topAppBarScrollBehavior.state.overscrollOffset = it })
                     .nestedScroll(topAppBarScrollBehavior.nestedScrollConnection),
                 contentPadding = PaddingValues(bottom = 16.dp),
+                overscrollEffect = null,
             ) {
                 item(key = "log") {
                     Card(
@@ -538,7 +642,7 @@ private fun MainActivity.AboutContent(isWideScreen: Boolean) {
                                 .fillMaxWidth()
                                 .padding(12.dp),
                             style = MiuixTheme.textStyles.button.copy(
-                                color = MiuixTheme.colorScheme.onSurfaceVariantActions,
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                             ),
                         )
                     }
@@ -561,7 +665,7 @@ private fun MainActivity.AboutContent(isWideScreen: Boolean) {
                             Text(
                                 text = getString(R.string.about_add_model_body),
                                 style = MiuixTheme.textStyles.body2.copy(
-                                    color = MiuixTheme.colorScheme.onSurfaceVariantActions,
+                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                                 ),
                             )
                         }
@@ -570,6 +674,7 @@ private fun MainActivity.AboutContent(isWideScreen: Boolean) {
             }
             VerticalScrollBar(
                 adapter = rememberScrollBarAdapter(listState),
+                topAppBarScrollBehavior = topAppBarScrollBehavior,
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
                     .fillMaxHeight(),

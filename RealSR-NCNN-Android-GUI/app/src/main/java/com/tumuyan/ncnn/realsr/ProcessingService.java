@@ -176,6 +176,11 @@ public class ProcessingService extends Service {
 
     public synchronized long startTask(String command, String workingDir, int notifySetting,
             ImageProcessor.ProcessCallback callback) {
+        return startTask(command, workingDir, notifySetting, callback, null);
+    }
+
+    public synchronized long startTask(String command, String workingDir, int notifySetting,
+            ImageProcessor.ProcessCallback callback, Runnable beforeProcess) {
         final long taskId = currentTaskId + 1;
         currentTaskId = taskId;
         this.notifySetting = notifySetting;
@@ -241,7 +246,7 @@ public class ProcessingService extends Service {
                     callback.onError(error);
                 }
             }
-        });
+        }, beforeProcess);
         return taskId;
     }
 

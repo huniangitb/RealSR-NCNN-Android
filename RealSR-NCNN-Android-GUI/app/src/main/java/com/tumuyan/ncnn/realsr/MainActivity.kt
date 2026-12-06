@@ -12,17 +12,16 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.IBinder
 import android.util.Log
-import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -32,13 +31,9 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.tumuyan.ncnn.realsr.ui.AppTheme
 import top.yukonga.miuix.kmp.basic.SnackbarHostState
-import top.yukonga.miuix.kmp.icon.extended.More
-import java.io.BufferedReader
 import java.io.File
-import java.io.InputStreamReader
 import java.util.ArrayList
 import java.util.HashSet
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
@@ -67,13 +62,26 @@ class MainActivity : ComponentActivity() {
 
     internal var selectCommand by mutableStateOf(0)
     internal var log by mutableStateOf("")
+    internal val memoryPlanner = MnnMemoryPlanner()
+    internal var memoryEstimateInput by mutableStateOf<String?>(null)
+    internal var memoryEstimateBase = ""
+    internal var memoryEstimateJob: kotlinx.coroutines.Job? = null
     internal var progressText by mutableStateOf("")
+    internal var taskFeedback by mutableStateOf("")
+    internal var taskFailed by mutableStateOf(false)
     internal var busy by mutableStateOf(false)
     /** 图片处理成功后才可分享(之前置灰) */
     internal var shareEnabled by mutableStateOf(false)
     /** 全屏预览(类似视频全屏:隐藏系统栏, 覆盖全窗口) */
     internal var previewFullscreen by mutableStateOf(false)
+    /** Captured home preview used as an immediate visual bridge while fullscreen tiles load. */
+    internal var previewTransitionBitmap by mutableStateOf<Bitmap?>(null)
     internal var imagePath by mutableStateOf<String?>(null)
+    internal var imageRevision by mutableStateOf(0L)
+    internal var previewUnavailable by mutableStateOf(false)
+    internal var fileOperationText by mutableStateOf("")
+    internal var fileOperationJob: kotlinx.coroutines.Job? = null
+    internal val fileOperationActive: Boolean get() = fileOperationText.isNotEmpty()
     internal var showImagePreview by mutableStateOf(false)
     /**
      * 是否已选输入图片(单图 = input.png 文件, 多图 = input.png/ 目录内有图)。
@@ -87,6 +95,7 @@ class MainActivity : ComponentActivity() {
      * 首次安装/升级后要拷 369MB, 放主线程会 ANR。
      */
     internal var assetsReady by mutableStateOf(false)
+    internal var assetsPreparationFailed by mutableStateOf(false)
 
     /** 当前隐藏的程序集合与"使用自定义备注"开关(命令列表按它们过滤) */
     internal var hiddenPrograms: Set<String> = emptySet()
@@ -135,19 +144,19 @@ class MainActivity : ComponentActivity() {
     internal var notify = 0
     internal var dirOutputFormat = 0
     internal var tileSize = 0
-    internal var maxTileSize = 256
-    internal var decensor = false
+    internal var maxTileSize by mutableStateOf(256)
+    internal var decensor by mutableStateOf(false)
     internal var useCPU = false
-    internal var mnnBackend = 3
-    internal var mnnsrLoadOpt = 0
+    internal var mnnBackend by mutableStateOf(3)
+    internal var mnnsrLoadOpt by mutableStateOf(0)
     // GPU 算子调优档位(全局, 所有 mnnsr 模型生效): 取值见 CommandParams.TUNE_*, 默认 FAST
-    internal var mnnTuneMode = CommandParams.DEFAULT_TUNE_MODE
-    // 最大切块自动择优: 0=手动固定(默认, 保守, 用 maxTileSize)/1=自动探测(-a)
-    internal var mnnAutoTile = 0
+    internal var mnnTuneMode by mutableStateOf(CommandParams.DEFAULT_TUNE_MODE)
+    // 最大切块自动择优: 0=手动固定(用 maxTileSize)/1=自动探测(-a, 默认)
+    internal var mnnAutoTile by mutableStateOf(1)
     // 自动择优的显存余量档(透传 -A): -1=自适应(默认)/0=不扣/1=扣1档/2=扣2档
-    internal var mnnAutoTileMargin = -1
+    internal var mnnAutoTileMargin by mutableStateOf(-1)
     // 缩小插值核(透传 -I): 0=AREA(默认)/1=LANCZOS4/2=CUBIC; 仅"模型倍率 > 目标倍率"时生效
-    internal var mnnDownscaleInterp = 0
+    internal var mnnDownscaleInterp by mutableStateOf(0)
     internal var keepScreen = false
     internal var prePng = true
     internal var preFrame = true
@@ -301,6 +310,7 @@ class MainActivity : ComponentActivity() {
                 )
             }
             assetsReady = released
+            assetsPreparationFailed = !released
             if (released) {
                 sp.edit().putInt("version", BuildConfig.VERSION_CODE).apply()
             } else {
@@ -317,6 +327,14 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         activityStateSaved = false
+        reloadSettingsFromPreferences()
+        if (completionReplayNeeded && isBound) {
+            completionReplayNeeded = false
+            processingService?.replayFinishedTask()
+        }
+    }
+
+    internal fun reloadSettingsFromPreferences() {
         formats = resources.getStringArray(R.array.format)
         val sp = getSharedPreferences("config", Activity.MODE_PRIVATE)
         tileSize = sp.getInt("tileSize", 0)
@@ -329,7 +347,7 @@ class MainActivity : ComponentActivity() {
         mnnBackend = sp.getInt("mnnBackend", 3)
         mnnsrLoadOpt = sp.getInt("mnnsrLoadOpt", 0)
         mnnTuneMode = sp.getInt("mnnTuneMode", CommandParams.DEFAULT_TUNE_MODE)
-        mnnAutoTile = sp.getInt("mnnAutoTile", 0)
+        mnnAutoTile = sp.getInt("mnnAutoTile", 1)
         mnnAutoTileMargin = sp.getInt("mnnAutoTileMargin", -1)
         mnnDownscaleInterp = sp.getInt("mnnsrDownscaleInterp", 0)
         // 旧版按模型调优键已不适配全局档位, 直接清空
@@ -347,17 +365,7 @@ class MainActivity : ComponentActivity() {
 
         savePath = sp.getString("savePath", "") ?: ""
         if (savePath.isEmpty()) savePath = galleryPath
-        try {
-            val file = File(savePath)
-            if (file.isFile) file.delete()
-            if (!file.exists()) file.mkdirs()
-        } catch (e: Exception) {
-            e.printStackTrace()
-        }
-        if (completionReplayNeeded && isBound) {
-            completionReplayNeeded = false
-            processingService?.replayFinishedTask()
-        }
+        refreshMemoryEstimate()
     }
 
     /**
@@ -411,6 +419,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         activityDestroyed = true
+        cancelMemoryEstimate()
         super.onDestroy()
         if (isBound) {
             // 先摘掉回调再解绑: 服务可能比 Activity 活得久, 留着就是一个指向已销毁 Activity 的引用
@@ -465,8 +474,22 @@ class MainActivity : ComponentActivity() {
         runSideEffects: Boolean,
     ) {
         busy = false
-        shareEnabled = success
+        outputSavePath = restoredTaskOutputSavePath.takeIf { restoredTaskSaveOutput }.orEmpty()
+        shareEnabled = canShareTaskOutput(
+            success = success,
+            benchmark = restoredTaskBenchmark,
+            directoryExport = restoredTaskExportDirectory,
+            commandProducesImage = restoredTaskCommand.contains("output.png"),
+            inputIsGif = restoredTaskInputIsGif,
+            outputFileExists = outputFile?.isFile == true,
+            outputGifExists = outputGif?.isFile == true,
+            savedOutputExists = restoredTaskSaveOutput && File(restoredTaskOutputSavePath).isFile,
+        )
         progressText = getString(if (success) R.string.done else R.string.notification_fail)
+        taskFailed = !success
+        taskFeedback = ProgressLogHelper().getCompletionSummary(
+            success, restoredTaskModelName, restoredTaskNcnn, elapsedMs / 1000f,
+        ) + if (error.isNotBlank()) "\n" + error.take(1000) else ""
 
         val helper = ProgressLogHelper().also { it.reset() }
         if (restoredTaskBenchmark && success) {
@@ -484,7 +507,6 @@ class MainActivity : ComponentActivity() {
 
         if (runSideEffects) {
             if (restoredTaskSaveOutput) {
-                outputSavePath = restoredTaskOutputSavePath
                 if (File(outputSavePath).exists()) checkSaveOutput()
                 else showSnackbar(getString(R.string.output_not_exits))
             } else if (restoredTaskExportDirectory && inputFile?.isDirectory == true) {
@@ -497,11 +519,15 @@ class MainActivity : ComponentActivity() {
         }
 
         if (restoredTaskCommand.contains("output.png")) {
+            val gifFrames = outputFile?.takeIf { restoredTaskInputIsGif && it.isDirectory }
+                ?.listFiles()
+                ?.filter { it.isFile }
+                ?.sortedBy { it.name }
+                .orEmpty()
             when {
                 outputFile?.isFile == true -> updateImage(outputFile!!.path, "${getString(R.string.hr)}\n$log", false)
-                restoredTaskInputIsGif && outputFile?.isDirectory == true &&
-                    (outputFile?.listFiles()?.size ?: 0) > 1 ->
-                    updateImage(outputFile!!.listFiles()!![0].path, "${getString(R.string.hr)}\n$log", false)
+                gifFrames.size > 1 ->
+                    updateImage(gifFrames.first().path, "${getString(R.string.hr)}\n$log", false)
                 else -> updateImage(dir + "/input.png", "${getString(R.string.lr)}\n$log", false)
             }
         } else {
@@ -511,6 +537,7 @@ class MainActivity : ComponentActivity() {
 
     /** 执行 More 菜单中的命令(兼容 runFakeCommand 伪命令) */
     internal fun runMenuCommand(q: String) {
+        if (fileOperationActive) return
         // 命令串里带 input.png 的都是"需要输入图片"的处理命令, 未选图时直接拒绝;
         // 基准测试(自带 img/PM5544.jpeg)/重置缓存/查看图片不受影响
         if (!hasInput && q.contains("input.png")) {
@@ -597,7 +624,7 @@ class MainActivity : ComponentActivity() {
         val cmd = buildMnnsrCommand(BENCH_MARK_COMMANDS[index])
         setRestorableTaskContext(cmd, true, index)
         progressLogHelper = ProgressLogHelper().also { it.reset() }
-        restoredTaskId = processingService?.startTask(cmd, dir, notify, null) ?: 0L
+        startTaskAfterMemoryPlanning(cmd)
     }
 
     private fun setRestorableTaskContext(command: String, benchmark: Boolean, benchmarkIndex: Int) {
@@ -672,6 +699,7 @@ class MainActivity : ComponentActivity() {
      * (设置页改完切回主页时主页下拉能立即同步)。
      */
     internal fun applySelectCommand(index: Int) {
+        if (command?.getOrNull(index) == null) return
         selectCommand = index
         getSharedPreferences("config", MODE_PRIVATE).edit().putInt("selectCommand", index).apply()
     }
@@ -701,10 +729,15 @@ class MainActivity : ComponentActivity() {
                 this, arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), MY_PERMISSIONS_REQUEST
             )
         } else {
-            val file = File(savePath)
-            if (file.isFile) file.delete()
-            if (!file.exists()) file.mkdirs()
+            ensureSaveDirectory()
         }
+    }
+
+    /** Ensure an export target exists immediately before a task can write into it. */
+    private fun ensureSaveDirectory(): Boolean {
+        val file = File(savePath)
+        if (file.isFile) return false
+        return file.isDirectory || file.mkdirs()
     }
 
     override fun onRequestPermissionsResult(
@@ -713,6 +746,8 @@ class MainActivity : ComponentActivity() {
         if (requestCode == MY_PERMISSIONS_REQUEST) {
             if (grantResults[0] != PackageManager.PERMISSION_GRANTED) {
                 showSnackbar("Permission Denied")
+            } else if (!ensureSaveDirectory()) {
+                showSnackbar("无法创建保存目录")
             }
         }
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
@@ -730,14 +765,7 @@ class MainActivity : ComponentActivity() {
                     for (i in 0 until clip.itemCount) imageUris.add(clip.getItemAt(i).uri)
                 }
                 if (imageUris.isEmpty() && url != null) imageUris.add(url)
-                if (imageUris.isNotEmpty()) {
-                    // 选择新图片时清理旧预览/处理状态
-                    shareEnabled = false
-                    showImagePreview = false
-                    imagePath = null
-                    previewFullscreen = false
-                    handleSelectedImages(imageUris)
-                }
+                if (imageUris.isNotEmpty()) handleSelectedImages(imageUris)
             }
         }
     }
@@ -791,6 +819,7 @@ class MainActivity : ComponentActivity() {
     }
 
     internal fun stopCommand() {
+        cancelMemoryEstimate()
         // busy/进度必须无条件复位: 旧实现只有在服务仍绑定时才清, 一旦服务异常解绑
         // (崩溃/被系统回收)用户点"停止"就无事发生, 按钮永久停在"处理中"。
         if (isBound && processingService != null) processingService?.cancelTask()
@@ -805,52 +834,18 @@ class MainActivity : ComponentActivity() {
         completionReplayNeeded = false
         busy = false
         progressText = ""
+        taskFeedback = getString(R.string.home_task_stopped)
+        taskFailed = false
     }
 
     // ==================== 命令执行 ====================
 
-    // 在主进程执行命令但是不刷新UI，也不被打断
-    fun runCommand(command: String): Boolean {
-        if (command.trim().length < 1) {
-            Log.d("run_command", "command=$command; break")
-            return false
-        }
-
-        val con = StringBuilder()
-        var result: String?
-        var exitCode = -1
-        try {
-            val processBuilder = ProcessBuilder("sh")
-            // 工作目录必须显式给: 之前只有 ./magick 前缀才 cd, 其余命令(如 "cp output.png input.png")
-            // 的相对路径会落在进程 cwd "/" 上, 静默失败却仍返回 true。
-            processBuilder.directory(File(dir))
-            processBuilder.redirectErrorStream(true)
-            val process = processBuilder.start()
-            val os = process.outputStream
-            // dir 来自应用缓存目录，参数来源可信
-            val fullCmd = "cd $dir; export LD_LIBRARY_PATH=$dir; $command"
-            os.write((fullCmd + "\n").toByteArray())
-            os.write("exit\n".toByteArray())
-            os.flush()
-            os.close()
-            val br = BufferedReader(InputStreamReader(process.inputStream))
-            while (br.readLine().also { result = it } != null) {
-                con.append(result).append('\n')
-            }
-            exitCode = process.waitFor()
-        } catch (e: Exception) {
-            e.printStackTrace()
-            Log.d("run_command", "command=$command; crash; result=$con")
-            return false
-        }
-        Log.d("run_command", "command=$command; finish; exit=$exitCode; result=$con")
-        // 返回真实成败: 调用方(如"输出→输入")据此提示, 而不是静默当作成功
-        return exitCode == 0
-    }
-
     // 主要的运行命令的方式
     @Synchronized
     fun run20(cmd: String, benchMarkMode: Boolean, sr: Boolean): Boolean {
+        if (fileOperationActive) return false
+        memoryEstimateInput = null
+        cancelMemoryEstimate()
         // 资源释放(369MB)在后台线程进行: 未完成时 CLI/模型还不存在, 直接跑只会得到
         // "No such file" 一类误导性失败。主页按钮已置灰, 这里兜住菜单命令等其它入口。
         if (!assetsReady) {
@@ -889,12 +884,12 @@ class MainActivity : ComponentActivity() {
             }
 
             busy = true
+            taskFeedback = ""
+            taskFailed = false
             shareEnabled = false
             progressText = ""
-            // 点击运行时立即清除上一次处理完成后的输出预览状态,
-            // 避免切换模型后预览仍停留在上一次处理结果(与选择图片时的清理逻辑一致)
-            showImagePreview = false
-            imagePath = null
+            // Keep the current input preview visible while the native task is running.
+            // A successful task replaces it with the output in handleTaskCompletion().
             previewFullscreen = false
             modelName = "Real-ESRGAN-anime"
             if (cmd.matches(".+\\s-m(\\s+)\\S*models-.+".toRegex())) {
@@ -947,6 +942,16 @@ class MainActivity : ComponentActivity() {
         }
         val save = exportOneFile
 
+        // Permission may have been granted after the initial activity setup, and a custom
+        // output path may have been removed while the app was paused.  Create it again
+        // before handing an export command to the native process.
+        if ((save || exportDir) && !ensureSaveDirectory()) {
+            busy = false
+            progressText = ""
+            showSnackbar("无法创建保存目录")
+            return false
+        }
+
         val builder = CommandBuilder()
         builder.append(finalCmd)
         if (save) {
@@ -986,13 +991,7 @@ class MainActivity : ComponentActivity() {
 
         if (isBound && processingService != null) {
             progressLogHelper?.reset()
-            // 确保服务为"已启动"状态: 应用销毁(解绑)后服务仍运行, 后台推理不中断
-            try {
-                startService(Intent(this, ProcessingService::class.java))
-            } catch (e: Exception) {
-                Log.w("run20", "startService failed: ${e.message}")
-            }
-            restoredTaskId = processingService?.startTask(executionCmd, dir, notify, null) ?: 0L
+            startTaskAfterMemoryPlanning(executionCmd)
         } else {
             // busy 在上面已置 true: 未绑定分支必须回滚, 否则"运行"永久禁用
             busy = false
@@ -1001,6 +1000,17 @@ class MainActivity : ComponentActivity() {
             return false
         }
         return true
+    }
+
+    private fun startTaskAfterMemoryPlanning(executionCmd: String) {
+        try {
+            startService(Intent(this, ProcessingService::class.java))
+        } catch (e: Exception) {
+            Log.w("run20", "startService failed: ${e.message}")
+        }
+        val planner = memoryPlanner
+        restoredTaskId = processingService?.startTask(executionCmd, dir, notify, null,
+            Runnable { planner.cancelAndAwaitBlocking() }) ?: 0L
     }
 
     private fun runFakeCommand(q: String?): Boolean {

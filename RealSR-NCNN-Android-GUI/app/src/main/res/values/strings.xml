@@ -113,7 +113,6 @@ https://upscale.wiki/wiki/Model_Database There are many models here. Download th
     <string name="mnn_backend">MNN backend</string>
     <string name="mnn_load_opt">Tile preloading</string>
     <string name="mnn_tune_mode">GPU operator tuning</string>
-    <string name="mnn_tune_mode_vulkan">GPU operator tuning (N/A on Vulkan)</string>
     <string name="mnn_tune_off">Off</string>
     <string name="mnn_tune_fast">FAST (recommended)</string>
     <string name="mnn_tune_normal">NORMAL</string>
@@ -127,7 +126,10 @@ https://upscale.wiki/wiki/Model_Database There are many models here. Download th
     <string name="label_clear_all">Clear All</string>
     <string name="label_custom_hint">Custom label</string>
     <string name="label_copied">Copied to clipboard</string>
-    <string name="label_imported">Imported %d items</string>
+    <plurals name="label_imported">
+        <item quantity="one">Imported %d item</item>
+        <item quantity="other">Imported %d items</item>
+    </plurals>
     <string name="label_clipboard_empty">Clipboard is empty</string>
     <string name="label_cleared">All custom labels cleared</string>
     <string-array name="format">
@@ -204,8 +206,6 @@ https://upscale.wiki/wiki/Model_Database There are many models here. Download th
         <item>real-cugan-pro-x3-noise3</item>
         <item>Anime4k-x2-ACNet-Legacy-GAN</item>
         <item>Anime4k-x4-ACNet-Legacy-GAN</item>
-        <item>Anime4k-x2-ACNet-F8B4</item>
-        <item>Anime4k-x4-ACNet-F8B4</item>
         <item>Anime4k-x2-ACNet-F8B8</item>
         <item>Anime4k-x4-ACNet-F8B8</item>
         <item>Anime4k-x2-ACNet-F8B8-HDN</item>
@@ -214,14 +214,10 @@ https://upscale.wiki/wiki/Model_Database There are many models here. Download th
         <item>Anime4k-x4-ACNet-F8B8-Box</item>
         <item>Anime4k-x2-ARNet-F8B8</item>
         <item>Anime4k-x4-ARNet-F8B8</item>
-        <item>Anime4k-x2-ARNet-F8B16</item>
-        <item>Anime4k-x4-ARNet-F8B16</item>
         <item>Anime4k-x2-ArtCNN-C4F32</item>
         <item>Anime4k-x4-ArtCNN-C4F32</item>
         <item>Anime4k-x2-FSRCNNX-F8B4</item>
         <item>Anime4k-x4-FSRCNNX-F8B4</item>
-        <item>Anime4k-x2-FSRCNNX-F16B4</item>
-        <item>Anime4k-x4-FSRCNNX-F16B4</item>
     </string-array>
     <string-array name="oriental_item">
         <item>Default</item>
@@ -236,8 +232,14 @@ https://upscale.wiki/wiki/Model_Database There are many models here. Download th
     <string name="notification_channel_alive">Background Service</string>
     <string name="notification_stop">Stop</string>
     <!-- Tuning progress: completed sessions, measured candidates, and elapsed time -->
-    <string name="tune_progress_count">Tuning: %1$d sessions complete · %2$d candidates · %3$ds</string>
-    <string name="tune_progress_ratio">Tuning: %1$d/%2$d sessions (%3$d%%) · %4$d candidates · %5$ds</string>
+    <plurals name="tune_progress_count">
+        <item quantity="one">Tuning: %1$d session complete · %2$d candidates · %3$ds</item>
+        <item quantity="other">Tuning: %1$d sessions complete · %2$d candidates · %3$ds</item>
+    </plurals>
+    <plurals name="tune_progress_ratio">
+        <item quantity="one">Tuning: %1$d/%2$d session (%3$d%%) · %4$d candidates · %5$ds</item>
+        <item quantity="other">Tuning: %1$d/%2$d sessions (%3$d%%) · %4$d candidates · %5$ds</item>
+    </plurals>
     <string name="menu_perfectpixel">PerfectPixel Fix</string>
     <string name="menu_perfectpixel1">PerfectPixel Reduce</string>
     <string name="menu_perfectpixel2">PerfectPixel 5X</string>

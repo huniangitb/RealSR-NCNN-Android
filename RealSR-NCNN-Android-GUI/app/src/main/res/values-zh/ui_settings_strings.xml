@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="ui_general_settings">通用</string>
+    <string name="ui_advanced_settings">高级设置</string>
+    <string name="ui_advanced_settings_hint">自定义命令、插值滤镜与重置</string>
+    <string name="ui_advanced_commands">自定义命令</string>
+    <string name="ui_settings_save_policy">开关和选项即时生效；修改需要保存的内容后，右下角会出现“保存”按钮。</string>
+    <string name="ui_tile_size_hint">切块边长，单位为像素。0 为自动；固定值至少为 32。修改后点“保存”应用。</string>
+    <string name="ui_tile_size_error">请输入 0（自动），或至少为 32 的整数。</string>
+    <string name="ui_tuning_requires_opencl">算子调优仅适用于 OpenCL。选择 Vulkan 时会保留已保存的档位。</string>
+    <string name="ui_interp_area">AREA（默认）</string>
+    <string name="ui_interp_lanczos">LANCZOS4（更锐）</string>
+    <string name="ui_downscale_interpolation">缩小插值</string>
+    <string name="ui_downscale_interpolation_hint">仅在模型原生倍率大于所选输出倍率时生效。</string>
+    <string name="ui_tile_manual">手动固定</string>
+    <string name="ui_tile_auto">自动择优（探测可用内存）</string>
+    <string name="ui_tile_mode">最大切块模式</string>
+    <string name="ui_margin_auto">自适应（推荐）</string>
+    <string name="ui_margin_none">不扣余量</string>
+    <string name="ui_margin_one">扣 1 档</string>
+    <string name="ui_margin_two">扣 2 档</string>
+    <string name="ui_probe_margin">探测余量</string>
+    <string name="ui_reset_confirmation">恢复处理与输出设置的默认值？自定义命令和路径将清空，模型备注与图片文件会保留。</string>
+    <string name="ui_back">返回</string>
+    <string name="ui_label_actions">模型备注操作</string>
+    <plurals name="ui_labels_changed">
+        <item quantity="other">已修改 %1$d 个模型</item>
+    </plurals>
+    <string name="ui_undo">撤销</string>
+    <string name="ui_undo_clear">撤销清空</string>
+    <string name="ui_unsaved_labels">模型备注尚未保存</string>
+    <string name="ui_unsaved_labels_hint">可以继续编辑并保存修改，或放弃修改后离开。</string>
+    <string name="ui_keep_editing">继续编辑</string>
+    <string name="ui_discard">放弃修改</string>
+</resources>

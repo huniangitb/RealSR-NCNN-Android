@@ -133,7 +133,6 @@
     <string name="mnn_backend">MNN 后端</string>
     <string name="mnn_load_opt">切块预加载</string>
     <string name="mnn_tune_mode">GPU 算子调优</string>
-    <string name="mnn_tune_mode_vulkan">GPU 算子调优(Vulkan 不可用)</string>
     <string name="mnn_tune_off">关闭</string>
     <string name="mnn_tune_fast">快速(推荐)</string>
     <string name="mnn_tune_normal">标准</string>
@@ -147,7 +146,9 @@
     <string name="label_clear_all">清除全部</string>
     <string name="label_custom_hint">自定义备注</string>
     <string name="label_copied">已复制到剪贴板</string>
-    <string name="label_imported">已导入 %d 条</string>
+    <plurals name="label_imported">
+        <item quantity="other">已导入 %d 条</item>
+    </plurals>
     <string name="label_clipboard_empty">剪贴板为空</string>
     <string name="label_cleared">已清除所有自定义备注</string>
     <!--
@@ -230,8 +231,12 @@
     <string name="notification_channel_alive">后台服务</string>
     <string name="notification_stop">停止</string>
     <!-- 调优进度: 显示已完成的 session、实测候选数与耗时 -->
-    <string name="tune_progress_count">调优中：已完成 %1$d 次 · 候选 %2$d · %3$ds</string>
-    <string name="tune_progress_ratio">调优中：%1$d/%2$d 次 (%3$d%%) · 候选 %4$d · %5$ds</string>
+    <plurals name="tune_progress_count">
+        <item quantity="other">调优中：已完成 %1$d 次 · 候选 %2$d · %3$ds</item>
+    </plurals>
+    <plurals name="tune_progress_ratio">
+        <item quantity="other">调优中：%1$d/%2$d 次 (%3$d%%) · 候选 %4$d · %5$ds</item>
+    </plurals>
     <string name="menu_perfectpixel">PerfectPixel修复</string>
     <string name="menu_perfectpixel1">PerfectPixel 缩小</string>
     <string name="menu_perfectpixel2">PerfectPixel 5X</string>

@@ -57,10 +57,17 @@ public class ProgressLogHelper {
             long seconds = Math.round(Double.parseDouble(m.group(4)));
             if (context != null) {
                 if (total > 0 && sessions <= total) {
-                    return context.getString(R.string.tune_progress_ratio, sessions, total,
-                            sessions * 100 / total, candidates, seconds);
+                    return context.getResources().getQuantityString(
+                            R.plurals.tune_progress_ratio,
+                            sessions,
+                            sessions,
+                            total,
+                            sessions * 100 / total,
+                            candidates,
+                            seconds);
                 }
-                return context.getString(R.string.tune_progress_count, sessions, candidates, seconds);
+                return context.getResources().getQuantityString(
+                        R.plurals.tune_progress_count, sessions, sessions, candidates, seconds);
             }
             return total > 0 && sessions <= total
                     ? sessions + "/" + total + " · " + candidates + " candidates"

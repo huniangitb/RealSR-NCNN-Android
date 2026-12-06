@@ -1,0 +1,27 @@
+<resources>
+    <string name="preview_close">Exit full screen</string>
+    <string name="preview_compare_position">Original image proportion</string>
+    <string name="preview_compare_loading">Loading original image for comparison…</string>
+    <string name="preview_compare_unavailable">Original image unavailable. You can still view the result.</string>
+    <string name="preview_before">Original</string>
+    <string name="preview_after">Result</string>
+    <string name="preview_unavailable">Preview is unavailable for this image</string>
+    <string name="preview_fullscreen">Full screen comparison</string>
+    <string name="file_saving">Saving image…</string>
+    <string name="file_importing">Importing image %1$d of %2$d…</string>
+    <string name="file_wait_for_task">Wait for the current operation to finish before importing images.</string>
+    <string name="home_input">Input</string>
+    <string name="home_input_selected">Image selected</string>
+    <string name="home_task_stopped">Task stopped</string>
+    <string name="home_result_ready">Result ready · Open full screen to compare</string>
+    <string name="home_stop">Stop</string>
+    <string name="home_share">Share</string>
+    <string name="home_more">More</string>
+    <string name="home_hide_log">Hide diagnostic log</string>
+    <string name="home_show_log">Show diagnostic log</string>
+    <string name="home_image_tools">Image tools</string>
+    <string name="home_task_files">Images and files</string>
+    <string name="home_diagnostics">Diagnostics</string>
+    <string name="file_sharing">Preparing image to share…</string>
+    <string name="file_assets_failed">Resources could not be prepared. Check free space and restart the app.</string>
+</resources>

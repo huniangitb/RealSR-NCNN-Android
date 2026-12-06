@@ -69,8 +69,6 @@ public class CommandListManager {
             "./realcugan-ncnn -i input.png -o output.png  -m models-pro -s 3  -n 3",
             "./Anime4k -i input.png -o output.png -m acnet-legacy-gan -p auto -f 2",
             "./Anime4k -i input.png -o output.png -m acnet-legacy-gan -p auto -f 4",
-            "./Anime4k -i input.png -o output.png -m acnet-f8b4 -p auto -f 2",
-            "./Anime4k -i input.png -o output.png -m acnet-f8b4 -p auto -f 4",
             "./Anime4k -i input.png -o output.png -m acnet-f8b8 -p auto -f 2",
             "./Anime4k -i input.png -o output.png -m acnet-f8b8 -p auto -f 4",
             "./Anime4k -i input.png -o output.png -m acnet-f8b8-hdn -p auto -f 2",
@@ -79,14 +77,10 @@ public class CommandListManager {
             "./Anime4k -i input.png -o output.png -m acnet-f8b8-box -p auto -f 4",
             "./Anime4k -i input.png -o output.png -m arnet-f8b8 -p auto -f 2",
             "./Anime4k -i input.png -o output.png -m arnet-f8b8 -p auto -f 4",
-            "./Anime4k -i input.png -o output.png -m arnet-f8b16 -p auto -f 2",
-            "./Anime4k -i input.png -o output.png -m arnet-f8b16 -p auto -f 4",
             "./Anime4k -i input.png -o output.png -m artcnn-c4f32 -p auto -f 2",
             "./Anime4k -i input.png -o output.png -m artcnn-c4f32 -p auto -f 4",
             "./Anime4k -i input.png -o output.png -m fsrcnnx-f8b4 -p auto -f 2",
             "./Anime4k -i input.png -o output.png -m fsrcnnx-f8b4 -p auto -f 4",
-            "./Anime4k -i input.png -o output.png -m fsrcnnx-f16b4 -p auto -f 2",
-            "./Anime4k -i input.png -o output.png -m fsrcnnx-f16b4 -p auto -f 4",
     };
 
     /** 所有命令（COMMAND_0 + 动态生成的命令） */
@@ -523,7 +517,7 @@ public class CommandListManager {
 
     public static String getProgramType(String command) {
         if (command == null || command.isEmpty()) return "";
-        String cmd = command.trim().toLowerCase();
+        String cmd = command.trim().toLowerCase(Locale.ROOT);
         if (cmd.startsWith("./realcugan-ncnn")) return PROGRAM_REALCUGAN;
         if (cmd.startsWith("./mnnsr-ncnn")) return PROGRAM_MNNSR;
         if (cmd.startsWith("./resize-ncnn")) return PROGRAM_RESIZE;

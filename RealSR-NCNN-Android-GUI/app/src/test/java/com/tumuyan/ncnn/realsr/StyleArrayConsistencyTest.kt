@@ -147,4 +147,38 @@ class StyleArrayConsistencyTest {
         val x2Params = dims.filter { it.first == "real-esrgan" && it.second == "x2" }.map { it.third }
         assertEquals("x2 不应带 (downsample) 参数", listOf(""), x2Params.distinct())
     }
+
+    @Test
+    fun anime4kPresetsExposeRepresentativeModelFamiliesAtBothScales() {
+        val labels = styleArrayItems()
+        val cmds = command0Entries()
+        val animeEntries = cmds.mapIndexedNotNull { index, cmd ->
+            if (!cmd.startsWith("./Anime4k ")) return@mapIndexedNotNull null
+            val model = Regex("-m\\s+(\\S+)").find(cmd)?.groupValues?.get(1)
+                ?: error("Anime4K command has no model: $cmd")
+            val factor = Regex("-f\\s+(\\S+)").find(cmd)?.groupValues?.get(1)
+                ?: error("Anime4K command has no factor: $cmd")
+            Triple(model, factor, labels[index])
+        }
+
+        assertEquals(
+            listOf(
+                Triple("acnet-legacy-gan", "2", "Anime4k-x2-ACNet-Legacy-GAN"),
+                Triple("acnet-legacy-gan", "4", "Anime4k-x4-ACNet-Legacy-GAN"),
+                Triple("acnet-f8b8", "2", "Anime4k-x2-ACNet-F8B8"),
+                Triple("acnet-f8b8", "4", "Anime4k-x4-ACNet-F8B8"),
+                Triple("acnet-f8b8-hdn", "2", "Anime4k-x2-ACNet-F8B8-HDN"),
+                Triple("acnet-f8b8-hdn", "4", "Anime4k-x4-ACNet-F8B8-HDN"),
+                Triple("acnet-f8b8-box", "2", "Anime4k-x2-ACNet-F8B8-Box"),
+                Triple("acnet-f8b8-box", "4", "Anime4k-x4-ACNet-F8B8-Box"),
+                Triple("arnet-f8b8", "2", "Anime4k-x2-ARNet-F8B8"),
+                Triple("arnet-f8b8", "4", "Anime4k-x4-ARNet-F8B8"),
+                Triple("artcnn-c4f32", "2", "Anime4k-x2-ArtCNN-C4F32"),
+                Triple("artcnn-c4f32", "4", "Anime4k-x4-ArtCNN-C4F32"),
+                Triple("fsrcnnx-f8b4", "2", "Anime4k-x2-FSRCNNX-F8B4"),
+                Triple("fsrcnnx-f8b4", "4", "Anime4k-x4-FSRCNNX-F8B4"),
+            ),
+            animeEntries,
+        )
+    }
 }

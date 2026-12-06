@@ -19,7 +19,7 @@ class CommandParamsTest {
 
     private val base = "./mnnsr-ncnn -i input.png -o output.png -m models-Real-ESRGAN/x4.mnn -s 4"
 
-    /** 手动固定切块(默认): 不注入 -a, 也不注入 -A。 */
+    /** 手动固定切块: 不注入 -a, 也不注入 -A。 */
     @Test
     fun manualTileInjectsNoProbeFlags() {
         val c = build(base, auto = false, margin = -1)
@@ -101,6 +101,14 @@ class CommandParamsTest {
         val c = CommandParams.buildMnnsrCommand(base, CommandParams.MnnsrOptions())
         assertTrue("default build must inject -T: $c", Regex("\\s-T(\\s|$)").containsMatchIn(c))
         assertTrue("default build must inject -u 2: $c", c.contains(" -u 2"))
+    }
+
+    @Test
+    fun defaultTileModeUsesAutomaticProbe() {
+        val options = CommandParams.MnnsrOptions()
+        assertTrue("automatic tile selection must be the default", options.autoTile)
+        val command = CommandParams.buildMnnsrCommand(base, options)
+        assertTrue("default build must enable tile probe: $command", command.contains(" -a"))
     }
 
     /** 三个正档必须各自映射到不同的 -T/-u 组合(FAST/NORMAL/WIDE 不能互相吞掉)。 */

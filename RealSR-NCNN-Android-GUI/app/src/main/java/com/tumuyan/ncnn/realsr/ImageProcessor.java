@@ -59,6 +59,11 @@ public class ImageProcessor {
     }
 
     public void executeCommand(String command, String workingDir, ProcessCallback callback) {
+        executeCommand(command, workingDir, callback, null);
+    }
+
+    public void executeCommand(String command, String workingDir, ProcessCallback callback,
+            Runnable beforeProcess) {
         cancelCurrentTask();
         final int myId = taskSeq.incrementAndGet();
         currentTaskId = myId;
@@ -66,6 +71,16 @@ public class ImageProcessor {
         final ProcessCallback guarded = guard(myId, callback);
 
         currentTask = executorService.submit(() -> {
+            if (beforeProcess != null) {
+                try {
+                    beforeProcess.run();
+                } catch (Exception e) {
+                    if (e instanceof InterruptedException) Thread.currentThread().interrupt();
+                    guarded.onError("Cannot finish memory planning: " + e.getMessage());
+                    return;
+                }
+            }
+            if (myId != currentTaskId || Thread.currentThread().isInterrupted()) return;
             // 内存峰值不再用 GUI 自身的 PSS 前后差: CLI 是独立子进程, 它的显存/内存占用
             // 不计入本进程 PSS, 旧实现恒显示 0~3MB(与真实占用无关)。现在读子进程打印的
             // "[memory] gpu live X MB peak Y MB"(见 runProcess 的解析), CPU 后端不打印则不显示。
