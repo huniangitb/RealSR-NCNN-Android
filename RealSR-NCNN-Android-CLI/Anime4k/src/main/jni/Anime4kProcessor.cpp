@@ -35,6 +35,17 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved)
     return JNI_VERSION_1_6;
 }
 
+extern "C" JNIEXPORT void JNICALL JNI_OnUnload(JavaVM* vm, void* reserved)
+{
+    JNIEnv* env = nullptr;
+    if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_OK && env && gAnime4kProcessorClass)
+        env->DeleteGlobalRef(gAnime4kProcessorClass);
+    gAnime4kProcessorClass = nullptr;
+    gOnNativeProgressMethod = nullptr;
+    gOnNativeInfoMethod = nullptr;
+    gJavaVM = nullptr;
+}
+
 // 请求取消当前推理：置位取消标志，进度回调检查到后不再转发。
 extern "C" JNIEXPORT void JNICALL
 Java_com_tumuyan_ncnn_realsr_Anime4kProcessor_cancel(JNIEnv*, jclass)
@@ -59,9 +70,14 @@ static bool ensureJavaCallbacks(JNIEnv* env)
     jclass clazz = env->FindClass("com/tumuyan/ncnn/realsr/Anime4kProcessor");
     if (!clazz) return false;
     if (gAnime4kProcessorClass)
-        env->DeleteLocalRef(gAnime4kProcessorClass);
+        env->DeleteGlobalRef(gAnime4kProcessorClass);
     gAnime4kProcessorClass = static_cast<jclass>(env->NewGlobalRef(clazz));
     env->DeleteLocalRef(clazz);
+    if (!gAnime4kProcessorClass) {
+        gOnNativeProgressMethod = nullptr;
+        gOnNativeInfoMethod = nullptr;
+        return false;
+    }
     gOnNativeProgressMethod = env->GetStaticMethodID(gAnime4kProcessorClass, "onNativeProgress", "(II)V");
     gOnNativeInfoMethod = env->GetStaticMethodID(gAnime4kProcessorClass, "onNativeInfo", "(Ljava/lang/String;)V");
     return gOnNativeProgressMethod && gOnNativeInfoMethod;
