@@ -29,12 +29,17 @@ public:
     ~MNNSR();
 
 #if _WIN32
-    int load(const std::wstring& modelpath, bool cachemodel, const bool nchw = true);
+    int load(const std::wstring& modelpath, bool cachemodel, const bool nchw = true,
+             const bool planningOnly = false);
 #else
 
-    int load(const std::string &modelpath, bool cachemodel, const bool nchw = true);
+    int load(const std::string &modelpath, bool cachemodel, const bool nchw = true,
+             const bool planningOnly = false);
 
 #endif
+
+    // Prepare transfer storage and emit the allocation plan without model inference.
+    int printMemoryPlan() const;
 
     int process(const cv::Mat &inimage, cv::Mat &outimage, const cv::Mat &mask = cv::Mat());
 
@@ -203,6 +208,7 @@ public:
     float *input_buffer = nullptr;
     float *output_buffer = nullptr;
     MNNForwardType backend_type = MNN_FORWARD_OPENCL;
+    MNNForwardType effectiveBackendType_ = MNN_FORWARD_CPU;
     DCP *dcp = nullptr;
 
 
@@ -244,6 +250,9 @@ private:
     long long tuneElapsedMs_ = 0;
     bool colorFallbackWarned_ = false;  // TensorToCvMat 落入"未知颜色空间直通"分支时只告警一次(否则每块刷一遍)
     bool runFailed_ = false;       // 本次 process 发生过推理/resize 失败(禁止写 cache 与 .tuned)
+    float sessionMemoryMB_ = 0.f;
+    bool memoryProfileAttempted_ = false;
+    bool memoryProfileEligible_ = true;
     // 会话配置快照(load() 填充): process() 定期重建 session 时复用, 指针挂到成员
     // sessionBackendCfg_(load 内局部 backendConfig 不可外泄)。
     MNN::BackendConfig sessionBackendCfg_;

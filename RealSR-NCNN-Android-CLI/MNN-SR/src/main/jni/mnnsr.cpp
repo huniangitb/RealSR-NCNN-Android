@@ -45,6 +45,7 @@ static double availableMemMB() {
 #include <fstream>      // std::ifstream + getline (切块缓存整行读取, 不再用固定 char[1024])
 #include <filesystem>   // std::filesystem::rename (缓存原子替换)
 #include <cerrno>       // errno / EINTR (waitpid 轮询)
+#include <sys/stat.h>
 #ifndef _WIN32
 #include <unistd.h>
 #include <sys/wait.h>
@@ -59,6 +60,7 @@ static double availableMemMB() {
 #include <cstddef> // For NULL
 #ifdef __ANDROID__
 #include <vulkan/vulkan_core.h> // NDK sysroot 自带, 仅显存上限查询用(动态 dlopen, 不新增链接依赖)
+#include <sys/system_properties.h>
 #endif
 
 using namespace MNN;
@@ -157,6 +159,74 @@ static std::string gpuBackendTag(MNNForwardType t) {
     return "";
 }
 
+// Cache measured session/pool memory beside the model so the GUI can reuse it for
+// the same device, backend, and tile size. MEMORY_PEAK is process-global and never
+// resets, so process() writes only the first successful image for this MNNSR instance.
+static bool writeMemoryEstimateProfile(const std::string &modelPath, MNNForwardType backend,
+                                       int tile, int observedTileEdge, float sessionMB, float peakMB,
+                                       uint64_t hostTensorBytes, uint64_t tileOutputBytes) {
+    if (modelPath.empty() || tile < 64 || !std::isfinite(sessionMB) ||
+        observedTileEdge != tile || !std::isfinite(peakMB) ||
+        sessionMB < 0.f || peakMB < 0.f || hostTensorBytes == 0 || tileOutputBytes == 0 ||
+        (sessionMB <= 0.f && peakMB <= 0.f))
+        return false;
+
+    const std::string backendTag = gpuBackendTag(backend);
+    if (backendTag.empty())
+        return false;
+
+    std::error_code ec;
+    const uintmax_t modelBytes = std::filesystem::file_size(modelPath, ec);
+    if (ec || modelBytes == 0)
+        return false;
+
+    struct stat modelStat{};
+    if (stat(modelPath.c_str(), &modelStat) != 0)
+        return false;
+    const long long modelMtimeSeconds = static_cast<long long>(modelStat.st_mtime);
+
+    std::string fingerprint = "unknown";
+#ifdef __ANDROID__
+    char value[PROP_VALUE_MAX] = {};
+    if (__system_property_get("ro.build.fingerprint", value) > 0)
+        fingerprint = value;
+#endif
+    if (fingerprint == "unknown")
+        return false;
+
+    const std::string path = modelPath + ".memest" + backendTag +
+                             ".t" + std::to_string(tile);
+#if _WIN32
+    const std::string tmp = path + ".tmp";
+#else
+    const std::string tmp = path + ".tmp." + std::to_string((long)getpid());
+#endif
+    FILE *fp = fopen(tmp.c_str(), "w");
+    if (!fp)
+        return false;
+    fprintf(fp, "v3 %d %d %llu %lld %s %.3f %.3f %d %llu %llu\n", static_cast<int>(backend), tile,
+            static_cast<unsigned long long>(modelBytes), modelMtimeSeconds, fingerprint.c_str(),
+            static_cast<double>(sessionMB), static_cast<double>(peakMB), observedTileEdge,
+            static_cast<unsigned long long>(hostTensorBytes), static_cast<unsigned long long>(tileOutputBytes));
+    bool ok = (fflush(fp) == 0) && !ferror(fp);
+#ifndef _WIN32
+    if (ok)
+        ok = (fsync(fileno(fp)) == 0);
+#endif
+    if (fclose(fp) != 0)
+        ok = false;
+    if (!ok) {
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) {
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    return true;
+}
+
 // 定义见下方(探测区): dlopen 直查 CL_DEVICE_* 64 位值
 static unsigned long long queryCLDeviceU64(unsigned param);
 
@@ -184,12 +254,21 @@ static int withTuningNone(int mode) {
 
 #if _WIN32
 #include <codecvt>
-int MNNSR::load(const std::wstring& modelpath, bool cachemodel,const bool nchw)
+int MNNSR::load(const std::wstring& modelpath, bool cachemodel,const bool nchw,
+                const bool planningOnly)
 #else
 
-int MNNSR::load(const std::string &modelpath, bool cachemodel,const bool nchw)
+int MNNSR::load(const std::string &modelpath, bool cachemodel,const bool nchw,
+                const bool planningOnly)
 #endif
 {
+    if (planningOnly) {
+        cachemodel = false;
+        if (decensor_mode > 0) {
+            fprintf(stderr, "[err] memory planning does not support decensor models\n");
+            return -1;
+        }
+    }
 
     if (decensor_mode > 0) {
         if (!dcp) {   // 构造失败(理论上不发生): 明确报错而不是解引用空指针
@@ -289,7 +368,9 @@ int MNNSR::load(const std::string &modelpath, bool cachemodel,const bool nchw)
                         : (gpuMode & MNN_GPU_TUNING_NORMAL) ? "normal"
                         : (gpuMode & MNN_GPU_TUNING_HEAVY) ? "heavy" : "wide");
         }
-        config.numThread = gpuMode;
+        config.numThread = planningOnly
+                ? (backend_type == MNN_FORWARD_VULKAN ? MNN_GPU_TUNING_NONE : withTuningNone(gpuMode))
+                : gpuMode;
     }
 
     fprintf(stderr, "set backend: %s, color type: %s, cpu: %d\n", get_backend_name(config.type).c_str(),
@@ -383,7 +464,7 @@ int MNNSR::load(const std::string &modelpath, bool cachemodel,const bool nchw)
     // ---- 自动探测最大 tile(-a): 必须在正式 createSession 之前完成 ----
     // 探测用 TUNING_NONE 的临时 session: 开 WIDE 时二分每步都会触发整轮调优(分钟级),
     // 而 tile 上限由显存决定、与调优档位无关, 故探测与调优解耦。
-    if (autoTile) {
+    if (autoTile && !planningOnly) {
         // 生效上限 = min(-aN, 用户显式 -t)。缓存命中与现场探测两条路径都必须遵守:
         // 旧实现里缓存命中直接用缓存值、探测只用 -aN, 于是 "-a256" 命中 -a1024 留下的缓存
         // 仍然用 1024、"-a -t256" 也会探到 1024 —— 用户显式给的内存上限被静默突破。
@@ -433,6 +514,8 @@ int MNNSR::load(const std::string &modelpath, bool cachemodel,const bool nchw)
     // 必须在 createSession 之前设置。
     if (backend_type != MNN_FORWARD_CPU)
         interpreter->setSessionMode(MNN::Interpreter::Session_Memory_Collect);
+    if (planningOnly)
+        interpreter->setSessionMode(MNN::Interpreter::Session_Resize_Defer);
 
     session = interpreter->createSession(config);
     if (session == nullptr) {
@@ -441,6 +524,10 @@ int MNNSR::load(const std::string &modelpath, bool cachemodel,const bool nchw)
     }
 
     interpreter_input = interpreter->getSessionInput(session, nullptr);
+    if (!interpreter_input) {
+        fprintf(stderr, "[err] model has no input tensor\n");
+        return -1;
+    }
     auto dims = interpreter_input->shape();
 	if (dims.size() != 4) {
 		fprintf(stderr, "model input tensor shape error, expect 4 dims, but got %zu\n", dims.size());
@@ -459,7 +546,13 @@ int MNNSR::load(const std::string &modelpath, bool cachemodel,const bool nchw)
 //            );
     interpreter->resizeTensor(interpreter_input, 1, model_channel, tilesize, tilesize);
     interpreter->resizeSession(session);
+    if (planningOnly && !checkResizeStatus("memory plan"))
+        return -1;
     interpreter_output = interpreter->getSessionOutput(session, nullptr);
+    if (!interpreter_output) {
+        fprintf(stderr, "[err] model has no output tensor\n");
+        return -1;
+    }
     sessionW_ = (int)tilesize;   // 记录真实形状: process() 首组形状相同则跳过重复 resize
     sessionH_ = (int)tilesize;
 
@@ -477,10 +570,13 @@ int MNNSR::load(const std::string &modelpath, bool cachemodel,const bool nchw)
 
     float memoryUsage = 0.0f;
     interpreter->getSessionInfo(session, MNN::Interpreter::MEMORY, &memoryUsage);
+    sessionMemoryMB_ = memoryUsage;
     float flops = 0.0f;
     interpreter->getSessionInfo(session, MNN::Interpreter::FLOPS, &flops);
-    MNNForwardType backendType[2];
+    MNNForwardType backendType[2] = {backend_type, MNN_FORWARD_CPU};
     interpreter->getSessionInfo(session, MNN::Interpreter::BACKENDS, backendType);
+    effectiveBackendType_ = backendType[0] == MNN_FORWARD_CPU_EXTENSION
+            ? MNN_FORWARD_CPU : backendType[0];
 
     if (cachemodel)
         interpreter->updateCacheFile(session);
@@ -501,6 +597,53 @@ int MNNSR::load(const std::string &modelpath, bool cachemodel,const bool nchw)
                 get_backend_name(backendType[1]).c_str());
 
     return 0;
+}
+
+int MNNSR::printMemoryPlan() const {
+    if (!interpreter || !session || !input_tensor || !output_tensor)
+        return -1;
+    if (input_tensor->size() <= 0 || output_tensor->size() <= 0 ||
+        !input_tensor->host<void>() || !output_tensor->host<void>()) {
+        fprintf(stderr, "[err] invalid memory-plan host tensors\n");
+        return -1;
+    }
+    if (effectiveBackendType_ == MNN_FORWARD_VULKAN) {
+        // Allocate actual driver-aligned transfer storage without submitting image work.
+        // The second pass retains both converters after output-buffer growth.
+        for (int pass = 0; pass < 2; ++pass) {
+            if (!interpreter_input->prepareHostCopy(true) ||
+                !interpreter_output->prepareHostCopy(false)) {
+                fprintf(stderr, "[err] memory-plan transfer preparation failed\n");
+                return -1;
+            }
+        }
+    }
+    float memoryMiB = 0.f;
+    uint64_t retainedStagingBytes = 0;
+    if (!interpreter->getSessionInfo(session, MNN::Interpreter::MEMORY, &memoryMiB) ||
+        !std::isfinite(memoryMiB) || memoryMiB <= 0.f) {
+        fprintf(stderr, "[err] backend did not provide a valid memory plan\n");
+        return -1;
+    }
+    const uint64_t inputBytes = static_cast<uint64_t>(input_tensor->size());
+    const uint64_t outputBytes = static_cast<uint64_t>(output_tensor->size());
+    uint64_t stagingBytes = 0;
+    if (effectiveBackendType_ == MNN_FORWARD_OPENCL) {
+        if (!interpreter->getSessionInfo(session, MNN::Interpreter::MEMORY_STAGING,
+                                         &retainedStagingBytes)) {
+            fprintf(stderr, "[err] backend does not provide transfer memory accounting\n");
+            return -1;
+        }
+        const uint64_t transferBytes = std::max(inputBytes, outputBytes);
+        if (transferBytes > retainedStagingBytes)
+            stagingBytes = transferBytes - retainedStagingBytes;
+    }
+    fprintf(stdout, "MNN_MEMORY_PLAN v2 %d %u %.6f %llu %llu %llu %d %d %d %d\n",
+            static_cast<int>(effectiveBackendType_), tilesize, static_cast<double>(memoryMiB),
+            static_cast<unsigned long long>(inputBytes), static_cast<unsigned long long>(outputBytes),
+            static_cast<unsigned long long>(stagingBytes), output_tensor->width(),
+            output_tensor->height(), output_tensor->channel(), static_cast<int>(color));
+    return fflush(stdout) == 0 ? 0 : -1;
 }
 
 // v4 缓存: "v4 <maxSafe> <adaptiveMargin> <rung,...>"
@@ -1669,6 +1812,12 @@ cv::Mat MNNSR::TensorToCvMat(void) {
 
 int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mask) {
     runFailed_ = false;   // 成员跨批量图片复用: 不重置会让首张失败后所有后续图片都拒绝写 cache
+    bool processSucceeded = false;
+    struct MemoryProfileGuard {
+        bool &eligible;
+        bool &succeeded;
+        ~MemoryProfileGuard() { if (!succeeded) eligible = false; }
+    } memoryProfileGuard{memoryProfileEligible_, processSucceeded};
     // cancelFlag_ 同样必须重置(它在取消/推理失败时置位且从不清零)。残留 true 时,
     // 下次 process 的预取 worker 会在 pfCv.wait 谓词处立即满足并 break 退出, 而主线程
     // postJob 仍设 pfHasJob=true —— 无人消费, tile 末尾 waitPfIdle() 永久阻塞(死锁)。
@@ -2094,17 +2243,31 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
     // 的 PSS 增量(不含本子进程, 恒显示 0~3MB), 现改为解析下面这行输出。
     // CPU 后端恒返回 0(补丁只给 OpenCL 池注册计数), 此时不打印。
     float memLiveMB = 0.f, memPeakMB = 0.f;
+    uint64_t hostTensorBytes = 0, tileOutputBytes = 0;
     auto sampleGpuMem = [&]() {
         if (!session) return;
+        // Reserve the optional second host input so a synchronous calibration also
+        // covers prefetch. Read actual tensor bytes: model scale may differ from -s.
+        if (input_tensor && output_tensor) {
+            const auto inputBytes = static_cast<uint64_t>(input_tensor->size());
+            const auto outputBytes = static_cast<uint64_t>(output_tensor->size());
+            hostTensorBytes = std::max(hostTensorBytes, 2 * inputBytes + outputBytes);
+            tileOutputBytes = std::max(tileOutputBytes, outputBytes);
+        }
         // 注意 getSessionInfo 返回的是 bool(不是 ErrorCode): 早期写成 == MNN::NO_ERROR 恒假,
         // 采样永远为 0, 真机上表现为"一行都不打印"。
         float v = 0.f;
+        if (interpreter->getSessionInfo(session, MNN::Interpreter::MEMORY, &v) &&
+            std::isfinite(v) && v > sessionMemoryMB_)
+            sessionMemoryMB_ = v;
+        v = 0.f;
         if (interpreter->getSessionInfo(session, MNN::Interpreter::MEMORY_LIVE, &v) && v > 0.f)
             memLiveMB = v;
         v = 0.f;
         if (interpreter->getSessionInfo(session, MNN::Interpreter::MEMORY_PEAK, &v) && v > memPeakMB)
             memPeakMB = v;
     };
+    sampleGpuMem();
     auto resizeTo = [&](int w, int h) {
         if (w == curW && h == curH)
             return;
@@ -2235,6 +2398,7 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
     };
 
     uint doneCnt = skiped_tile;   // 已完成 tile 数(含 mask 跳过)
+    int maxObservedTileEdge = 0;
     // 形状分桶处理顺序: 默认**大形状优先**。理由: 大形状占绝大部分耗时, 先跑可避开
     // "小形状先跑 → 大形状单块耗时近乎翻倍"的现象(实测 256: 674ms → 778ms 甚至 1509ms)。
     // 机制已定位: 首 tile 前的 refreshSession 之后必须只做**一次** resize; 若预 resize 的
@@ -2265,6 +2429,7 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
     std::map<int, std::pair<long long, double>> shapeCost;
     auto runGroup = [&](std::pair<const std::pair<int, int>, std::vector<TileJob>> &kv) -> int {
         const int gw = kv.first.first, gh = kv.first.second;
+        maxObservedTileEdge = std::max(maxObservedTileEdge, std::max(gw, gh));
         std::vector<TileJob> &jobs = kv.second;
         resizeTo(gw, gh);
         MNN::Tensor *cur = input_tensor;
@@ -2749,6 +2914,16 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
         }
         if (refreshed)
             writeTileCache(modelpath_);
+    }
+
+    processSucceeded = true;
+    if (!memoryProfileAttempted_ && memoryProfileEligible_ && !runFailed_ && !modelpath_.empty()) {
+        // Consume the one calibration opportunity even if this image did not fill the
+        // configured tile: MEMORY_PEAK cannot be reset, so a later image would inherit it.
+        memoryProfileAttempted_ = true;
+        writeMemoryEstimateProfile(modelpath_, effectiveBackendType_, static_cast<int>(tilesize),
+                                   maxObservedTileEdge, sessionMemoryMB_, memPeakMB,
+                                   hostTensorBytes, tileOutputBytes);
     }
 
     return 0;

@@ -302,6 +302,7 @@ static bool same_encode_format(const path_t& a, const path_t& b) {
 static void print_usage() {
     fprintf(stderr, "Usage: mnnsr -i infile -o outfile [options]...\n\n");
     fprintf(stderr, "  -h                   show this help\n");
+    fprintf(stderr, "  -q                   report backend allocation plan without images, inference, tuning or cache writes\n");
     fprintf(stderr, "  -v                   verbose output\n");
     fprintf(stderr, "  -i input-path        input image path (jpg/png/webp/bmp/tiff) or directory (recursive)\n");
     fprintf(stderr, "  -o output-path       output image path (jpg/png/webp/bmp/tiff) or directory\n");
@@ -736,6 +737,7 @@ int main(int argc, char **argv)
     std::vector<int> jobs_proc;
     int jobs_save = 1;
     int verbose = 0;
+    bool planningOnly = false;
     path_t output_format;
     path_t suggested_format;
     long long skip_size = 0;
@@ -754,7 +756,7 @@ int main(int argc, char **argv)
 #if _WIN32
     setlocale(LC_ALL, "");
     wchar_t opt;
-    while ((opt = getopt(argc, argv, L"b:i:o:s:c:d:t:m:g:j:f:vxhk:e:p:")) != (wchar_t)-1)
+    while ((opt = getopt(argc, argv, L"b:i:o:s:c:d:t:m:g:j:f:vxhk:e:p:q")) != (wchar_t)-1)
     {
         switch (opt)
         {
@@ -793,6 +795,9 @@ int main(int argc, char **argv)
         case L'v':
             verbose = 1;
             break;
+        case L'q':
+            planningOnly = true;
+            break;
         case L'x':
             break;
         case L'k':
@@ -819,7 +824,7 @@ int main(int argc, char **argv)
     }
 #else // _WIN32
     int opt;
-    while ((opt = getopt(argc, argv, "b:i:o:s:c:d:t:m:g:j:f:vxhk:e:p:TP:l:B:RrI:a::A:u:")) != -1) {
+    while ((opt = getopt(argc, argv, "b:i:o:s:c:d:t:m:g:j:f:vxhk:e:p:TP:l:B:RrI:a::A:u:q")) != -1) {
         switch (opt) {
             case 'i':
                 inputpath = optarg;
@@ -855,6 +860,9 @@ int main(int argc, char **argv)
                 break;
             case 'v':
                 verbose = 1;
+                break;
+            case 'q':
+                planningOnly = true;
                 break;
             case 'x':
                 break;
@@ -964,7 +972,9 @@ int main(int argc, char **argv)
 #endif // _WIN32
 
 
-    if (inputpath.empty()) {
+    std::vector<path_t> input_files;
+    std::vector<path_t> output_files;
+    if (!planningOnly && inputpath.empty()) {
         print_usage();
 #if _DEMO_PATH
         fprintf(stderr, "demo input argument\n");
@@ -975,7 +985,7 @@ int main(int argc, char **argv)
     }
 
 
-    if (outputpath.empty()) {
+    if (!planningOnly && outputpath.empty()) {
         print_usage();
 #if _DEMO_PATH
         fprintf(stderr, "demo output argument\n");
@@ -1010,7 +1020,7 @@ int main(int argc, char **argv)
         return -1;
     }
 
-    if (!path_is_directory(outputpath))
+    if (!planningOnly && !path_is_directory(outputpath))
     {
         path_t ext = get_file_extension(outputpath);
         if (!ext.empty() && output_format.empty())
@@ -1028,9 +1038,7 @@ int main(int argc, char **argv)
         }
     }
 
-    std::vector<path_t> input_files;
-    std::vector<path_t> output_files;
-    {
+    if (!planningOnly) {
         path_t effective_format = output_format.empty() ? suggested_format : output_format;
 
         path_t prog_name = path_t(argv[0]);
@@ -1104,7 +1112,8 @@ int main(int argc, char **argv)
         return -1;
     }
 
-    std::cout << "build time: " << __DATE__ << " " << __TIME__ << std::endl;
+    if (!planningOnly)
+        std::cout << "build time: " << __DATE__ << " " << __TIME__ << std::endl;
 
     if (color_type == UnSet) {
         if (model.find(PATHSTR("Grayscale")) != path_t::npos)
@@ -1299,7 +1308,7 @@ int main(int argc, char **argv)
         // 返回值必须检查: load 失败(模型损坏/会话创建失败/输入形状非法)时 MNNSR 内部的
         // interpreter/session/host tensor 尚未就绪, 继续 process() 会解引用空指针(崩溃),
         // 且旧实现只在 load 内部打印一行后照常返回, 调用方误以为成功。
-        if (mnnsr.load(modelfullpath, true) != 0) {
+        if (mnnsr.load(modelfullpath, !planningOnly, true, planningOnly) != 0) {
 #if _WIN32
             fprintf(stderr, "[err] load model failed: %ls\n", modelfullpath.c_str());
 #else
@@ -1307,6 +1316,8 @@ int main(int argc, char **argv)
 #endif
             return -1;
         }
+        if (planningOnly)
+            return mnnsr.printMemoryPlan();
 
         // main routine
         {

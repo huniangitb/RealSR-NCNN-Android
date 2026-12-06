@@ -15,10 +15,10 @@ index 3205e19e..0717f858 100644
          add_definitions(-mfpu=neon)    #please define in project/cross-compile/arm.toolchain.cmake
      endif()
 diff --git a/include/MNN/Interpreter.hpp b/include/MNN/Interpreter.hpp
-index 7ff4cc40..36621159 100644
+index 7ff4cc40..fadb06ef 100644
 --- a/include/MNN/Interpreter.hpp
 +++ b/include/MNN/Interpreter.hpp
-@@ -460,7 +460,11 @@ public:
+@@ -460,7 +460,13 @@ public:
          /** Mode / NumberThread, int* */
          THREAD_NUMBER = 4,
  
@@ -27,11 +27,13 @@ index 7ff4cc40..36621159 100644
 +        /** Live GPU memory held by this process (MB, all sessions), float* */
 +        MEMORY_LIVE = 6,
 +        /** Peak live GPU memory observed by any query (MB, all sessions), float* */
-+        MEMORY_PEAK = 7
++        MEMORY_PEAK = 7,
++        /** Retained transfer staging already included in MEMORY (bytes), uint64_t* */
++        MEMORY_STAGING = 8
      };
  
      /**
-@@ -537,6 +541,45 @@ private:
+@@ -537,6 +543,45 @@ private:
      void logForRunSession(const Session* session, float time, const char* api) const;
  #endif
  };
@@ -77,6 +79,24 @@ index 7ff4cc40..36621159 100644
  } // namespace MNN
  
  #endif /* Interpreter_hpp */
+diff --git a/include/MNN/Tensor.hpp b/include/MNN/Tensor.hpp
+index 049027e2..3afe6fdc 100644
+--- a/include/MNN/Tensor.hpp
++++ b/include/MNN/Tensor.hpp
+@@ -152,6 +152,13 @@ public:
+      */
+     bool copyToHostTensor(Tensor* hostTensor) const;
+ 
++    /**
++     * @brief allocate retained host-copy storage without copying or executing tensor data.
++     * @param toDevice true for a host-to-device copy, false for device-to-host.
++     * @return false if unsupported or allocation fails.
++     */
++    bool prepareHostCopy(bool toDevice) const;
++
+     /**
+      * @brief create HOST tensor from DEVICE tensor, with or without data copying.
+      * @param deviceTensor  given device tensor.
 diff --git a/source/backend/cpu/arm/arm64/MNNC3ToYUVFast.S b/source/backend/cpu/arm/arm64/MNNC3ToYUVFast.S
 index 8bd31655..f06cd997 100644
 --- a/source/backend/cpu/arm/arm64/MNNC3ToYUVFast.S
@@ -288,10 +308,55 @@ index 492d5354..cc1654da 100644
  } // namespace MNN
  
 diff --git a/source/backend/opencl/core/OpenCLBackend.cpp b/source/backend/opencl/core/OpenCLBackend.cpp
-index 0b326f42..35b86537 100644
+index 0b326f42..63aec528 100644
 --- a/source/backend/opencl/core/OpenCLBackend.cpp
 +++ b/source/backend/opencl/core/OpenCLBackend.cpp
-@@ -804,6 +804,7 @@ Execution* OpenCLBackend::onCreate(const std::vector<Tensor*>& inputs, const std
+@@ -298,7 +298,8 @@ float CLRuntime::onGetMemoryInMB() {
+     // Static pool holds the weights; the dynamic pools that hold activations belong to each
+     // OpenCLBackend. Reporting only the former makes a session look two orders of magnitude
+     // smaller than it is, and hides exactly the kind of blowup issue #4782 ran into.
+-    size_t total = mBufferPool->residentSize() + mImagePool->residentSize();
++    size_t total = mBufferPool->residentSize() + mImagePool->residentSize() +
++                   mOpenCLRuntime->poolLiveSize();
+     if (nullptr != mMmapPool.get()) {
+         total += mMmapPool->totalSize();
+     }
+@@ -311,6 +312,15 @@ float CLRuntime::onGetMemoryInMB() {
+     return total / 1024.0f / 1024.0f;
+ }
+ 
++size_t CLRuntime::onGetMemoryStagingSize() {
++    size_t total = 0;
++    std::lock_guard<std::mutex> lock(mBackendMutex);
++    for (auto backend : mBackends) {
++        total += backend->memoryStagingSize();
++    }
++    return total;
++}
++
+ bool CLRuntime::isCLRuntimeError() {
+     return mCLRuntimeError;
+ }
+@@ -359,8 +369,17 @@ OpenCLBackend::OpenCLBackend(BackendConfig::PrecisionMode precision, BackendConf
+     mCLRuntime->onBackendCreate(this);
+ }
+ 
++size_t OpenCLBackend::memoryStagingSize() const {
++    if (!mHostBuffer.second || mHostBuffer.second->get() == nullptr) {
++        return 0;
++    }
++    cl_int error = CL_SUCCESS;
++    const size_t bytes = mHostBuffer.second->getInfo<CL_MEM_SIZE>(&error);
++    return error == CL_SUCCESS ? bytes : 0;
++}
++
+ size_t OpenCLBackend::dynamicMemorySize() const {
+-    size_t total = 0;
++    size_t total = mMapMem.second != nullptr ? mMapMem.first : 0;
+     if (nullptr != mBufferPoolFirst.get()) {
+         total += mBufferPoolFirst->residentSize();
+     }
+@@ -804,6 +823,7 @@ Execution* OpenCLBackend::onCreate(const std::vector<Tensor*>& inputs, const std
  #ifdef LOG_VERBOSE
      MNN_PRINT("End OpenCLBackend::onCreate \n");
  #endif
@@ -299,6 +364,34 @@ index 0b326f42..35b86537 100644
      return exe;
  }
  
+@@ -907,6 +927,7 @@ bool OpenCLBackend::_allocHostBuffer(int length, const Tensor* srcTensor) const
+         mHostBuffer.second.reset(new cl::Buffer(mOpenCLRuntime->context(),
+                                                 (cl_mem_flags)(CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR),
+                                                 (size_t)length, NULL, &error));
++        mOpenCLRuntime->trackDirectMemory(mHostBuffer.second);
+         if (nullptr == mHostBuffer.second.get() || error != CL_SUCCESS) {
+             MNN_ERROR("Alloc mHostBuffer %d error, code:%d \n", length, error);
+             return false;
+diff --git a/source/backend/opencl/core/OpenCLBackend.hpp b/source/backend/opencl/core/OpenCLBackend.hpp
+index 56220830..0d38aca0 100644
+--- a/source/backend/opencl/core/OpenCLBackend.hpp
++++ b/source/backend/opencl/core/OpenCLBackend.hpp
+@@ -57,6 +57,7 @@ public:
+     virtual void onReset(int numberThread, const BackendConfig* config, bool full) override;
+     virtual void onGabageCollect(int level) override;
+     virtual float onGetMemoryInMB() override;
++    size_t onGetMemoryStagingSize() override;
+     virtual std::pair<const void*, size_t> onGetCache() override;
+     virtual bool onSetCache(const void* buffer, size_t size) override;
+     bool isCLRuntimeError();
+@@ -133,6 +134,7 @@ public:
+     // Bytes held by this backend's dynamic pools. Reported through CLRuntime::onGetMemoryInMB,
+     // which otherwise only sees the static weight pool it owns.
+     size_t dynamicMemorySize() const;
++    size_t memoryStagingSize() const;
+ 
+     std::shared_ptr<MmapPool> getStaticAllocatorMMap() const {
+         if(mCLRuntime->mUseMmapPool){
 diff --git a/source/backend/opencl/core/OpenCLGemmTune.cpp b/source/backend/opencl/core/OpenCLGemmTune.cpp
 index 5d65daf0..fa77d961 100644
 --- a/source/backend/opencl/core/OpenCLGemmTune.cpp
@@ -662,7 +755,7 @@ index 71466c8f..937bfac3 100644
 \ No newline at end of file
 +#endif /* OpenCLRunningUtils_hpp */
 diff --git a/source/backend/opencl/core/runtime/OpenCLRuntime.cpp b/source/backend/opencl/core/runtime/OpenCLRuntime.cpp
-index a6888e65..5a0f71b0 100644
+index a6888e65..a8d5d150 100644
 --- a/source/backend/opencl/core/runtime/OpenCLRuntime.cpp
 +++ b/source/backend/opencl/core/runtime/OpenCLRuntime.cpp
 @@ -7,7 +7,10 @@
@@ -686,7 +779,15 @@ index a6888e65..5a0f71b0 100644
  extern const std::map<std::string, const char*> OpenCLProgramMap;
  static std::mutex gCLMutex;
  static std::weak_ptr<::cl::Context> globalContext;
-@@ -492,7 +498,7 @@ void OpenCLRuntime::gemmTuneWorker() {
+@@ -54,6 +60,7 @@ OpenCLRuntime::OpenCLRuntime(int platformSize, int platformId, int deviceId, voi
+ #ifdef LOG_VERBOSE
+     MNN_PRINT("start OpenCLRuntime !\n");
+ #endif
++    MNNRegisterPool(this);
+     // set init info
+     mInitInfo.platformSize = platformSize;
+     mInitInfo.platformId = platformId;
+@@ -492,7 +499,7 @@ void OpenCLRuntime::gemmTuneWorker() {
          }
  
          auto params = OpenCL::measureGemmTuneCandidates(job.candidates, job.gemmSize, *mFirstGPUDevicePtr, *tuneQueue,
@@ -695,7 +796,60 @@ index a6888e65..5a0f71b0 100644
          if (params.size() != 14) {
              continue;
          }
-@@ -1440,6 +1446,91 @@ unsigned int OpenCLRuntime::getEventTime(cl::Event& event) {
+@@ -656,6 +663,7 @@ void OpenCLRuntime::prebuildWorker() {
+ }
+ 
+ OpenCLRuntime::~OpenCLRuntime() {
++    MNNUnregisterPool(this);
+ #ifdef LOG_VERBOSE
+     MNN_PRINT("start ~OpenCLRuntime !\n");
+ #endif
+@@ -687,6 +695,44 @@ OpenCLRuntime::~OpenCLRuntime() {
+ #endif
+ }
+ 
++void OpenCLRuntime::trackDirectMemory(const std::shared_ptr<cl::Memory>& memory) {
++    if (!memory || memory->get() == nullptr) {
++        return;
++    }
++    cl_int error = CL_SUCCESS;
++    const size_t bytes = memory->getInfo<CL_MEM_SIZE>(&error);
++    if (error != CL_SUCCESS || bytes == 0) {
++        return;
++    }
++    std::lock_guard<std::mutex> lock(mDirectMemoryMutex);
++    for (auto iter = mDirectMemory.begin(); iter != mDirectMemory.end();) {
++        if (iter->memory.expired()) {
++            iter = mDirectMemory.erase(iter);
++        } else {
++            ++iter;
++        }
++    }
++    mDirectMemory.push_back({memory, bytes});
++}
++
++size_t OpenCLRuntime::poolLiveSize() const {
++    std::lock_guard<std::mutex> lock(mDirectMemoryMutex);
++    size_t total = 0;
++    std::set<cl_mem> seen;
++    for (auto iter = mDirectMemory.begin(); iter != mDirectMemory.end();) {
++        auto memory = iter->memory.lock();
++        if (!memory) {
++            iter = mDirectMemory.erase(iter);
++            continue;
++        }
++        if (seen.insert(memory->get()).second) {
++            total += iter->bytes;
++        }
++        ++iter;
++    }
++    return total;
++}
++
+ std::vector<size_t> OpenCLRuntime::getMaxImage2DSize() {
+     return mMaxImageSize;
+ }
+@@ -1440,6 +1486,91 @@ unsigned int OpenCLRuntime::getEventTime(cl::Event& event) {
      return (unsigned int)((StopNanos - StartNanos) / 1000.0);
  }
  
@@ -787,7 +941,7 @@ index a6888e65..5a0f71b0 100644
  void OpenCLRuntime::printEventTime() {
  #ifdef ENABLE_OPENCL_TIME_PROFILER
      if (mEvents.empty()) {
-@@ -1528,4 +1619,4 @@ void OpenCLRuntime::printEventTime() {
+@@ -1528,4 +1659,4 @@ void OpenCLRuntime::printEventTime() {
      mEvents.clear();
  #endif
  }
@@ -795,7 +949,7 @@ index a6888e65..5a0f71b0 100644
 \ No newline at end of file
 +} // namespace MNN
 diff --git a/source/backend/opencl/core/runtime/OpenCLRuntime.hpp b/source/backend/opencl/core/runtime/OpenCLRuntime.hpp
-index c25e62ce..d1664ceb 100644
+index c25e62ce..c56da0b2 100644
 --- a/source/backend/opencl/core/runtime/OpenCLRuntime.hpp
 +++ b/source/backend/opencl/core/runtime/OpenCLRuntime.hpp
 @@ -9,6 +9,7 @@
@@ -806,7 +960,35 @@ index c25e62ce..d1664ceb 100644
  #include <condition_variable>
  #include <deque>
  #include <map>
-@@ -137,6 +138,20 @@ public:
+@@ -25,6 +26,7 @@
+ #include "backend/opencl/core/runtime/OpenCLWrapper.hpp"
+ #include "MNN/MNNForwardType.h"
+ #include "core/TensorUtils.hpp"
++#include "core/ProcessMemory.hpp"
+ 
+ namespace MNN {
+ 
+@@ -90,13 +92,18 @@ struct GemmTuneCandidate {
+     std::vector<uint32_t> params;
+ };
+ 
+-class OpenCLRuntime {
++class OpenCLRuntime : public PoolLiveCounter {
+ public:
+     OpenCLRuntime(int platformSize, int platformId, int deviceId, void* contextPtr, const RuntimeHint& hint);
+     ~OpenCLRuntime();
+     OpenCLRuntime(const OpenCLRuntime&) = delete;
+     OpenCLRuntime& operator=(const OpenCLRuntime&) = delete;
+ 
++    // Only resources allocated outside BufferPool/ImagePool belong in this registry.
++    // Weak ownership follows shared operator resources without retaining their allocation.
++    void trackDirectMemory(const std::shared_ptr<cl::Memory>& memory);
++    size_t poolLiveSize() const override;
++
+     bool isSupportedFP16() const;
+     bool isClCreateImageAvailable() const;
+     bool isDeviceSupportedLowPower() const;
+@@ -137,6 +144,20 @@ public:
      void setCommandQueueProfileEnable();
      void setCommandQueueProfileDisable();
  
@@ -827,7 +1009,20 @@ index c25e62ce..d1664ceb 100644
      unsigned int mQueueCount = 0;
      unsigned int getQueueNum();
  
-@@ -262,6 +277,14 @@ private:
+@@ -204,6 +225,12 @@ private:
+     void prebuildWorker();
+ 
+ private:
++    struct DirectMemory {
++        std::weak_ptr<cl::Memory> memory;
++        size_t bytes;
++    };
++    mutable std::mutex mDirectMemoryMutex;
++    mutable std::vector<DirectMemory> mDirectMemory;
+     std::vector<size_t> mMaxImageSize;
+     std::vector<uint32_t> mMaxWorkIterms;
+     std::shared_ptr<::cl::Context> mContext;
+@@ -262,6 +289,14 @@ private:
      std::vector<uint8_t> mBuffer;
      RuntimeInitInfo mInitInfo;
  
@@ -842,7 +1037,7 @@ index c25e62ce..d1664ceb 100644
      struct GemmTuneJob {
          std::vector<uint32_t> gemmSize;
          int precision;
-@@ -303,5 +326,30 @@ private:
+@@ -303,5 +338,30 @@ private:
      bool mPrebuildStop = false;
  };
  
@@ -875,6 +1070,254 @@ index c25e62ce..d1664ceb 100644
 -#endif /* OpenCLRuntime_hpp */
 \ No newline at end of file
 +#endif /* OpenCLRuntime_hpp */
+diff --git a/source/backend/opencl/execution/buffer/AttentionBufExecution.cpp b/source/backend/opencl/execution/buffer/AttentionBufExecution.cpp
+index 2b71fa42..3302742d 100644
+--- a/source/backend/opencl/execution/buffer/AttentionBufExecution.cpp
++++ b/source/backend/opencl/execution/buffer/AttentionBufExecution.cpp
+@@ -208,7 +208,9 @@ bool KVCacheCLManager::loadPrefixKVCache(const KVMeta* meta, int seqlen) {
+     MNNCloseFile(keyFd);
+     MNNCloseFile(valueFd);
+     mPastKey.reset(newKey);
++    mOpenCLBackend->getOpenCLRuntime()->trackDirectMemory(mPastKey);
+     mPastValue.reset(newValue);
++    mOpenCLBackend->getOpenCLRuntime()->trackDirectMemory(mPastValue);
+     mPastLength = diskLen;
+     return true;
+ }
+@@ -366,7 +368,9 @@ bool KVCacheCLManager::reallocKVCache(const KVMeta* meta, int seqlen, bool isExe
+             }
+         }
+         mPastKey.reset(newKey);
++        mOpenCLBackend->getOpenCLRuntime()->trackDirectMemory(mPastKey);
+         mPastValue.reset(newValue);
++        mOpenCLBackend->getOpenCLRuntime()->trackDirectMemory(mPastValue);
+         // resize phase don't update mPastLength value, excute phase will update it
+         if (isExecute) {
+             mPastLength = start;
+diff --git a/source/backend/opencl/execution/buffer/ConvBufLowMemoryExecution.cpp b/source/backend/opencl/execution/buffer/ConvBufLowMemoryExecution.cpp
+index 55c989b2..0769d4ff 100644
+--- a/source/backend/opencl/execution/buffer/ConvBufLowMemoryExecution.cpp
++++ b/source/backend/opencl/execution/buffer/ConvBufLowMemoryExecution.cpp
+@@ -119,6 +119,7 @@ void ConvBufLowMemoryExecution::getInfoFromOpLowMemory(void* weight_ptr) {
+     } else {
+         mResource->mDequantScaleOffsetBuffer.reset(new cl::Buffer(
+             mOpenCLBackend->getOpenCLRuntime()->context(), CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, buffer_size));
++        mOpenCLBackend->getOpenCLRuntime()->trackDirectMemory(mResource->mDequantScaleOffsetBuffer);
+     }
+     OPENCL_CHECK_PTR_CTOR(mResource->mDequantScaleOffsetBuffer);
+     // transfer data from src in cpu to dst in gpu
+@@ -402,6 +403,7 @@ void ConvBufLowMemoryExecution::set1x1WeightLowMemory() {
+                 mResource->mKernelImage.reset(
+                     new cl::Image2D(mOpenCLBackend->getOpenCLRuntime()->context(), CL_MEM_READ_WRITE,
+                                     cl::ImageFormat(CL_RGBA, CL_SIGNED_INT32), w, h, 0, nullptr, &res));
++                mOpenCLBackend->getOpenCLRuntime()->trackDirectMemory(mResource->mKernelImage);
+             }
+             if (nullptr == mResource->mKernelImage.get() || res != CL_SUCCESS) {
+                 MNN_ERROR("Alloc Image %d x %d error, code:%d \n", (int)w, (int)h, (int)res);
+@@ -414,6 +416,7 @@ void ConvBufLowMemoryExecution::set1x1WeightLowMemory() {
+             } else {
+                 mResource->mKernelBuffer.reset(new cl::Buffer(mOpenCLBackend->getOpenCLRuntime()->context(),
+                                                               CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, output_size));
++                mOpenCLBackend->getOpenCLRuntime()->trackDirectMemory(mResource->mKernelBuffer);
+             }
+             OPENCL_CHECK_PTR_CTOR(mResource->mKernelBuffer);
+         }
+@@ -442,6 +445,7 @@ void ConvBufLowMemoryExecution::set1x1WeightLowMemory() {
+                 mResource->mKernelImage.reset(
+                     new cl::Image2D(mOpenCLBackend->getOpenCLRuntime()->context(), CL_MEM_READ_WRITE,
+                                     cl::ImageFormat(CL_RGBA, CL_SIGNED_INT32), w, h, 0, nullptr, &res));
++                mOpenCLBackend->getOpenCLRuntime()->trackDirectMemory(mResource->mKernelImage);
+             }
+             if (nullptr == mResource->mKernelImage.get() || res != CL_SUCCESS) {
+                 MNN_ERROR("Alloc Image %d x %d error, code:%d \n", (int)w, (int)h, (int)res);
+@@ -454,6 +458,7 @@ void ConvBufLowMemoryExecution::set1x1WeightLowMemory() {
+             } else {
+                 mResource->mKernelBuffer.reset(new cl::Buffer(mOpenCLBackend->getOpenCLRuntime()->context(),
+                                                               CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, output_size));
++                mOpenCLBackend->getOpenCLRuntime()->trackDirectMemory(mResource->mKernelBuffer);
+             }
+             OPENCL_CHECK_PTR_CTOR(mResource->mKernelBuffer);
+         }
+diff --git a/source/backend/opencl/execution/buffer/GatedRMSNormBufExecution.cpp b/source/backend/opencl/execution/buffer/GatedRMSNormBufExecution.cpp
+index d8b7f9a9..e0551834 100644
+--- a/source/backend/opencl/execution/buffer/GatedRMSNormBufExecution.cpp
++++ b/source/backend/opencl/execution/buffer/GatedRMSNormBufExecution.cpp
+@@ -38,6 +38,7 @@ static std::shared_ptr<cl::Buffer> _uploadParam(OpenCLBackend* backend, const fl
+     } else {
+         buffer.reset(
+             new cl::Buffer(backend->getOpenCLRuntime()->context(), CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, bytes));
++        backend->getOpenCLRuntime()->trackDirectMemory(buffer);
+     }
+     if (nullptr == buffer || nullptr == buffer->get()) {
+         return nullptr;
+diff --git a/source/backend/opencl/execution/buffer/IndexedLinearBufExecution.cpp.inc b/source/backend/opencl/execution/buffer/IndexedLinearBufExecution.cpp.inc
+index 62d6d4b1..6f9c0491 100644
+--- a/source/backend/opencl/execution/buffer/IndexedLinearBufExecution.cpp.inc
++++ b/source/backend/opencl/execution/buffer/IndexedLinearBufExecution.cpp.inc
+@@ -49,6 +49,7 @@ bool IndexedLinearBufExecution::initResource(const Op* op) {
+     auto allocate = [&](std::shared_ptr<cl::Buffer>& buffer, size_t bytes) {
+         cl_int error = CL_SUCCESS;
+         buffer.reset(new cl::Buffer(runtime->context(), CL_MEM_READ_ONLY, std::max<size_t>(bytes, 4), nullptr, &error));
++        runtime->trackDirectMemory(buffer);
+         return error == CL_SUCCESS;
+     };
+     for (int e = 0; e < r.experts; ++e) {
+@@ -278,6 +279,7 @@ ErrorCode IndexedLinearBufExecution::onEncode(const std::vector<Tensor*>& inputs
+         auto allocate = [&](std::shared_ptr<cl::Buffer>& buffer, size_t bytes) {
+             cl_int result = CL_SUCCESS;
+             buffer.reset(new cl::Buffer(runtime->context(), CL_MEM_READ_WRITE, bytes, nullptr, &result));
++            runtime->trackDirectMemory(buffer);
+             error |= result;
+         };
+         allocate(mCounts, r.experts * sizeof(int));
+diff --git a/source/backend/opencl/execution/buffer/LayerNormBufExecution.cpp b/source/backend/opencl/execution/buffer/LayerNormBufExecution.cpp
+index 467fe526..4f4bc67e 100644
+--- a/source/backend/opencl/execution/buffer/LayerNormBufExecution.cpp
++++ b/source/backend/opencl/execution/buffer/LayerNormBufExecution.cpp
+@@ -77,6 +77,7 @@ LayerNormBufExecution::LayerNormBufExecution(const std::vector<Tensor*>& inputs,
+                 mResource->mGammaBuffer.reset(new cl::Buffer(mOpenCLBackend->getOpenCLRuntime()->context(),
+                                                              CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR,
+                                                              ALIGN_UP4(size) * bufferUnitSize));
++                mOpenCLBackend->getOpenCLRuntime()->trackDirectMemory(mResource->mGammaBuffer);
+             }
+             OPENCL_CHECK_PTR_CTOR(mResource->mGammaBuffer);
+             if (mOpenCLBackend->getRuntime()->hint().useCachedMmap <= 1) {
+@@ -114,6 +115,7 @@ LayerNormBufExecution::LayerNormBufExecution(const std::vector<Tensor*>& inputs,
+                 mResource->mBetaBuffer.reset(new cl::Buffer(mOpenCLBackend->getOpenCLRuntime()->context(),
+                                                             CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR,
+                                                             ALIGN_UP4(size) * bufferUnitSize));
++                mOpenCLBackend->getOpenCLRuntime()->trackDirectMemory(mResource->mBetaBuffer);
+             }
+             OPENCL_CHECK_PTR_CTOR(mResource->mBetaBuffer);
+             if (mOpenCLBackend->getRuntime()->hint().useCachedMmap <= 1) {
+diff --git a/source/backend/opencl/execution/buffer/LinearAttentionBufExecution.cpp b/source/backend/opencl/execution/buffer/LinearAttentionBufExecution.cpp
+index d1c67251..f08523da 100644
+--- a/source/backend/opencl/execution/buffer/LinearAttentionBufExecution.cpp
++++ b/source/backend/opencl/execution/buffer/LinearAttentionBufExecution.cpp
+@@ -36,6 +36,7 @@ static std::shared_ptr<cl::Buffer> uploadGateFoldConst(OpenCLBackend* backend, c
+     const size_t bytes = size * sizeof(float);
+     std::shared_ptr<cl::Buffer> buffer(
+         new cl::Buffer(runtime->context(), CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, bytes));
++    runtime->trackDirectMemory(buffer);
+     cl_int error = CL_SUCCESS;
+     auto ptr = runtime->commandQueue().enqueueMapBuffer(*buffer, true, CL_MAP_WRITE, 0, bytes, nullptr, nullptr, &error);
+     if (ptr == nullptr || error != CL_SUCCESS) {
+diff --git a/source/backend/opencl/execution/buffer/RopeBufExecution.cpp b/source/backend/opencl/execution/buffer/RopeBufExecution.cpp
+index 47058b20..8108f588 100644
+--- a/source/backend/opencl/execution/buffer/RopeBufExecution.cpp
++++ b/source/backend/opencl/execution/buffer/RopeBufExecution.cpp
+@@ -33,6 +33,7 @@ static std::shared_ptr<cl::Buffer> makeRopeNormGamma(OpenCLBackend* backend, con
+     std::shared_ptr<cl::Buffer> gamma(new cl::Buffer(backend->getOpenCLRuntime()->context(),
+                                                      CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR,
+                                                      ALIGN_UP4(size) * sizeof(float)));
++    backend->getOpenCLRuntime()->trackDirectMemory(gamma);
+     auto error = CL_SUCCESS;
+     auto ptr = backend->getOpenCLRuntime()->commandQueue().enqueueMapBuffer(
+         *gamma, true, CL_MAP_WRITE, 0, ALIGN_UP4(size) * sizeof(float), nullptr, nullptr, &error);
+diff --git a/source/backend/opencl/execution/image/ConvExecution.cpp b/source/backend/opencl/execution/image/ConvExecution.cpp
+index 8d6d06af..b22fbe5b 100644
+--- a/source/backend/opencl/execution/image/ConvExecution.cpp
++++ b/source/backend/opencl/execution/image/ConvExecution.cpp
+@@ -205,6 +205,7 @@ ConvExecution::ConvExecution(const std::vector<Tensor *> &inputs, const std::vec
+         }
+         
+         mResource->mKernelBuffer.reset(new cl::Buffer(mOpenCLBackend->getOpenCLRuntime()->context(), CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, buffer_size));
++        mOpenCLBackend->getOpenCLRuntime()->trackDirectMemory(mResource->mKernelBuffer);
+         auto kernelBufferPtr = mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueMapBuffer(*(mResource->mKernelBuffer.get()), true, CL_MAP_WRITE, 0, buffer_size, nullptr, nullptr, &error);
+         if(kernelBufferPtr != nullptr && error == CL_SUCCESS){
+             ::memset(kernelBufferPtr, 0, buffer_size);
+@@ -236,6 +237,7 @@ ConvExecution::ConvExecution(const std::vector<Tensor *> &inputs, const std::vec
+         }
+         
+         mResource->mKernelBuffer.reset(new cl::Buffer(mOpenCLBackend->getOpenCLRuntime()->context(), CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, buffer_size));
++        mOpenCLBackend->getOpenCLRuntime()->trackDirectMemory(mResource->mKernelBuffer);
+         auto kernelBufferPtr = mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueMapBuffer(*(mResource->mKernelBuffer.get()), true, CL_MAP_WRITE, 0, buffer_size, nullptr, nullptr, &error);
+         if(kernelBufferPtr != nullptr && error == CL_SUCCESS){
+             ::memset(kernelBufferPtr, 0, buffer_size);
+@@ -288,6 +290,7 @@ ConvExecution::ConvExecution(const std::vector<Tensor *> &inputs, const std::vec
+                 kernel_buffer_size *= sizeof(float);
+             }
+             mResource->mKernelBuffer.reset(new cl::Buffer(mOpenCLBackend->getOpenCLRuntime()->context(), CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, kernel_buffer_size));
++            mOpenCLBackend->getOpenCLRuntime()->trackDirectMemory(mResource->mKernelBuffer);
+             mResource->mFilter.get()->buffer().device = (uint64_t)mResource->mKernelBuffer.get();
+             MNN::OpenCL::BufferConvertor bufferConvertor{mOpenCLBackend->getOpenCLRuntime()};
+             
+diff --git a/source/backend/opencl/execution/image/ConvLowMemoryExecution.cpp b/source/backend/opencl/execution/image/ConvLowMemoryExecution.cpp
+index b72d2738..4dbaac06 100644
+--- a/source/backend/opencl/execution/image/ConvLowMemoryExecution.cpp
++++ b/source/backend/opencl/execution/image/ConvLowMemoryExecution.cpp
+@@ -43,6 +43,7 @@ void ConvLowMemoryExecution::getInfoFromOpLowMemory(std::shared_ptr<ConvolutionC
+     int numAlphaPack = ROUND_UP(numAlpha, 4);
+     int mapSize = mResource->mBlockSize * numAlphaPack * sizeof(int32_t) * 2;
+     mResource->dequantScaleOffset.reset(new cl::Buffer(mOpenCLBackend->getOpenCLRuntime()->context(), CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, mapSize));
++    mOpenCLBackend->getOpenCLRuntime()->trackDirectMemory(mResource->dequantScaleOffset);
+     // transfer data from src in cpu to dst in gpu
+     cl_int resScaleOffset;
+     void * dequantScaleOffsetBufferMap = mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueMapBuffer(*mResource->dequantScaleOffset.get(), true, CL_MAP_WRITE, 0, mapSize, nullptr, nullptr, &resScaleOffset);
+@@ -162,6 +163,7 @@ void ConvLowMemoryExecution::set1x1WeightLowMemory(int packCout, int packCin, vo
+     mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueUnmapMemObject(filterBufferCL, mapPtr);
+     
+     mResource->mKernelBuffer.reset(new cl::Buffer(mOpenCLBackend->getOpenCLRuntime()->context(), CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, buffer_size));
++    mOpenCLBackend->getOpenCLRuntime()->trackDirectMemory(mResource->mKernelBuffer);
+     convertToQuantWeight1x1Buffer(filterBufferCL, packCin, packCout);
+ }
+ // set mFilter for the general kernels
+@@ -191,6 +193,7 @@ void ConvLowMemoryExecution::setGeneralWeightLowMemory(void* filterDataPtr, std:
+             // ROUND_UP(IC, 4), UP_DIV(OC, 4) * mKernelWidth * mKernelHeight
+             mResource->mFilter.reset(Tensor::createDevice<int8_t>({1, UP_DIV(mResource->mOutputChannel, 4) * mResource->mKernelWidth * mResource->mKernelHeight, 1, 4 * ROUND_UP(mResource->mInputChannel, 4)}));
+             mResource->mKernelBuffer.reset(new cl::Buffer(mOpenCLBackend->getOpenCLRuntime()->context(), CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, buffer_size));
++            mOpenCLBackend->getOpenCLRuntime()->trackDirectMemory(mResource->mKernelBuffer);
+             mResource->mFilter->buffer().device = (uint64_t)(mResource->mKernelBuffer.get());
+             MNN::OpenCL::BufferConvertor bufferConvertor{mOpenCLBackend->getOpenCLRuntime()};
+             // filterBuffer shape: {OC, ROUND_UP(IC, 4), mKernelWidth, mKernelHeight}
+@@ -202,6 +205,7 @@ void ConvLowMemoryExecution::setGeneralWeightLowMemory(void* filterDataPtr, std:
+             // Therefore, we use "Tensor::createDevice<int8_t>" currently, leaving "Tensor::createDevice<uint8_t>" to be supported.
+             mResource->mFilter.reset(Tensor::createDevice<int8_t>({1, UP_DIV(mResource->mOutputChannel, 4) * mResource->mKernelWidth * mResource->mKernelHeight, 1, 2 * ROUND_UP(mResource->mInputChannel, 4)}));
+             mResource->mKernelBuffer.reset(new cl::Buffer(mOpenCLBackend->getOpenCLRuntime()->context(), CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, buffer_size));
++            mOpenCLBackend->getOpenCLRuntime()->trackDirectMemory(mResource->mKernelBuffer);
+             mResource->mFilter->buffer().device = (uint64_t)(mResource->mKernelBuffer.get());
+             MNN::OpenCL::BufferConvertor bufferConvertor{mOpenCLBackend->getOpenCLRuntime()};
+             // filterBuffer shape: {OC, ROUND_UP(IC, 4), mKernelWidth, mKernelHeight}
+diff --git a/source/backend/opencl/execution/image/ConvWinograd.cpp b/source/backend/opencl/execution/image/ConvWinograd.cpp
+index 2e9fe51e..a3299959 100644
+--- a/source/backend/opencl/execution/image/ConvWinograd.cpp
++++ b/source/backend/opencl/execution/image/ConvWinograd.cpp
+@@ -116,6 +116,7 @@ ConvWinograd::ConvWinograd(const MNN::Op *op, Backend* backend) : CommonExecutio
+     {
+         mResource->mBias.reset(new cl::Image2D(runTime->context(), CL_MEM_READ_WRITE, cl::ImageFormat(CL_RGBA, imageChannelType),
+                                     UP_DIV(co, 4), 1, 0, nullptr, nullptr));
++        runTime->trackDirectMemory(mResource->mBias);
+         
+         size_t buffer_size = ALIGN_UP4(co) * sizeof(float);
+         std::shared_ptr<cl::Buffer> biasBuffer(
+@@ -158,6 +159,7 @@ ConvWinograd::ConvWinograd(const MNN::Op *op, Backend* backend) : CommonExecutio
+         }
+         mResource->mWeight.reset(new cl::Image2D(runTime->context(), CL_MEM_READ_WRITE, cl::ImageFormat(CL_RGBA, imageChannelType),
+                                       ciC4 * 4, coC4 * alpha * alpha, 0, nullptr, nullptr));
++        runTime->trackDirectMemory(mResource->mWeight);
+         copyBufferToImage(runTime, weightBuffer, *mResource->mWeight, ciC4 * 4, coC4 * alpha * alpha, mOpenCLBackend->getPrecision());
+     }
+ }
+diff --git a/source/backend/opencl/execution/image/LayerNormExecution.cpp b/source/backend/opencl/execution/image/LayerNormExecution.cpp
+index ef94c0e1..b0dac3d1 100644
+--- a/source/backend/opencl/execution/image/LayerNormExecution.cpp
++++ b/source/backend/opencl/execution/image/LayerNormExecution.cpp
+@@ -47,6 +47,7 @@ LayerNormExecution::LayerNormExecution(const std::vector<Tensor *> &inputs, cons
+             auto error = CL_SUCCESS;
+             int size = gammasize;
+             mResource->mGammaBuffer.reset(new cl::Buffer(mOpenCLBackend->getOpenCLRuntime()->context(), CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, ALIGN_UP4(size) * bufferUnitSize));
++            mOpenCLBackend->getOpenCLRuntime()->trackDirectMemory(mResource->mGammaBuffer);
+             auto GammaPtrCL = mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueMapBuffer(*(mResource->mGammaBuffer.get()), true, CL_MAP_WRITE, 0, ALIGN_UP4(size) * bufferUnitSize, nullptr, nullptr, &error);
+             const float* gamma_data = layer_norm_param->gamma()->data();
+             if(GammaPtrCL != nullptr && error == CL_SUCCESS){
+@@ -71,6 +72,7 @@ LayerNormExecution::LayerNormExecution(const std::vector<Tensor *> &inputs, cons
+             auto error = CL_SUCCESS;
+             int size = gammasize;
+             mResource->mBetaBuffer.reset(new cl::Buffer(mOpenCLBackend->getOpenCLRuntime()->context(), CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR, ALIGN_UP4(size) * bufferUnitSize));
++            mOpenCLBackend->getOpenCLRuntime()->trackDirectMemory(mResource->mBetaBuffer);
+             auto BetaPtrCL = mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueMapBuffer(*(mResource->mBetaBuffer.get()), true, CL_MAP_WRITE, 0, ALIGN_UP4(size) * bufferUnitSize, nullptr, nullptr, &error);
+             const float* beta_data = layer_norm_param->beta()->data();
+             if(BetaPtrCL != nullptr && error == CL_SUCCESS){
 diff --git a/source/backend/vulkan/buffer/backend/VulkanBackend.cpp b/source/backend/vulkan/buffer/backend/VulkanBackend.cpp
 index 75f1b6bf..bcd19474 100644
 --- a/source/backend/vulkan/buffer/backend/VulkanBackend.cpp
@@ -897,10 +1340,100 @@ index 75f1b6bf..bcd19474 100644
  }
  
 diff --git a/source/backend/vulkan/image/backend/VulkanBackend.cpp b/source/backend/vulkan/image/backend/VulkanBackend.cpp
-index 33f35f54..e52c82b9 100644
+index 33f35f54..f55c588c 100644
 --- a/source/backend/vulkan/image/backend/VulkanBackend.cpp
 +++ b/source/backend/vulkan/image/backend/VulkanBackend.cpp
-@@ -625,6 +625,7 @@ std::vector<uint32_t> VulkanBackend::autoTunePipeline(SharedPtr<VulkanPipeline>
+@@ -313,6 +313,39 @@ const VulkanDevice& VulkanBackend::device() const {
+     return (* mRuntime->mDevice);
+ }
+ 
++bool VulkanBackend::onPrepareHostCopy(const Tensor* tensor, bool toDevice) const {
++    if (tensor == nullptr || tensor->deviceId() == 0 || tensor->elementSize() <= 0) {
++        return false;
++    }
++    const size_t alignedElements = (static_cast<size_t>(tensor->elementSize()) + 3) & ~size_t(3);
++    _allocHostBuffer(alignedElements * sizeof(float));
++    if (!mHostBuffer || !mHostBuffer->valid()) {
++        return false;
++    }
++    auto format = TensorUtils::getDescribe(tensor)->dimensionFormat;
++    auto key = std::make_tuple(TensorUtils::getDescribe(tensor), toDevice, format);
++    auto iter = mConverters.find(key);
++    if (iter != mConverters.end() && std::get<2>(iter->second).lock() == nullptr) {
++        mConverters.erase(iter);
++        iter = mConverters.end();
++    }
++    if (iter == mConverters.end()) {
++        if (mConverters.size() > MNN_VULKAN_MAX_CACHE_CONVSIZE) {
++            mConverters.clear();
++        }
++        auto converter = std::make_shared<VulkanImageConverter>(this);
++        if (!converter->prepareStorage(tensor)) {
++            return false;
++        }
++        mConverters.emplace(key, std::make_tuple(converter,
++                            std::shared_ptr<VulkanCommandPool::Buffer>(),
++                            std::weak_ptr<Tensor::InsideDescribe::NativeInsideDescribe>(
++                                TensorUtils::getDescribeOrigin(tensor)->mContent)));
++        return true;
++    }
++    return std::get<0>(iter->second)->prepareStorage(tensor);
++}
++
+ void VulkanBackend::onCopyBuffer(const Tensor* srcTensor, const Tensor* dstTensor) const {
+ #ifdef MNN_VULKAN_DEBUG
+ #ifdef MNN_VULKAN_DEBUG_COPY
+@@ -348,11 +381,13 @@ void VulkanBackend::onCopyBuffer(const Tensor* srcTensor, const Tensor* dstTenso
+             mConverters.erase(iter);
+             iter = mConverters.end();
+         }
+-        if (iter == mConverters.end()) {
++        if (iter == mConverters.end() || !std::get<1>(iter->second)) {
+             if (mConverters.size() > MNN_VULKAN_MAX_CACHE_CONVSIZE) {
+                 mConverters.clear();
++                iter = mConverters.end();
+             }
+-            auto converter = std::make_shared<VulkanImageConverter>(this);
++            auto converter = iter == mConverters.end()
++                    ? std::make_shared<VulkanImageConverter>(this) : std::get<0>(iter->second);
+             std::shared_ptr<VulkanCommandPool::Buffer> convertorBuffer(
+                                                                        const_cast<VulkanCommandPool::Buffer*>(getPool().allocBuffer()));
+             convertorBuffer->begin(0);
+@@ -367,7 +402,7 @@ void VulkanBackend::onCopyBuffer(const Tensor* srcTensor, const Tensor* dstTenso
+                 vkTensor->image(i)->barrierRead(convertorBuffer->get());
+             }
+             convertorBuffer->end();
+-            mConverters.insert(std::make_pair(key, std::make_tuple(converter, convertorBuffer, std::weak_ptr<Tensor::InsideDescribe::NativeInsideDescribe>(TensorUtils::getDescribeOrigin(dstTensor)->mContent))));
++            mConverters[key] = std::make_tuple(converter, convertorBuffer, std::weak_ptr<Tensor::InsideDescribe::NativeInsideDescribe>(TensorUtils::getDescribeOrigin(dstTensor)->mContent));
+             iter = mConverters.find(key);
+         }
+         mCmdBuffers.push_back(std::get<1>(iter->second)->get());
+@@ -387,11 +422,13 @@ void VulkanBackend::onCopyBuffer(const Tensor* srcTensor, const Tensor* dstTenso
+             mConverters.erase(iter);
+             iter = mConverters.end();
+         }
+-        if (iter == mConverters.end()) {
++        if (iter == mConverters.end() || !std::get<1>(iter->second)) {
+             if (mConverters.size() > MNN_VULKAN_MAX_CACHE_CONVSIZE) {
+                 mConverters.clear();
++                iter = mConverters.end();
+             }
+-            auto converter = std::make_shared<VulkanImageConverter>(this);
++            auto converter = iter == mConverters.end()
++                    ? std::make_shared<VulkanImageConverter>(this) : std::get<0>(iter->second);
+             std::shared_ptr<VulkanCommandPool::Buffer> convertorBuffer(
+                                                                        const_cast<VulkanCommandPool::Buffer*>(getPool().allocBuffer()));
+             convertorBuffer->begin(0);
+@@ -399,7 +436,7 @@ void VulkanBackend::onCopyBuffer(const Tensor* srcTensor, const Tensor* dstTenso
+                                             format,
+                                             convertorBuffer.get());
+             convertorBuffer->end();
+-            mConverters.insert(std::make_pair(key, std::make_tuple(converter, convertorBuffer, std::weak_ptr<Tensor::InsideDescribe::NativeInsideDescribe>(TensorUtils::getDescribeOrigin(srcTensor)->mContent))));
++            mConverters[key] = std::make_tuple(converter, convertorBuffer, std::weak_ptr<Tensor::InsideDescribe::NativeInsideDescribe>(TensorUtils::getDescribeOrigin(srcTensor)->mContent));
+             iter = mConverters.find(key);
+         }
+         mCmdBuffers.push_back(std::get<1>(iter->second)->get());
+@@ -625,6 +662,7 @@ std::vector<uint32_t> VulkanBackend::autoTunePipeline(SharedPtr<VulkanPipeline>
                  workGroupCount[2] = UP_DIV(gws[2], z);
                  pipeline->changePipeline({x, y, z});
                  auto costTime = getPipelineTime(pipeline.get(), des, {workGroupCount[0], workGroupCount[1], workGroupCount[2]});
@@ -908,7 +1441,7 @@ index 33f35f54..e52c82b9 100644
                  // MNN_PRINT("LWS[%4u,%4u,%4u]---Time[%4.2f]ms\n", x, y, z, costTime);
                  if(costTime < minCost || minCost < 0.0f) {
                      minCost = costTime;
-@@ -648,6 +649,8 @@ std::vector<uint32_t> VulkanBackend::autoTunePipeline(SharedPtr<VulkanPipeline>
+@@ -648,6 +686,8 @@ std::vector<uint32_t> VulkanBackend::autoTunePipeline(SharedPtr<VulkanPipeline>
      }
  
      tuneMap[tuneKey] = {{lwsOptimal[0], lwsOptimal[1], lwsOptimal[2]}, minCost};
@@ -917,6 +1450,90 @@ index 33f35f54..e52c82b9 100644
  
      return lwsOptimal;
  }
+diff --git a/source/backend/vulkan/image/backend/VulkanBackend.hpp b/source/backend/vulkan/image/backend/VulkanBackend.hpp
+index 88e98af8..901c22b5 100644
+--- a/source/backend/vulkan/image/backend/VulkanBackend.hpp
++++ b/source/backend/vulkan/image/backend/VulkanBackend.hpp
+@@ -41,6 +41,7 @@ public:
+     virtual void onResizeBegin() override;
+     virtual ErrorCode onResizeEnd() override;
+     virtual void onCopyBuffer(const Tensor* srcTensor, const Tensor* dstTensor) const override;
++    virtual bool onPrepareHostCopy(const Tensor* tensor, bool toDevice) const override;
+ 
+     const VulkanPipeline* getPipeline(const std::string& key, const std::vector<VkDescriptorType>& types,
+                                       const std::vector<uint32_t>& localSize = std::vector<uint32_t>()) const;
+diff --git a/source/backend/vulkan/image/execution/VulkanImageConverter.cpp b/source/backend/vulkan/image/execution/VulkanImageConverter.cpp
+index 8fe8aa80..0254910a 100644
+--- a/source/backend/vulkan/image/execution/VulkanImageConverter.cpp
++++ b/source/backend/vulkan/image/execution/VulkanImageConverter.cpp
+@@ -18,6 +18,25 @@ VulkanImageConverter::VulkanImageConverter(const VulkanBackend* bn) {
+         new VulkanBuffer(bn->getMemoryPool(), false, 8 * sizeof(int), nullptr, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT));
+ }
+ 
++bool VulkanImageConverter::prepareStorage(const Tensor* tensor) {
++    if (!mConst->valid() || tensor == nullptr || tensor->deviceId() == 0) {
++        return false;
++    }
++    auto vkTensor = reinterpret_cast<VulkanTensor*>(tensor->deviceId());
++    mOffset.resize(vkTensor->imageSize());
++    for (auto& offset : mOffset) {
++        if (!offset) {
++            offset = std::make_shared<VulkanBuffer>(mBackend->getMemoryPool(), false,
++                                                   8 * sizeof(int), nullptr,
++                                                   VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
++        }
++        if (!offset->valid()) {
++            return false;
++        }
++    }
++    return true;
++}
++
+ void VulkanImageConverter::_setUpPipeline(MNN_DATA_FORMAT sourceFormat, MNN_DATA_FORMAT destFormat, TYPE type,
+                                           halide_type_t datatype) {
+     bool isInt = (datatype.code == halide_type_int || datatype.code == halide_type_uint);
+@@ -68,7 +87,13 @@ void VulkanImageConverter::encodeBufferToTensor(VkBuffer srcBuffer, const Tensor
+     _encodeImageBufferConvert(tensor, srcBuffer, bufferSize, bufferOffset, cmdBuffer, VK_IMAGE_LAYOUT_GENERAL, srcBufferFormat);
+ }
+ void VulkanImageConverter::_encodeImageBufferConvert(const Tensor* tensor, VkBuffer destBuffer, const int bufferSize, VkDeviceSize bufferOffset, const VulkanCommandPool::Buffer* cmdBuffer, VkImageLayout layout, MNN_DATA_FORMAT bufferFormat) {
++    if (!prepareStorage(tensor)) {
++        return;
++    }
+     auto dims = (int*)mConst->map();// W, H, C, N
++    if (dims == nullptr) {
++        return;
++    }
+     auto nhwc = VulkanTensor::tensorShapeFormat(tensor);
+     dims[0] = nhwc[2];
+     dims[1] = nhwc[1];
+@@ -112,7 +137,12 @@ void VulkanImageConverter::_encodeImageBufferConvert(const Tensor* tensor, VkBuf
+             offset.size[1] = image->height();
+             offset.size[2] = 0;
+             offset.size[3] = image->width() * image->height();
+-            mOffset[index].reset(new VulkanBuffer(mBackend->getMemoryPool(), false, sizeof(offset), &offset, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT));
++            auto offsetData = mOffset[index]->map();
++            if (offsetData == nullptr) {
++                return;
++            }
++            ::memcpy(offsetData, &offset, sizeof(offset));
++            mOffset[index]->unmap();
+             mSet[index].reset(mPipeline->createSet());
+             mSet[index]->writeImage(image->view(), mSampler->get(), layout, 0);
+             mSet[index]->writeBuffer(destBuffer, 1, bufferSize, bufferOffset);
+diff --git a/source/backend/vulkan/image/execution/VulkanImageConverter.hpp b/source/backend/vulkan/image/execution/VulkanImageConverter.hpp
+index bf150536..845d3696 100644
+--- a/source/backend/vulkan/image/execution/VulkanImageConverter.hpp
++++ b/source/backend/vulkan/image/execution/VulkanImageConverter.hpp
+@@ -29,6 +29,9 @@ public:
+                               VkDeviceSize bufferOffset, MNN_DATA_FORMAT srcBufferFormat,
+                               const VulkanCommandPool::Buffer* cmdBuffer);
+ 
++    // Allocates the same converter buffers as encode, without recording image work.
++    bool prepareStorage(const Tensor* tensor);
++
+     static MNN_DATA_FORMAT getTensorLinearFormat(const Tensor* tensor);
+ private:
+     void _encodeImageBufferConvert(const Tensor* tensor, VkBuffer destBuffer, const int bufferSize,
 diff --git a/source/backend/vulkan/runtime/VulkanRuntime.cpp b/source/backend/vulkan/runtime/VulkanRuntime.cpp
 index 676895fc..46192113 100644
 --- a/source/backend/vulkan/runtime/VulkanRuntime.cpp
@@ -1022,6 +1639,34 @@ index 8af56d2a..d8b5e9b3 100644
 -#endif
 \ No newline at end of file
 +#endif
+diff --git a/source/core/Backend.hpp b/source/core/Backend.hpp
+index 8162b15a..f14b14de 100644
+--- a/source/core/Backend.hpp
++++ b/source/core/Backend.hpp
+@@ -274,6 +274,11 @@ public:
+         return 0;
+     }
+ 
++    // Appended to preserve existing backend virtual slots.
++    virtual bool onPrepareHostCopy(const Tensor* tensor, bool toDevice) const {
++        return false;
++    }
++
+ public:
+     void* getMetaPtr() {
+         return mMetaPtr;
+@@ -408,6 +413,11 @@ public:
+     // Returns -1.0f if profiling is not supported or not enabled.
+     virtual float onGetLastGpuTimeMs() const { return -1.0f; }
+ 
++    // Retained transfer staging already included in onGetMemoryInMB, in bytes.
++    virtual size_t onGetMemoryStagingSize() {
++        return 0;
++    }
++
+     // TODO: Move to Backend
+     void* pMeta = nullptr;
+ private:
 diff --git a/source/core/Interpreter.cpp b/source/core/Interpreter.cpp
 index 4f816f45..c3a3b17d 100644
 --- a/source/core/Interpreter.cpp
@@ -1201,7 +1846,7 @@ index 00000000..18665c94
 +
 +#endif
 diff --git a/source/core/Session.cpp b/source/core/Session.cpp
-index 5b44e1f8..bf0e4166 100644
+index 5b44e1f8..4818cc91 100644
 --- a/source/core/Session.cpp
 +++ b/source/core/Session.cpp
 @@ -7,6 +7,7 @@
@@ -1212,7 +1857,25 @@ index 5b44e1f8..bf0e4166 100644
  #ifdef MNN_SESSION_CPU_TRACE
  #include <atomic>
  #include <chrono>
-@@ -451,6 +452,16 @@ bool Session::getInfo(Interpreter::SessionInfoCode code, void* ptr) const {
+@@ -414,6 +415,17 @@ bool Session::getInfo(Interpreter::SessionInfoCode code, void* ptr) const {
+             *dst = summer;
+             return true;
+         } break;
++        case Interpreter::MEMORY_STAGING: {
++            auto dst = (uint64_t*)ptr;
++            uint64_t total = mRuntime.second->onGetMemoryStagingSize();
++            for (auto& r : mRuntime.first) {
++                if (r.second.get() != mRuntime.second.get()) {
++                    total += r.second->onGetMemoryStagingSize();
++                }
++            }
++            *dst = total;
++            return true;
++        } break;
+         case Interpreter::BACKENDS: {
+             int pos  = 0;
+             auto res = (int32_t*)ptr;
+@@ -451,6 +463,16 @@ bool Session::getInfo(Interpreter::SessionInfoCode code, void* ptr) const {
              *dst = mPipelines[0]->getPipelineInfo().first.info.numThread;
              return true;
          }
@@ -1229,6 +1892,29 @@ index 5b44e1f8..bf0e4166 100644
          // TODO: Support other debug info
          default:
              break;
+diff --git a/source/core/Tensor.cpp b/source/core/Tensor.cpp
+index a5572e42..cf8e5bb0 100644
+--- a/source/core/Tensor.cpp
++++ b/source/core/Tensor.cpp
+@@ -194,6 +194,18 @@ bool Tensor::copyToHostTensor(Tensor* hostTensor) const {
+     return true;
+ }
+ 
++bool Tensor::prepareHostCopy(bool toDevice) const {
++    auto backend = mDescribe->getBackend();
++    if (backend == nullptr) {
++        return false;
++    }
++    // CPU copies use tensor storage and retain no separate transfer buffers.
++    if (backend->type() == MNN_FORWARD_CPU || backend->type() == MNN_FORWARD_CPU_EXTENSION) {
++        return true;
++    }
++    return backend->onPrepareHostCopy(this, toDevice);
++}
++
+ Tensor* Tensor::createHostTensorFromDevice(const Tensor* device, bool copyContent) {
+     auto tensor = Tensor::create(device->shape(), device->getType(), nullptr, TensorUtils::getDimType(device));
+     if (copyContent) {
 diff --git a/source/cv/ImageProcess.cpp b/source/cv/ImageProcess.cpp
 index d6592e1d..8adbe65b 100644
 --- a/source/cv/ImageProcess.cpp
