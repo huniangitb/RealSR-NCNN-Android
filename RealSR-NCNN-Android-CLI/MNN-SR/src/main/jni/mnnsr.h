@@ -249,7 +249,7 @@ private:
     int tuneCandidates_ = 0;
     long long tuneElapsedMs_ = 0;
     bool colorFallbackWarned_ = false;  // TensorToCvMat 落入"未知颜色空间直通"分支时只告警一次(否则每块刷一遍)
-    bool runFailed_ = false;       // 本次 process 发生过推理/resize 失败(禁止写 cache 与 .tuned)
+    std::atomic<bool> runFailed_{false}; // 本次 process 发生过推理/resize 失败(禁止写 cache 与 .tuned)
     float sessionMemoryMB_ = 0.f;
     bool memoryProfileAttempted_ = false;
     bool memoryProfileEligible_ = true;

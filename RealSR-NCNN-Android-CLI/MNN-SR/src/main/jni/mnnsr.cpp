@@ -2444,8 +2444,14 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
             const bool pipeHere = usePipe && nxt && (k + 1 < gj);
             if (pipeHere)
                 postJob(jobs[k + 1], nxt);   // 下一 tile 的加载与本次推理重叠
-            if (!filled)
+            if (!filled) {
                 convertTile(tj, cur);        // 首 tile/非流水线路径: 同步加载
+                if (runFailed_.load()) {
+                    cancelFlag_ = true;
+                    pfCv.notify_all();
+                    return -1;
+                }
+            }
 
 #ifdef MNN_LOAD_PROFILE
             prof_load += duration_cast<duration<double>>(high_resolution_clock::now() - tp_stage).count();
@@ -2713,8 +2719,14 @@ int MNNSR::process(const cv::Mat& inimage, cv::Mat& outimage, const cv::Mat& mas
             }
 
             // 流水线收敛: 等待下一 tile 的预取完成(其 convert 已与本次推理+后处理重叠)
-            if (pipeHere)
+            if (pipeHere) {
                 waitPfIdle();
+                if (runFailed_.load()) {
+                    cancelFlag_ = true;
+                    pfCv.notify_all();
+                    return -1;
+                }
+            }
             filled = pipeHere;
             // 仅流水线模式交换双 tensor; -l 0 时 nxt 为 nullptr, 交换会让 cur 变空
             if (usePipe)
