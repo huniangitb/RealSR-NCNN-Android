@@ -4,11 +4,13 @@ on:
     branches: [ master ]
     paths:
       - 'RealSR-NCNN-Android-CLI/MNN-SR/src/main/jni/**'
+      - 'RealSR-NCNN-Android-CLI/MNN-SR/mnn/mnnsr-mainline.patch'
       - '.github/workflows/mnnsr-linux.yml'
   workflow_dispatch:
 
 env:
   ncnn_data_tag: "20260113"
+  MNN_REVISION: "73d5297bc3cfa9ad274488aec25e6cb1acc7d474"
 
 jobs:
   build:
@@ -60,7 +62,12 @@ jobs:
       - name: Clone 3rdparty & Download NCNN
         run: |
           git clone https://github.com/webmproject/libwebp  --depth 1
-          git clone https://github.com/alibaba/MNN --depth 1
+          git init -q MNN
+          git -C MNN fetch --depth=1 https://github.com/alibaba/MNN "$MNN_REVISION"
+          git -C MNN checkout --detach FETCH_HEAD
+          test "$(git -C MNN rev-parse HEAD)" = "$MNN_REVISION"
+          git -C MNN apply --check "$GITHUB_WORKSPACE/RealSR-NCNN-Android-CLI/MNN-SR/mnn/mnnsr-mainline.patch"
+          git -C MNN apply "$GITHUB_WORKSPACE/RealSR-NCNN-Android-CLI/MNN-SR/mnn/mnnsr-mainline.patch"
           
           NCNN_FILENAME="ncnn-${{ env.ncnn_data_tag }}-ubuntu-${{ matrix.ncnn_ver }}-shared.zip"
           NCNN_URL="https://github.com/Tencent/ncnn/releases/download/${{ env.ncnn_data_tag }}/$NCNN_FILENAME"
@@ -112,6 +119,7 @@ jobs:
             -DMNN_SEP_BUILD=OFF \
             && make -j$(nproc)
           mkdir ../libs ; cp -v $(find . -name "libMNN*.so") ../libs/ ; ls -lh ../libs/
+          nm -D --defined-only ./libMNN.so | c++filt | grep -F 'MNN::setGpuTuneProgressCallback'
         working-directory: 3rdparty/MNN
 
       # 删除了旧的引用 steps.cuda 的步骤，改为仅在 MNN 失败时上传日志
