@@ -1104,7 +1104,7 @@ int main(int argc, char **argv)
     if (model.find(PATHSTR("models-")) != path_t::npos || model.ends_with(".mnn")) {
 #endif
         if (!prepadding_set) {   // 仅在未显式 -P(含 -P 0)时设默认 12
-            prepadding = 12;     // 真机扫描实测: 12 接近 P=16 的接缝质量峰值(接缝 SSIM 0.796 vs 0.801)且无额外耗时
+            prepadding = 12;
         }
     }
     else {
