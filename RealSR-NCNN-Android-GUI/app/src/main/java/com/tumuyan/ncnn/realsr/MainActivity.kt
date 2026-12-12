@@ -12,7 +12,6 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -74,10 +73,9 @@ class MainActivity : ComponentActivity() {
     internal var shareEnabled by mutableStateOf(false)
     /** 全屏预览(类似视频全屏:隐藏系统栏, 覆盖全窗口) */
     internal var previewFullscreen by mutableStateOf(false)
-    /** Captured home preview used as an immediate visual bridge while fullscreen tiles load. */
-    internal var previewTransitionBitmap by mutableStateOf<Bitmap?>(null)
     internal var imagePath by mutableStateOf<String?>(null)
     internal var imageRevision by mutableStateOf(0L)
+    internal var imageDimensions by mutableStateOf<Pair<Int, Int>?>(null)
     internal var previewUnavailable by mutableStateOf(false)
     internal var fileOperationText by mutableStateOf("")
     internal var fileOperationJob: kotlinx.coroutines.Job? = null

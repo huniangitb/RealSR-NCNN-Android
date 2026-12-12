@@ -2,8 +2,6 @@
 
 package com.tumuyan.ncnn.realsr
 
-import android.graphics.Bitmap
-import android.graphics.Canvas
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -81,13 +79,13 @@ internal fun MainActivity.HomeContent(isWideScreen: Boolean) {
     Column(Modifier.fillMaxSize()) {
         val topAppBarScrollBehavior = MiuixScrollBehavior()
         AdaptiveTopAppBar(
-            title = "",
+            title = getString(R.string.app_name),
             isWideScreen = isWideScreen,
             forceCompact = true,
             scrollBehavior = topAppBarScrollBehavior,
             actions = {
                 // 进度展示(位于停止/分享按钮左边)
-                if (busy || fileOperationActive || progressText.isNotEmpty()) {
+                if (busy || fileOperationActive) {
                     Text(
                         text = fileOperationText.ifEmpty { progressText }.ifEmpty { getString(R.string.busy) },
                         color = MiuixTheme.colorScheme.primary,
@@ -186,7 +184,6 @@ internal fun MainActivity.HomeContent(isWideScreen: Boolean) {
                         item(key = "input") { HomeInputSummary() }
                         item(key = "commands") { HomeCommandCard() }
                         item(key = "actions") { HomeActions() }
-                        item(key = "status") { HomeStatus() }
                     }
                     BoxWithConstraints(Modifier.weight(1f).fillMaxHeight()) {
                         val previewHeight = (maxHeight - 160.dp).coerceIn(320.dp, 720.dp)
@@ -209,7 +206,6 @@ internal fun MainActivity.HomeContent(isWideScreen: Boolean) {
                         item(key = "input") { HomeInputSummary() }
                         item(key = "commands") { HomeCommandCard() }
                         item(key = "actions") { HomeActions() }
-                        item(key = "status") { HomeStatus() }
                         item(key = "preview") { HomePreview(320.dp) }
                         item(key = "log") { HomeLog() }
                     }
@@ -421,10 +417,18 @@ private fun MainActivity.HomeStatus() {
         shareEnabled -> getString(R.string.home_result_ready)
         else -> ""
     }
-    if (status.isNotEmpty()) {
+    val dimensions = imageDimensions
+    if (status.isNotEmpty() || dimensions != null) {
         Card(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
             Column(Modifier.padding(16.dp).semantics { liveRegion = LiveRegionMode.Polite }) {
-                Text(status, style = MiuixTheme.textStyles.main)
+                if (dimensions != null) {
+                    Text(
+                        getString(R.string.preview_dimensions, dimensions.first, dimensions.second),
+                        style = MiuixTheme.textStyles.body1,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    )
+                }
+                if (status.isNotEmpty()) Text(status, style = MiuixTheme.textStyles.main)
                 if (taskFailed && hasInput && assetsReady) {
                     TextButton(text = getString(R.string.run), onClick = { runSelectedCommand() })
                 } else if (shareEnabled && outputSavePath.isNotBlank()) {
@@ -438,6 +442,7 @@ private fun MainActivity.HomeStatus() {
 
 @Composable
 private fun MainActivity.HomePreview(previewHeight: Dp) {
+    Column(Modifier.fillMaxWidth()) {
     if ((showImagePreview && imagePath != null) || previewUnavailable) {
         val previewViewRef = remember { arrayOfNulls<SubsamplingScaleImageView>(1) }
         Box(
@@ -493,18 +498,6 @@ private fun MainActivity.HomePreview(previewHeight: Dp) {
             if (shareEnabled && showImagePreview) {
                 IconButton(
                     onClick = {
-                        val preview = previewViewRef[0]
-                        previewTransitionBitmap = if (preview != null && preview.width > 0 && preview.height > 0) {
-                            try {
-                                Bitmap.createBitmap(preview.width, preview.height, Bitmap.Config.ARGB_8888).also {
-                                    preview.draw(Canvas(it))
-                                }
-                            } catch (_: OutOfMemoryError) {
-                                null
-                            }
-                        } else {
-                            null
-                        }
                         previewFullscreen = true
                     },
                     modifier = Modifier
@@ -536,6 +529,8 @@ private fun MainActivity.HomePreview(previewHeight: Dp) {
                 )
             }
         }
+    }
+    HomeStatus()
     }
 }
 

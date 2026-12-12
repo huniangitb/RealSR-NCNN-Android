@@ -102,15 +102,10 @@ class UiUpgradeSmokeTest {
     }
 
     @Test
-    fun homeDoesNotShowTheApplicationNameAsATitle() {
-        val titleNodes = findNodes {
+    fun homeShowsTheApplicationNameAsATitle() {
+        awaitNode {
             it.isVisibleToUser && it.text?.toString() == context.getString(R.string.app_name)
-        }
-        try {
-            assertTrue("Home should use its section headings without an application-name title", titleNodes.isEmpty())
-        } finally {
-            titleNodes.forEach(AccessibilityNodeInfo::recycle)
-        }
+        }.recycle()
     }
 
     @After
@@ -208,7 +203,7 @@ class UiUpgradeSmokeTest {
     fun successfulImportPublishesPreviewAndFailedImportKeepsIt() {
         val current = requireNotNull(activity)
         awaitAssets(current)
-        val source = File(requireNotNull(workDirectory), "source.png")
+        val source = File(requireNotNull(workDirectory), "input-filename-must-stay-hidden.png")
         writeImage(source, 192, 96)
         val sourceHash = fileHash(source)
         var priorRevision = 0L
@@ -227,6 +222,21 @@ class UiUpgradeSmokeTest {
             assertEquals(installed.absolutePath, current.imagePath)
             assertTrue("A completed import must publish a new image revision", current.imageRevision > priorRevision)
         }
+        awaitNode {
+            it.isVisibleToUser && it.text?.toString() == context.getString(R.string.home_input_selected)
+        }.recycle()
+        val filenameNodes = findNodes {
+            it.isVisibleToUser && listOf(it.text, it.contentDescription).any { label ->
+                label?.toString()?.let { text ->
+                    text.contains(source.nameWithoutExtension) || text.contains(installed.name)
+                } == true
+            }
+        }
+        try {
+            assertTrue("Input filenames must stay hidden while the image preview remains visible", filenameNodes.isEmpty())
+        } finally {
+            filenameNodes.forEach(AccessibilityNodeInfo::recycle)
+        }
         awaitPreview(current, 192)
 
         val installedHash = fileHash(installed)
@@ -243,6 +253,98 @@ class UiUpgradeSmokeTest {
             assertEquals("Failed import must retain the visible input", priorRevision, current.imageRevision)
         }
         assertNoImportResidue(current)
+    }
+
+    @Test
+    fun completionAndActualResolutionAppearBelowThePreview() {
+        val current = requireNotNull(activity)
+        awaitAssets(current)
+        val input = File(requireNotNull(workDirectory), "dimensions-input.png")
+        val output = File(requireNotNull(workDirectory), "dimensions-output.png")
+        writeImage(input, 192, 96)
+        writeImage(output, 384, 192)
+        instrumentation.runOnMainSync {
+            current.hasInput = true
+            current.shareEnabled = false
+            current.busy = false
+            current.taskFeedback = ""
+            current.progressText = ""
+            current.showImage(input, "")
+        }
+        awaitPreview(current, 192)
+        assertDetailsBelowPreview(current, context.getString(R.string.preview_dimensions, 192, 96))
+
+        val completion = "Smoke result completed with actual dimensions"
+        instrumentation.runOnMainSync {
+            current.showImage(output, "")
+            current.taskFeedback = completion
+            current.shareEnabled = true
+            current.progressText = context.getString(R.string.done)
+            current.busy = false
+        }
+        awaitPreview(current, 384)
+        assertDetailsBelowPreview(current, context.getString(R.string.preview_dimensions, 384, 192))
+        assertDetailsBelowPreview(current, completion)
+        val duplicateDoneNodes = findNodes {
+            it.isVisibleToUser && it.text?.toString() == context.getString(R.string.done)
+        }
+        try {
+            assertTrue("Completed progress must not remain in the top app bar", duplicateDoneNodes.isEmpty())
+        } finally {
+            duplicateDoneNodes.forEach(AccessibilityNodeInfo::recycle)
+        }
+    }
+
+    @Test
+    fun fullscreenComparisonIsReadyOnFirstOpenAndCanBeReopened() {
+        val current = requireNotNull(activity)
+        awaitAssets(current)
+        val root = requireNotNull(workDirectory)
+        val input = File(root, "input.png")
+        val output = File(root, "output.png")
+        writeImage(input, 768, 384)
+        writeImage(output, 1536, 768)
+        instrumentation.runOnMainSync {
+            current.dir = root.absolutePath
+            current.hasInput = true
+            current.shareEnabled = true
+            current.busy = false
+            current.taskFeedback = ""
+            current.showImage(output, "")
+        }
+        awaitPreview(current, 1536)
+
+        val openedAt = SystemClock.uptimeMillis()
+        clickText(context.getString(R.string.preview_fullscreen))
+        awaitNode {
+            it.isVisibleToUser && it.text?.toString() == context.getString(R.string.preview_before)
+        }.recycle()
+        awaitNode {
+            it.isVisibleToUser && it.text?.toString() == context.getString(R.string.preview_after)
+        }.recycle()
+        assertTrue(
+            "The warmed before/after comparison should be available promptly on first entry",
+            SystemClock.uptimeMillis() - openedAt < 1_000,
+        )
+        var comparisonContainer: ComparisonPreviewContainer? = null
+        awaitCondition("Fullscreen image viewport must use rounded clipping") {
+            instrumentation.runOnMainSync {
+                comparisonContainer = comparisonContainers(current).singleOrNull()
+            }
+            comparisonContainer?.let { it.width > 0 && it.height > 0 && it.clipToOutline } == true
+        }
+        val viewport = requireNotNull(comparisonContainer)
+        assertTrue("The image card must keep the output image aspect ratio",
+            kotlin.math.abs(viewport.width.toFloat() / viewport.height - 2f) < 0.04f)
+        clickText(context.getString(R.string.preview_close))
+        clickText(context.getString(R.string.preview_fullscreen))
+        awaitNode {
+            it.isVisibleToUser && it.text?.toString() == context.getString(R.string.preview_before)
+        }.recycle()
+        awaitNode {
+            it.isVisibleToUser && it.text?.toString() == context.getString(R.string.preview_after)
+        }.recycle()
+        clickText(context.getString(R.string.preview_close))
     }
 
     @Test
@@ -408,6 +510,52 @@ class UiUpgradeSmokeTest {
             if (view is ViewGroup) for (index in 0 until view.childCount) collect(view.getChildAt(index))
         }
         collect(current.window.decorView)
+    }
+
+    private fun comparisonContainers(current: Activity): List<ComparisonPreviewContainer> = buildList {
+        fun collect(view: View) {
+            if (view is ComparisonPreviewContainer) add(view)
+            if (view is ViewGroup) for (index in 0 until view.childCount) collect(view.getChildAt(index))
+        }
+        collect(current.window.decorView)
+    }
+
+    private fun assertDetailsBelowPreview(current: Activity, text: String) {
+        var detail: AccessibilityNodeInfo? = null
+        awaitCondition("Expected visible image details: $text") {
+            detail = findNode { it.isVisibleToUser && it.text?.toString() == text }
+            if (detail == null) {
+                val previewCenter = IntArray(2)
+                instrumentation.runOnMainSync {
+                    previewViews(current).firstOrNull()?.let { preview ->
+                        preview.getLocationOnScreen(previewCenter)
+                        previewCenter[0] += preview.width / 2
+                    }
+                }
+                findNode { node ->
+                    val bounds = android.graphics.Rect().also(node::getBoundsInScreen)
+                    node.isVisibleToUser && previewCenter[0] in bounds.left until bounds.right &&
+                        node.actionList.any { it.id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id }
+                }?.let { scroll ->
+                    try { scroll.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id) }
+                    finally { scroll.recycle() }
+                }
+                instrumentation.waitForIdleSync()
+            }
+            detail != null
+        }
+        val node = requireNotNull(detail)
+        try {
+            val detailBounds = android.graphics.Rect().also(node::getBoundsInScreen)
+            instrumentation.runOnMainSync {
+                val preview = previewViews(current).single()
+                val position = IntArray(2).also(preview::getLocationOnScreen)
+                assertTrue("Image details must be below the image: $text",
+                    detailBounds.top >= position[1] + preview.height)
+            }
+        } finally {
+            node.recycle()
+        }
     }
 
     private fun clickText(text: String) {

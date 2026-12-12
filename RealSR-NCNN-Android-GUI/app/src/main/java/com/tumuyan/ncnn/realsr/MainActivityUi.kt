@@ -6,13 +6,14 @@ import android.app.Activity
 import androidx.activity.compose.BackHandler
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import androidx.compose.foundation.Image
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.focusable
@@ -32,12 +33,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.absoluteOffset
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.text.ClickableText
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.mutableFloatStateOf
@@ -59,6 +62,10 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalDensity
@@ -72,9 +79,9 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.layout.ContentScale
 import kotlin.math.roundToInt
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -110,9 +117,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.delay
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.lazy.LazyColumn
@@ -133,6 +138,48 @@ internal fun MainActivity.MainScreen() {
     LaunchedEffect(memoryEstimateInput, memoryCommand, assetsReady, busy, fileOperationActive, imageRevision) {
         if (busy || fileOperationActive) cancelMemoryEstimate()
         else if (memoryEstimateInput != null && assetsReady) refreshMemoryEstimate()
+    }
+    val comparisonInputPath = File(dir, "input.png").absolutePath
+    val comparisonOutputPath = File(dir, "output.png").absolutePath
+    val comparisonPreviewPath = imagePath
+    var comparisonData by remember(comparisonInputPath, comparisonOutputPath, comparisonPreviewPath, imageRevision) {
+        mutableStateOf<ComparisonPreviewData?>(null)
+    }
+    var comparisonLoading by remember(comparisonInputPath, comparisonOutputPath, comparisonPreviewPath, imageRevision) {
+        mutableStateOf(false)
+    }
+    LaunchedEffect(
+        comparisonInputPath, comparisonOutputPath, comparisonPreviewPath,
+        imageRevision, shareEnabled,
+    ) {
+        comparisonData = null
+        val isCurrentOutput = comparisonPreviewPath != null &&
+            File(comparisonPreviewPath).absolutePath == comparisonOutputPath
+        if (!shareEnabled || !isCurrentOutput) {
+            comparisonLoading = false
+            return@LaunchedEffect
+        }
+        comparisonLoading = true
+        var decoded: ComparisonPreviewData? = null
+        try {
+            val ready = withContext(Dispatchers.IO) {
+                decodeComparisonPreviewData(comparisonInputPath, comparisonOutputPath).also {
+                    decoded = it
+                }
+            }
+            comparisonData = ready
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: RuntimeException) {
+            comparisonData = null
+        } catch (_: OutOfMemoryError) {
+            comparisonData = null
+        } finally {
+            comparisonLoading = false
+            // Cancellation can finish the blocking decode but discard withContext's return value.
+            // Recycle only when the bitmap pair was never published to Compose/AndroidView.
+            decoded?.takeIf { it !== comparisonData }?.recycleUnpublished()
+        }
     }
     val pagerState = rememberPagerState(pageCount = { 3 })
     val coroutineScope = rememberCoroutineScope()
@@ -270,130 +317,110 @@ internal fun MainActivity.MainScreen() {
         // abruptly tearing down the zoomable image when the user presses Back or Close.
         AnimatedVisibility(
             visible = previewFullscreen,
-            enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.96f, animationSpec = tween(180)),
-            exit = fadeOut(tween(160)) + scaleOut(targetScale = 0.96f, animationSpec = tween(160)),
+            enter = fadeIn(tween(170)),
+            exit = fadeOut(tween(220)),
         ) {
-            FullscreenPreviewOverlay()
+            FullscreenPreviewOverlay(
+                previewData = comparisonData,
+                comparisonLoading = comparisonLoading,
+            )
         }
     }
 }
 
-/**
- * 解码对比用的处理前位图: 按处理后图片尺寸等比缩放, 并降采样限制最长边不超过
- * MAX_COMPARE_BITMAP_SIZE(硬件纹理上限), 避免 "trying to draw too large bitmap" 崩溃。
- * @return (位图, 降采样比例 = 位图宽 / 原处理后图片宽)
- */
-private fun decodeScaledCompareBitmap(inputPath: String, outputPath: String): Pair<Bitmap, Float>? {
-    // 读取处理后图片尺寸(仅边界, 不分配内存)
-    val outOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeFile(outputPath, outOpts)
-    val outW = outOpts.outWidth
-    val outH = outOpts.outHeight
-    if (outW <= 0 || outH <= 0) return null
-    // 降采样比例: 最长边超过纹理上限时等比缩小
-    val maxDim = MAX_COMPARE_BITMAP_SIZE
-    val ratio = if (maxOf(outW, outH) > maxDim) maxDim.toFloat() / maxOf(outW, outH) else 1f
-    val targetW = (outW * ratio).toInt().coerceAtLeast(1)
-    val targetH = (outH * ratio).toInt().coerceAtLeast(1)
-    // 读取处理前图片尺寸
-    val inOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeFile(inputPath, inOpts)
-    if (inOpts.outWidth <= 0 || inOpts.outHeight <= 0) return null
-    // 输入与输出的长宽比可能不同, 两个方向都限制后才做精确缩放。
-    val maxDecodeDimension = (maxOf(targetW, targetH) * 2).coerceAtMost(maxDim)
+/** Preview bitmap pair is warmed before the viewer opens and retained while Compose can draw it. */
+private data class ComparisonPreviewData(
+    val input: Bitmap,
+    val outputPreview: Bitmap,
+    val outputWidth: Int,
+    val outputHeight: Int,
+    /** Bitmap pixels per source-image pixel. */
+    val outputRatio: Float,
+) {
+    fun recycleUnpublished() {
+        input.recycle()
+        outputPreview.recycle()
+    }
+}
+
+/** Decode a bounded comparison pair in the background so fullscreen entry doesn't start from zero. */
+private fun decodeComparisonPreviewData(inputPath: String, outputPath: String): ComparisonPreviewData? {
+    val outputBounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(outputPath, outputBounds)
+    val outputWidth = outputBounds.outWidth
+    val outputHeight = outputBounds.outHeight
+    if (outputWidth <= 0 || outputHeight <= 0) return null
+
+    val ratio = minOf(
+        1f,
+        MAX_COMPARE_BITMAP_SIZE.toFloat() / maxOf(outputWidth, outputHeight),
+    )
+    val targetWidth = (outputWidth * ratio).roundToInt().coerceAtLeast(1)
+    val targetHeight = (outputHeight * ratio).roundToInt().coerceAtLeast(1)
+    val outputPreview = decodeScaledBitmap(outputPath, targetWidth, targetHeight) ?: return null
+    var keepOutputPreview = false
+    try {
+        val inputPreview = decodeScaledBitmap(inputPath, targetWidth, targetHeight) ?: return null
+        keepOutputPreview = true
+        return ComparisonPreviewData(inputPreview, outputPreview, outputWidth, outputHeight, ratio)
+    } finally {
+        if (!keepOutputPreview) outputPreview.recycle()
+    }
+}
+
+private fun decodeScaledBitmap(path: String, targetWidth: Int, targetHeight: Int): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(path, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+    val maxDecodeDimension = (maxOf(targetWidth, targetHeight) * 2)
+        .coerceAtMost(MAX_COMPARE_BITMAP_SIZE)
     var sampleSize = 1
     while (
-        inOpts.outWidth / sampleSize > maxDecodeDimension ||
-        inOpts.outHeight / sampleSize > maxDecodeDimension
+        bounds.outWidth / sampleSize > maxDecodeDimension ||
+        bounds.outHeight / sampleSize > maxDecodeDimension
     ) {
         sampleSize *= 2
     }
-    val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-    val inBmp = BitmapFactory.decodeFile(inputPath, decodeOpts) ?: return null
+    val decoded = BitmapFactory.decodeFile(
+        path,
+        BitmapFactory.Options().apply { inSampleSize = sampleSize },
+    ) ?: return null
     var scaled: Bitmap? = null
     try {
-        scaled = Bitmap.createScaledBitmap(inBmp, targetW, targetH, true)
-        return Pair(scaled, ratio)
+        scaled = Bitmap.createScaledBitmap(decoded, targetWidth, targetHeight, true)
+        return scaled
     } finally {
-        if (scaled !== inBmp) inBmp.recycle()
+        if (scaled !== decoded) decoded.recycle()
     }
 }
 
 /** 全屏预览覆盖层:黑底全窗口显示处理结果, 支持左右拖动虚线对比处理前后图片 */
 @Composable
-private fun MainActivity.FullscreenPreviewOverlay() {
+private fun MainActivity.FullscreenPreviewOverlay(
+    previewData: ComparisonPreviewData?,
+    comparisonLoading: Boolean,
+) {
     val previewPath = imagePath
-    val inputPath = File(dir, "input.png").absolutePath
-    val outputPath = File(dir, "output.png").absolutePath
-    val transitionSnapshot = previewTransitionBitmap
-    var showTransitionSnapshot by remember(transitionSnapshot) {
-        mutableStateOf(transitionSnapshot != null)
-    }
     var fullscreenImageReady by remember(previewPath) { mutableStateOf(false) }
-    LaunchedEffect(transitionSnapshot, fullscreenImageReady) {
-        val snapshot = transitionSnapshot ?: return@LaunchedEffect
-        if (!fullscreenImageReady) {
-            delay(1_600)
-            if (!fullscreenImageReady) {
-                showTransitionSnapshot = false
-                delay(240)
-                if (previewTransitionBitmap === snapshot) {
-                    previewTransitionBitmap = null
-                    snapshot.recycle()
-                }
-                return@LaunchedEffect
-            }
-        }
-        showTransitionSnapshot = false
-        delay(240)
-        if (previewTransitionBitmap === snapshot) {
-            previewTransitionBitmap = null
-            snapshot.recycle()
-        }
-    }
-    DisposableEffect(transitionSnapshot) {
-        onDispose {
-            val snapshot = transitionSnapshot
-            if (snapshot != null && previewTransitionBitmap === snapshot) {
-                previewTransitionBitmap = null
-                snapshot.recycle()
-            }
-        }
-    }
     var dividerFraction by remember { mutableFloatStateOf(0.5f) }
     var previewWidth by remember { mutableIntStateOf(0) }
     val previewViewRef = remember { arrayOfNulls<ComparisonPreviewContainer>(1) }
-    var compareData by remember(inputPath, outputPath, previewPath, imageRevision) {
-        mutableStateOf<Pair<Bitmap, Float>?>(null)
-    }
-    var comparisonLoading by remember(inputPath, outputPath, previewPath, imageRevision) {
-        mutableStateOf(true)
-    }
-    LaunchedEffect(inputPath, outputPath, previewPath, imageRevision) {
-        var decoded: Pair<Bitmap, Float>? = null
-        try {
-            withContext(Dispatchers.IO) {
-                // Keep ownership here even if cancellation discards withContext's return value.
-                decoded = decodeScaledCompareBitmap(inputPath, outputPath)
-            }
-            compareData = decoded
-            comparisonLoading = false
-            awaitCancellation()
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: RuntimeException) {
-            comparisonLoading = false
-        } catch (_: OutOfMemoryError) {
-            comparisonLoading = false
-        } finally {
-            val bitmap = decoded?.first
-            val view = previewViewRef[0]
-            if (view?.comparisonBitmap === bitmap) view?.comparisonBitmap = null
-            bitmap?.recycle()
-        }
-    }
-    val compareBitmap = compareData?.first
-    val compareRatio = compareData?.second ?: 1f
+    val compareBitmap = previewData?.input
+    val compareRatio = previewData?.outputRatio ?: 1f
+    val outputBitmap = remember(previewData) { previewData?.outputPreview?.asImageBitmap() }
+    val inputBitmap = remember(previewData) { previewData?.input?.asImageBitmap() }
+    val liveImageAlpha by animateFloatAsState(
+        targetValue = if (fullscreenImageReady) 1f else 0f,
+        animationSpec = tween(180),
+        label = "comparisonTileHandoff",
+    )
+    val dimensions = previewData?.let { it.outputWidth to it.outputHeight } ?: imageDimensions
+    val previewAspectRatio = dimensions
+        ?.takeIf { it.first > 0 && it.second > 0 }
+        ?.let { it.first.toFloat() / it.second }
+        ?.takeIf { it.isFinite() && it > 0f }
+        ?: 1f
     val comparisonDescription = getString(R.string.preview_compare_position)
     val comparisonInteraction = remember { MutableInteractionSource() }
     val comparisonFocused by comparisonInteraction.collectIsFocusedAsState()
@@ -406,128 +433,177 @@ private fun MainActivity.FullscreenPreviewOverlay() {
         dividerFraction = fraction.coerceIn(0f, 1f)
         previewViewRef[0]?.dividerX = dividerFraction * previewWidth
     }
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black)
-            .onSizeChanged {
-                previewWidth = it.width
-                previewViewRef[0]?.dividerX = dividerFraction * it.width
-            },
+    BoxWithConstraints(
+        modifier = Modifier.fillMaxSize().background(Color.Black),
     ) {
-        AndroidView(
-            factory = { ctx -> ComparisonPreviewContainer(ctx) },
-            update = { view ->
-                previewViewRef[0] = view
-                if (previewPath != null) view.setImagePath(previewPath, imageRevision)
-                view.onImageReady = { fullscreenImageReady = true }
-                view.comparisonBitmap = compareBitmap
-                view.comparisonRatio = compareRatio
-                view.dividerX = dividerFraction * previewWidth
-            },
-            onRelease = { view ->
-                previewViewRef[0] = null
-                view.onImageReady = null
-                view.release()
-            },
-            modifier = Modifier.fillMaxSize(),
-        )
-        if (transitionSnapshot != null) {
-            AnimatedVisibility(
-                visible = showTransitionSnapshot,
-                enter = fadeIn(tween(0)),
-                exit = fadeOut(tween(240)),
+        AnimatedVisibility(
+            visible = previewFullscreen,
+            modifier = Modifier.align(Alignment.Center),
+            enter = scaleIn(initialScale = 0.94f, animationSpec = tween(240)),
+            exit = scaleOut(targetScale = 0.94f, animationSpec = tween(180)),
+        ) {
+            Card(
+                modifier = Modifier
+                    .padding(horizontal = 16.dp)
+                    .fillMaxWidth()
+                    .aspectRatio(previewAspectRatio),
+                cornerRadius = 24.dp,
+                insideMargin = PaddingValues(0.dp),
             ) {
-                Image(
-                    bitmap = transitionSnapshot.asImageBitmap(),
-                    contentDescription = null,
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            }
-        }
-        if (compareBitmap != null) {
             Box(
                 modifier = Modifier
-                    .align(AbsoluteAlignment.TopLeft)
-                    .fillMaxHeight()
-                    .width(48.dp)
-                    .absoluteOffset { IntOffset(handleLeft().roundToInt(), 0) }
-                    .semantics {
-                        contentDescription = comparisonDescription
-                        progressBarRangeInfo = ProgressBarRangeInfo(dividerFraction, 0f..1f)
-                        setProgress { fraction ->
-                            if (!fraction.isFinite()) false
-                            else {
-                                setDividerFraction(fraction)
-                                true
-                            }
-                        }
-                    }
-                    .onKeyEvent { event ->
-                        if (event.type != KeyEventType.KeyDown) false
-                        else when (event.key) {
-                            Key.DirectionLeft -> { setDividerFraction(dividerFraction - 0.05f); true }
-                            Key.DirectionRight -> { setDividerFraction(dividerFraction + 0.05f); true }
-                            Key.MoveHome -> { setDividerFraction(0f); true }
-                            Key.MoveEnd -> { setDividerFraction(1f); true }
-                            else -> false
-                        }
-                    }
-                    .focusable(interactionSource = comparisonInteraction)
-                    .pointerInput(previewWidth) {
-                        detectHorizontalDragGestures { change, dragAmount ->
-                            change.consume()
-                            setDividerFraction(dividerFraction + dragAmount / previewWidth.coerceAtLeast(1))
-                        }
+                    .fillMaxSize()
+                    .clip(RoundedCornerShape(24.dp))
+                    .onSizeChanged {
+                        previewWidth = it.width
+                        previewViewRef[0]?.dividerX = dividerFraction * it.width
                     },
             ) {
-                Box(
-                    modifier = Modifier
-                        .align(AbsoluteAlignment.CenterLeft)
-                        .absoluteOffset { IntOffset((dividerFraction * previewWidth - handleLeft()).roundToInt() - 1.dp.roundToPx(), 0) }
-                        .width(2.dp)
-                        .fillMaxHeight()
-                        .background(Color.White.copy(alpha = 0.9f)),
+                AndroidView(
+                    factory = { ctx -> ComparisonPreviewContainer(ctx) },
+                    update = { view ->
+                        previewViewRef[0] = view
+                        if (previewPath != null) {
+                            view.setImagePath(
+                                previewPath,
+                                imageRevision,
+                                previewData?.outputPreview,
+                                previewData?.outputWidth ?: 0,
+                                previewData?.outputHeight ?: 0,
+                            )
+                        }
+                        view.onImageReady = { fullscreenImageReady = true }
+                        view.comparisonBitmap = compareBitmap
+                        view.comparisonRatio = compareRatio
+                        view.dividerX = dividerFraction * previewWidth
+                    },
+                    onRelease = { view ->
+                        previewViewRef[0] = null
+                        view.onImageReady = null
+                        view.release()
+                    },
+                    modifier = Modifier.fillMaxSize().graphicsLayer { alpha = liveImageAlpha },
                 )
-                Box(
-                    modifier = Modifier
-                        .align(AbsoluteAlignment.CenterLeft)
-                        .absoluteOffset { IntOffset((dividerFraction * previewWidth - handleLeft()).roundToInt() - 16.dp.roundToPx(), 0) }
-                        .size(32.dp)
-                        .background(Color.White, CircleShape)
-                        .then(if (comparisonFocused) Modifier.border(3.dp, MiuixTheme.colorScheme.primary, CircleShape) else Modifier),
-                )
+                if (previewData != null && outputBitmap != null && inputBitmap != null) {
+                    Canvas(
+                        modifier = Modifier.matchParentSize().graphicsLayer { alpha = 1f - liveImageAlpha },
+                    ) {
+                        val targetSize = IntSize(
+                            size.width.roundToInt().coerceAtLeast(1),
+                            size.height.roundToInt().coerceAtLeast(1),
+                        )
+                        drawImage(
+                            image = outputBitmap,
+                            srcOffset = IntOffset.Zero,
+                            srcSize = IntSize(outputBitmap.width, outputBitmap.height),
+                            dstOffset = IntOffset.Zero,
+                            dstSize = targetSize,
+                            filterQuality = FilterQuality.Medium,
+                        )
+                        drawContext.canvas.save()
+                        drawContext.canvas.clipRect(Rect(0f, 0f, dividerFraction * size.width, size.height))
+                        drawImage(
+                            image = inputBitmap,
+                            srcOffset = IntOffset.Zero,
+                            srcSize = IntSize(inputBitmap.width, inputBitmap.height),
+                            dstOffset = IntOffset.Zero,
+                            dstSize = targetSize,
+                            filterQuality = FilterQuality.Medium,
+                        )
+                        drawContext.canvas.restore()
+                    }
+                }
+                if (compareBitmap != null) {
+                    Box(
+                        modifier = Modifier
+                            .align(AbsoluteAlignment.TopLeft)
+                            .fillMaxHeight()
+                            .width(48.dp)
+                            .absoluteOffset { IntOffset(handleLeft().roundToInt(), 0) }
+                            .semantics {
+                                contentDescription = comparisonDescription
+                                progressBarRangeInfo = ProgressBarRangeInfo(dividerFraction, 0f..1f)
+                                setProgress { fraction ->
+                                    if (!fraction.isFinite()) false
+                                    else {
+                                        setDividerFraction(fraction)
+                                        true
+                                    }
+                                }
+                            }
+                            .onKeyEvent { event ->
+                                if (event.type != KeyEventType.KeyDown) false
+                                else when (event.key) {
+                                    Key.DirectionLeft -> { setDividerFraction(dividerFraction - 0.05f); true }
+                                    Key.DirectionRight -> { setDividerFraction(dividerFraction + 0.05f); true }
+                                    Key.MoveHome -> { setDividerFraction(0f); true }
+                                    Key.MoveEnd -> { setDividerFraction(1f); true }
+                                    else -> false
+                                }
+                            }
+                            .focusable(interactionSource = comparisonInteraction)
+                            .pointerInput(previewWidth) {
+                                detectHorizontalDragGestures { change, dragAmount ->
+                                    change.consume()
+                                    setDividerFraction(dividerFraction + dragAmount / previewWidth.coerceAtLeast(1))
+                                }
+                            },
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .align(AbsoluteAlignment.CenterLeft)
+                                .absoluteOffset { IntOffset((dividerFraction * previewWidth - handleLeft()).roundToInt() - 1.dp.roundToPx(), 0) }
+                                .width(2.dp)
+                                .fillMaxHeight()
+                                .background(Color.White.copy(alpha = 0.9f)),
+                        )
+                        Box(
+                            modifier = Modifier
+                                .align(AbsoluteAlignment.CenterLeft)
+                                .absoluteOffset { IntOffset((dividerFraction * previewWidth - handleLeft()).roundToInt() - 16.dp.roundToPx(), 0) }
+                                .size(32.dp)
+                                .background(MiuixTheme.colorScheme.primary, CircleShape)
+                                .border(2.dp, MiuixTheme.colorScheme.surface, CircleShape)
+                                .then(if (comparisonFocused) Modifier.border(3.dp, MiuixTheme.colorScheme.onSurface, CircleShape) else Modifier),
+                        )
+                    }
+                    Card(
+                        modifier = Modifier.align(AbsoluteAlignment.BottomLeft).padding(12.dp),
+                        cornerRadius = 12.dp,
+                        insideMargin = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    ) {
+                        Text(
+                            getString(R.string.preview_before),
+                            color = MiuixTheme.colorScheme.onSurface,
+                            style = MiuixTheme.textStyles.body2,
+                        )
+                    }
+                    Card(
+                        modifier = Modifier.align(AbsoluteAlignment.BottomRight).padding(12.dp),
+                        cornerRadius = 12.dp,
+                        insideMargin = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    ) {
+                        Text(
+                            getString(R.string.preview_after),
+                            color = MiuixTheme.colorScheme.onSurface,
+                            style = MiuixTheme.textStyles.body2,
+                        )
+                    }
+                } else {
+                    Card(
+                        modifier = Modifier.align(Alignment.BottomCenter).padding(16.dp),
+                        cornerRadius = 12.dp,
+                        insideMargin = PaddingValues(horizontal = 14.dp, vertical = 9.dp),
+                    ) {
+                        Text(
+                            text = getString(if (comparisonLoading) R.string.preview_compare_loading else R.string.preview_compare_unavailable),
+                            color = MiuixTheme.colorScheme.onSurface,
+                            style = MiuixTheme.textStyles.body2,
+                        )
+                    }
+                }
             }
-            Text(
-                getString(R.string.preview_before),
-                color = Color.White,
-                modifier = Modifier
-                    .align(AbsoluteAlignment.BottomLeft)
-                    .padding(16.dp)
-                    .background(Color.Black.copy(alpha = 0.6f))
-                    .padding(8.dp),
-            )
-            Text(
-                getString(R.string.preview_after),
-                color = Color.White,
-                modifier = Modifier
-                    .align(AbsoluteAlignment.BottomRight)
-                    .padding(16.dp)
-                    .background(Color.Black.copy(alpha = 0.6f))
-                    .padding(8.dp),
-            )
-        } else {
-            Text(
-                text = getString(if (comparisonLoading) R.string.preview_compare_loading else R.string.preview_compare_unavailable),
-                color = Color.White,
-                style = MiuixTheme.textStyles.body2,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(16.dp)
-                    .background(Color.Black.copy(alpha = 0.6f))
-                    .padding(8.dp),
-            )
+        }
         }
         IconButton(
             onClick = { previewFullscreen = false },
@@ -536,9 +612,13 @@ private fun MainActivity.FullscreenPreviewOverlay() {
                 .displayCutoutPadding()
                 .padding(8.dp)
                 .size(48.dp),
-            backgroundColor = Color.Black.copy(alpha = 0.5f),
+            backgroundColor = MiuixTheme.colorScheme.surface.copy(alpha = 0.86f),
         ) {
-            Icon(painter = rememberSymbolPainter(MiuixIcons.Symbol.Close1), contentDescription = getString(R.string.preview_close), tint = Color.White)
+            Icon(
+                painter = rememberSymbolPainter(MiuixIcons.Symbol.Close1),
+                contentDescription = getString(R.string.preview_close),
+                tint = MiuixTheme.colorScheme.onSurface,
+            )
         }
     }
 }

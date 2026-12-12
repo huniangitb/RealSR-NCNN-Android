@@ -3,16 +3,20 @@ package com.tumuyan.ncnn.realsr
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.PointF
 import android.graphics.RectF
 import android.view.View
+import android.view.ViewOutlineProvider
 import android.widget.FrameLayout
 import com.davemorrissey.labs.subscaleview.ImageSource
 import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView
 
 /** Keeps the before image in the same Android view traversal as the zoomable after image. */
 internal class ComparisonPreviewContainer(context: Context) : FrameLayout(context) {
+    private val cornerRadius = 24f * context.resources.displayMetrics.density
     private val outputView = SubsamplingScaleImageView(context).apply {
         setMinimumDpi(40)
     }
@@ -21,6 +25,7 @@ internal class ComparisonPreviewContainer(context: Context) : FrameLayout(contex
     var imagePath: String? = null
         private set
     private var imageRevision: Long = Long.MIN_VALUE
+    private var imagePreview: Bitmap? = null
 
     var onImageReady: (() -> Unit)? = null
         set(value) {
@@ -50,6 +55,13 @@ internal class ComparisonPreviewContainer(context: Context) : FrameLayout(contex
         }
 
     init {
+        background = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
+        clipToOutline = true
+        outlineProvider = object : ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: Outline) {
+                outline.setRoundRect(0, 0, view.width, view.height, cornerRadius)
+            }
+        }
         addView(outputView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(inputOverlay, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
@@ -73,16 +85,34 @@ internal class ComparisonPreviewContainer(context: Context) : FrameLayout(contex
         })
     }
 
-    fun setImagePath(path: String, revision: Long) {
-        if (imagePath == path && imageRevision == revision) return
+    fun setImagePath(
+        path: String,
+        revision: Long,
+        preview: Bitmap?,
+        sourceWidth: Int,
+        sourceHeight: Int,
+    ) {
+        if (imagePath == path && imageRevision == revision && imagePreview === preview) return
         imageReady = false
         imagePath = path
         imageRevision = revision
-        outputView.setImage(ImageSource.uri(path))
+        imagePreview = preview
+        val imageSource = if (sourceWidth > 0 && sourceHeight > 0) {
+            ImageSource.uri(path).dimensions(sourceWidth, sourceHeight)
+        } else {
+            ImageSource.uri(path)
+        }
+        val previewSource = preview?.let {
+            ImageSource.cachedBitmap(it).tilingDisabled()
+        }
+        // Known bounds let the view become interactive as soon as its cached preview is drawn,
+        // while the URI source initializes full-resolution tiles in the background.
+        outputView.setImage(imageSource, previewSource)
     }
 
     fun release() {
         comparisonBitmap = null
+        imagePreview = null
         outputView.recycle()
     }
 

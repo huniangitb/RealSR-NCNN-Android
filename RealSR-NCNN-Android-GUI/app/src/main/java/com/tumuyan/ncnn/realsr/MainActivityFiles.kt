@@ -680,11 +680,15 @@ internal fun MainActivity.updateImage(path: String, text: String, keepScreen: Bo
                 if (firstImage != null) {
                     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                     BitmapFactory.decodeFile(firstImage.absolutePath, bounds)
+                    imageDimensions = bounds.outWidth.takeIf { it > 0 }?.let { width ->
+                        bounds.outHeight.takeIf { it > 0 }?.let { height -> width to height }
+                    }
                     previewUnavailable = bounds.outWidth <= 0 || bounds.outHeight <= 0
                     showImagePreview = !previewUnavailable
                     imagePath = firstImage.path
                     Log.i("saveInputImage", "finish, directory")
                 } else {
+                    imageDimensions = null
                     previewUnavailable = false
                     showImagePreview = false
                     Log.i("saveInputImage", "finish, empty directory")
@@ -693,6 +697,9 @@ internal fun MainActivity.updateImage(path: String, text: String, keepScreen: Bo
             } else {
                 val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 BitmapFactory.decodeFile(path, bounds)
+                imageDimensions = bounds.outWidth.takeIf { it > 0 }?.let { width ->
+                    bounds.outHeight.takeIf { it > 0 }?.let { height -> width to height }
+                }
                 previewUnavailable = bounds.outWidth <= 0 || bounds.outHeight <= 0
                 showImagePreview = !previewUnavailable
                 imagePath = path
@@ -703,6 +710,7 @@ internal fun MainActivity.updateImage(path: String, text: String, keepScreen: Bo
                 Log.i("saveInputImage", "finish, file")
             }
         } else {
+            imageDimensions = null
             previewUnavailable = false
             Log.i("saveInputImage", "skip")
         }
@@ -714,17 +722,22 @@ internal fun MainActivity.showImage(file: File?, info: String) {
     cancelMemoryEstimate()
     memoryEstimateInput = null
     if (file == null) {
+        imageDimensions = null
         previewUnavailable = false
         showImagePreview = false
         log = info
     } else if (file.exists() && !file.isDirectory) {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, bounds)
+        imageDimensions = bounds.outWidth.takeIf { it > 0 }?.let { width ->
+            bounds.outHeight.takeIf { it > 0 }?.let { height -> width to height }
+        }
         previewUnavailable = bounds.outWidth <= 0 || bounds.outHeight <= 0
         showImagePreview = !previewUnavailable
         imagePath = file.absolutePath
         log = getImageResolution(file, info)
     } else if (file.isDirectory) {
+        imageDimensions = null
         previewUnavailable = false
         showImagePreview = false
         val files = file.listFiles()
@@ -734,6 +747,7 @@ internal fun MainActivity.showImage(file: File?, info: String) {
             log = getString(R.string.image_is_directory)
         }
     } else {
+        imageDimensions = null
         previewUnavailable = false
         showImagePreview = false
         log = getString(R.string.image_not_exists)

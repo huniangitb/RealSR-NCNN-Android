@@ -6,6 +6,7 @@
     <string name="preview_before">原图</string>
     <string name="preview_after">处理结果</string>
     <string name="preview_unavailable">此图片格式无法预览，但仍可继续处理</string>
+    <string name="preview_dimensions">%1$d × %2$d 像素</string>
     <string name="preview_fullscreen">全屏对比</string>
     <string name="file_saving">正在保存图片…</string>
     <string name="file_importing">正在导入第 %1$d / %2$d 张图片…</string>

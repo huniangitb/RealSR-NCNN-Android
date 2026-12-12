@@ -6,6 +6,7 @@
     <string name="preview_before">Original</string>
     <string name="preview_after">Result</string>
     <string name="preview_unavailable">Preview is unavailable for this image</string>
+    <string name="preview_dimensions">%1$d × %2$d px</string>
     <string name="preview_fullscreen">Full screen comparison</string>
     <string name="file_saving">Saving image…</string>
     <string name="file_importing">Importing image %1$d of %2$d…</string>
