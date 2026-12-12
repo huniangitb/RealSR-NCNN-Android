@@ -40,7 +40,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.text.ClickableText
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.mutableFloatStateOf
@@ -62,9 +61,10 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
@@ -395,6 +395,36 @@ private fun decodeScaledBitmap(path: String, targetWidth: Int, targetHeight: Int
     }
 }
 
+private fun DrawScope.drawCenterCropped(image: ImageBitmap) {
+    val targetWidth = size.width.roundToInt().coerceAtLeast(1)
+    val targetHeight = size.height.roundToInt().coerceAtLeast(1)
+    val targetAspect = targetWidth.toFloat() / targetHeight
+    val imageAspect = image.width.toFloat() / image.height
+    val sourceWidth: Int
+    val sourceHeight: Int
+    val sourceX: Int
+    val sourceY: Int
+    if (imageAspect > targetAspect) {
+        sourceWidth = (image.height * targetAspect).roundToInt().coerceIn(1, image.width)
+        sourceHeight = image.height
+        sourceX = (image.width - sourceWidth) / 2
+        sourceY = 0
+    } else {
+        sourceWidth = image.width
+        sourceHeight = (image.width / targetAspect).roundToInt().coerceIn(1, image.height)
+        sourceX = 0
+        sourceY = (image.height - sourceHeight) / 2
+    }
+    drawImage(
+        image = image,
+        srcOffset = IntOffset(sourceX, sourceY),
+        srcSize = IntSize(sourceWidth, sourceHeight),
+        dstOffset = IntOffset.Zero,
+        dstSize = IntSize(targetWidth, targetHeight),
+        filterQuality = FilterQuality.Medium,
+    )
+}
+
 /** 全屏预览覆盖层:黑底全窗口显示处理结果, 支持左右拖动虚线对比处理前后图片 */
 @Composable
 private fun MainActivity.FullscreenPreviewOverlay(
@@ -433,7 +463,7 @@ private fun MainActivity.FullscreenPreviewOverlay(
         dividerFraction = fraction.coerceIn(0f, 1f)
         previewViewRef[0]?.dividerX = dividerFraction * previewWidth
     }
-    BoxWithConstraints(
+    Box(
         modifier = Modifier.fillMaxSize().background(Color.Black),
     ) {
         AnimatedVisibility(
@@ -442,18 +472,9 @@ private fun MainActivity.FullscreenPreviewOverlay(
             enter = scaleIn(initialScale = 0.94f, animationSpec = tween(240)),
             exit = scaleOut(targetScale = 0.94f, animationSpec = tween(180)),
         ) {
-            Card(
-                modifier = Modifier
-                    .padding(horizontal = 16.dp)
-                    .fillMaxWidth()
-                    .aspectRatio(previewAspectRatio),
-                cornerRadius = 24.dp,
-                insideMargin = PaddingValues(0.dp),
-            ) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .clip(RoundedCornerShape(24.dp))
                     .onSizeChanged {
                         previewWidth = it.width
                         previewViewRef[0]?.dividerX = dividerFraction * it.width
@@ -488,28 +509,10 @@ private fun MainActivity.FullscreenPreviewOverlay(
                     Canvas(
                         modifier = Modifier.matchParentSize().graphicsLayer { alpha = 1f - liveImageAlpha },
                     ) {
-                        val targetSize = IntSize(
-                            size.width.roundToInt().coerceAtLeast(1),
-                            size.height.roundToInt().coerceAtLeast(1),
-                        )
-                        drawImage(
-                            image = outputBitmap,
-                            srcOffset = IntOffset.Zero,
-                            srcSize = IntSize(outputBitmap.width, outputBitmap.height),
-                            dstOffset = IntOffset.Zero,
-                            dstSize = targetSize,
-                            filterQuality = FilterQuality.Medium,
-                        )
+                        drawCenterCropped(outputBitmap)
                         drawContext.canvas.save()
                         drawContext.canvas.clipRect(Rect(0f, 0f, dividerFraction * size.width, size.height))
-                        drawImage(
-                            image = inputBitmap,
-                            srcOffset = IntOffset.Zero,
-                            srcSize = IntSize(inputBitmap.width, inputBitmap.height),
-                            dstOffset = IntOffset.Zero,
-                            dstSize = targetSize,
-                            filterQuality = FilterQuality.Medium,
-                        )
+                        drawCenterCropped(inputBitmap)
                         drawContext.canvas.restore()
                     }
                 }
@@ -602,7 +605,6 @@ private fun MainActivity.FullscreenPreviewOverlay(
                         )
                     }
                 }
-            }
         }
         }
         IconButton(

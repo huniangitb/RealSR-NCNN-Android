@@ -8,6 +8,8 @@ import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.PointF
+import android.os.ParcelFileDescriptor
 import android.os.Bundle
 import android.net.Uri
 import android.os.SystemClock
@@ -16,6 +18,8 @@ import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
+import androidx.test.runner.lifecycle.Stage
 import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -41,6 +45,8 @@ class UiUpgradeSmokeTest {
     private var activity: MainActivity? = null
     private var previewFile: File? = null
     private var workDirectory: File? = null
+    private var virtualDisplayId: Int? = null
+    private var screenshotDisplayId: Long? = null
     private val changedKeys = setOf(
         "tileSize", "extraPath", "savePath", "ORIENTATION", "PrePng", "PreFrame", "format", "name", "name2",
     )
@@ -62,9 +68,33 @@ class UiUpgradeSmokeTest {
         ).use { descriptor ->
             android.os.ParcelFileDescriptor.AutoCloseInputStream(descriptor).use { it.readBytes() }
         }
-        activity = instrumentation.startActivitySync(
-            Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-        ) as MainActivity
+        virtualDisplayId = InstrumentationRegistry.getArguments().getString("displayId")?.toIntOrNull()
+        screenshotDisplayId = InstrumentationRegistry.getArguments().getString("screenshotDisplayId")?.toLongOrNull()
+        val launchIntent = Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val displayId = virtualDisplayId
+        if (displayId == null) {
+            activity = instrumentation.startActivitySync(launchIntent) as MainActivity
+        } else {
+            val component = "${context.packageName}/${MainActivity::class.java.name}"
+            val command = "am start --display $displayId -W -n $component"
+            var launchOutput = ""
+            instrumentation.uiAutomation.executeShellCommand(command).use { descriptor ->
+                launchOutput = ParcelFileDescriptor.AutoCloseInputStream(descriptor).use {
+                    it.readBytes().toString(Charsets.UTF_8)
+                }
+            }
+            val deadline = SystemClock.uptimeMillis() + 15_000
+            while (activity == null && SystemClock.uptimeMillis() < deadline) {
+                instrumentation.runOnMainSync {
+                    activity = ActivityLifecycleMonitorRegistry.getInstance()
+                        .getActivitiesInStage(Stage.RESUMED)
+                        .filterIsInstance<MainActivity>()
+                        .firstOrNull()
+                }
+                if (activity == null) SystemClock.sleep(100)
+            }
+            assertTrue("MainActivity must launch on virtual display $displayId. $launchOutput", activity != null)
+        }
         instrumentation.waitForIdleSync()
     }
 
@@ -106,6 +136,30 @@ class UiUpgradeSmokeTest {
         awaitNode {
             it.isVisibleToUser && it.text?.toString() == context.getString(R.string.app_name)
         }.recycle()
+    }
+
+    @Test
+    fun selectedScaleIsVisibleOnlyOnceOnHome() {
+        val current = requireNotNull(activity)
+        awaitAssets(current)
+        awaitCondition("Selected command must be available before checking its scale") {
+            var available = false
+            instrumentation.runOnMainSync {
+                available = current.command?.getOrNull(current.selectCommand) != null &&
+                    current.displayLabels.getOrNull(current.selectCommand) != null
+            }
+            available
+        }
+        var selectedScale = ""
+        instrumentation.runOnMainSync {
+            val index = current.selectCommand
+            selectedScale = parseLabelDims(
+                current.displayLabels[index],
+                current.command?.getOrNull(index).orEmpty(),
+            ).second
+        }
+        assertTrue("Selected command must expose a visible scale", selectedScale.isNotBlank())
+        assertSingleVisibleText(selectedScale)
     }
 
     @After
@@ -200,6 +254,107 @@ class UiUpgradeSmokeTest {
     }
 
     @Test
+    fun processingOverlayKeepsTheInputVisibleAndClearsOnCompletion() {
+        val current = requireNotNull(activity)
+        awaitAssets(current)
+        val image = File(context.cacheDir, "ui-upgrade-processing.png").also { previewFile = it }
+        writeImage(image, 256, 128)
+        instrumentation.runOnMainSync {
+            current.hasInput = true
+            current.fileOperationText = ""
+            current.showImage(image, "")
+        }
+
+        swipeUp(current)
+        val preview = awaitPreview(current, 256)
+        val baselineBlue = Color.blue(previewSamplePixel(preview, 0.25f, 0.5f))
+        val baselineOutside = previewSamplePixel(preview, 0.5f, 0.05f)
+        instrumentation.runOnMainSync {
+            current.busy = true
+            current.progressText = "Processing: 42%"
+        }
+        SystemClock.sleep(300)
+        val brightnessSamples = buildList {
+            repeat(6) {
+                add(Color.blue(previewSamplePixel(preview, 0.25f, 0.5f)))
+                SystemClock.sleep(150)
+            }
+        }
+        assertTrue(
+            "The processing scrim must visibly dim the image (baseline=$baselineBlue samples=$brightnessSamples)",
+            brightnessSamples.max() < baselineBlue * 0.80f,
+        )
+        assertTrue(
+            "Image brightness must remain within the intended dimming range",
+            brightnessSamples.min() > baselineBlue * 0.55f,
+        )
+        assertTrue(
+            "Image brightness must vary gently while processing",
+            brightnessSamples.max() - brightnessSamples.min() >= 4,
+        )
+        val outsideDuringProcessing = previewSamplePixel(preview, 0.5f, 0.05f)
+        assertEquals(
+            "Processing scrim must not dim the preview container outside the image",
+            baselineOutside,
+            outsideDuringProcessing,
+        )
+        instrumentation.runOnMainSync {
+            assertTrue("The source image must stay ready and visible under the processing overlay", preview.isReady)
+            assertTrue("The source preview View must remain attached while processing", preview.isAttachedToWindow)
+            assertTrue(previewViews(current).contains(preview))
+        }
+
+        instrumentation.runOnMainSync {
+            current.busy = false
+            current.fileOperationText = ""
+            current.progressText = ""
+        }
+        SystemClock.sleep(400)
+        assertTrue(
+            "The processing scrim must clear after the task finishes",
+            Color.blue(previewSamplePixel(preview)) >= baselineBlue * 0.95f,
+        )
+    }
+
+    private fun previewSamplePixel(
+        preview: SubsamplingScaleImageView,
+        xFraction: Float = 0.25f,
+        yFraction: Float = 0.5f,
+    ): Int {
+        val samplePosition = IntArray(2)
+        var sampleX = 0
+        var sampleY = 0
+        instrumentation.runOnMainSync {
+            preview.getLocationOnScreen(samplePosition)
+            sampleX = samplePosition[0] + (preview.width * xFraction).toInt()
+            sampleY = samplePosition[1] + (preview.height * yFraction).toInt()
+        }
+        val screenshot = takeScreenshot()
+        return try {
+            screenshot.getPixel(sampleX, sampleY)
+        } finally {
+            screenshot.recycle()
+        }
+    }
+
+    private fun takeScreenshot(): Bitmap {
+        val displayId = screenshotDisplayId ?: return requireNotNull(instrumentation.uiAutomation.takeScreenshot())
+        val descriptor = instrumentation.uiAutomation.executeShellCommand("screencap -p -d $displayId")
+        return ParcelFileDescriptor.AutoCloseInputStream(descriptor).use { stream ->
+            requireNotNull(BitmapFactory.decodeStream(stream)) { "Could not capture virtual display id $displayId" }
+        }
+    }
+
+    private fun assertSingleVisibleText(text: String) {
+        val nodes = findNodes { it.isVisibleToUser && it.text?.toString() == text }
+        try {
+            assertEquals("Repeated visible content: $text", 1, nodes.size)
+        } finally {
+            nodes.forEach(AccessibilityNodeInfo::recycle)
+        }
+    }
+
+    @Test
     fun successfulImportPublishesPreviewAndFailedImportKeepsIt() {
         val current = requireNotNull(activity)
         awaitAssets(current)
@@ -222,9 +377,14 @@ class UiUpgradeSmokeTest {
             assertEquals(installed.absolutePath, current.imagePath)
             assertTrue("A completed import must publish a new image revision", current.imageRevision > priorRevision)
         }
-        awaitNode {
+        val inputSummaryNodes = findNodes {
             it.isVisibleToUser && it.text?.toString() == context.getString(R.string.home_input_selected)
-        }.recycle()
+        }
+        try {
+            assertTrue("The redundant input summary above the preview must stay removed", inputSummaryNodes.isEmpty())
+        } finally {
+            inputSummaryNodes.forEach(AccessibilityNodeInfo::recycle)
+        }
         val filenameNodes = findNodes {
             it.isVisibleToUser && listOf(it.text, it.contentDescription).any { label ->
                 label?.toString()?.let { text ->
@@ -272,7 +432,9 @@ class UiUpgradeSmokeTest {
             current.showImage(input, "")
         }
         awaitPreview(current, 192)
-        assertDetailsBelowPreview(current, context.getString(R.string.preview_dimensions, 192, 96))
+        val inputDimensions = context.getString(R.string.preview_dimensions, 192, 96)
+        assertDetailsBelowPreview(current, inputDimensions)
+        assertSingleVisibleText(inputDimensions)
 
         val completion = "Smoke result completed with actual dimensions"
         instrumentation.runOnMainSync {
@@ -283,8 +445,11 @@ class UiUpgradeSmokeTest {
             current.busy = false
         }
         awaitPreview(current, 384)
-        assertDetailsBelowPreview(current, context.getString(R.string.preview_dimensions, 384, 192))
+        val outputDimensions = context.getString(R.string.preview_dimensions, 384, 192)
+        assertDetailsBelowPreview(current, outputDimensions)
+        assertSingleVisibleText(outputDimensions)
         assertDetailsBelowPreview(current, completion)
+        assertSingleVisibleText(completion)
         val duplicateDoneNodes = findNodes {
             it.isVisibleToUser && it.text?.toString() == context.getString(R.string.done)
         }
@@ -302,8 +467,9 @@ class UiUpgradeSmokeTest {
         val root = requireNotNull(workDirectory)
         val input = File(root, "input.png")
         val output = File(root, "output.png")
-        writeImage(input, 768, 384)
-        writeImage(output, 1536, 768)
+        // Small source dimensions exceed the view's DPI-based maximum at fullscreen crop scale.
+        writeImage(input, 128, 64)
+        writeImage(output, 256, 128)
         instrumentation.runOnMainSync {
             current.dir = root.absolutePath
             current.hasInput = true
@@ -312,7 +478,7 @@ class UiUpgradeSmokeTest {
             current.taskFeedback = ""
             current.showImage(output, "")
         }
-        awaitPreview(current, 1536)
+        awaitPreview(current, 256)
 
         val openedAt = SystemClock.uptimeMillis()
         clickText(context.getString(R.string.preview_fullscreen))
@@ -327,15 +493,88 @@ class UiUpgradeSmokeTest {
             SystemClock.uptimeMillis() - openedAt < 1_000,
         )
         var comparisonContainer: ComparisonPreviewContainer? = null
-        awaitCondition("Fullscreen image viewport must use rounded clipping") {
+        awaitCondition("Fullscreen image viewport must fill the available display area") {
             instrumentation.runOnMainSync {
                 comparisonContainer = comparisonContainers(current).singleOrNull()
             }
-            comparisonContainer?.let { it.width > 0 && it.height > 0 && it.clipToOutline } == true
+            comparisonContainer?.let { viewport ->
+                val decor = current.window.decorView
+                viewport.width >= decor.width * 0.95f &&
+                    viewport.height >= decor.height * 0.95f &&
+                    !viewport.clipToOutline
+            } == true
         }
-        val viewport = requireNotNull(comparisonContainer)
-        assertTrue("The image card must keep the output image aspect ratio",
-            kotlin.math.abs(viewport.width.toFloat() / viewport.height - 2f) < 0.04f)
+        awaitCondition("Fullscreen output image must be ready before checking its edge pixels") {
+            var ready = false
+            instrumentation.runOnMainSync {
+                ready = (comparisonContainer?.getChildAt(0) as? SubsamplingScaleImageView)?.isReady == true
+            }
+            ready
+        }
+        SystemClock.sleep(240)
+        val screenshot = takeScreenshot()
+        try {
+            val origin = IntArray(2)
+            instrumentation.runOnMainSync { comparisonContainer?.getLocationOnScreen(origin) }
+            val edgePoints = listOf(
+                0.08f to 0.08f,
+                0.92f to 0.08f,
+                0.08f to 0.92f,
+                0.92f to 0.92f,
+            )
+            edgePoints.forEach { (xFraction, yFraction) ->
+                val x = origin[0] + (comparisonContainer!!.width * xFraction).toInt()
+                val y = origin[1] + (comparisonContainer!!.height * yFraction).toInt()
+                val pixel = screenshot.getPixel(x, y)
+                assertTrue(
+                    "Fullscreen image should reach the display edges without broad black margins " +
+                        "(x=$xFraction, y=$yFraction, pixel=#${Integer.toHexString(pixel)})",
+                    Color.red(pixel) < 24 && Color.green(pixel) < 24 && Color.blue(pixel) > 220,
+                )
+            }
+        } finally {
+            screenshot.recycle()
+        }
+        var fitScale = 0f
+        instrumentation.runOnMainSync {
+            val viewport = requireNotNull(comparisonContainer)
+            val imageView = viewport.getChildAt(0) as SubsamplingScaleImageView
+            val initialScale = imageView.scale
+            fitScale = imageView.minScale
+            val cropScale = maxOf(
+                viewport.width.toFloat() / imageView.sWidth,
+                viewport.height.toFloat() / imageView.sHeight,
+            )
+            assertTrue(
+                "The maximum zoom must allow a low-resolution source to fill the fullscreen viewport",
+                imageView.maxScale >= cropScale * 0.99f,
+            )
+            assertTrue(
+                "The initial zoom must reach the scale needed to crop-fill the fullscreen viewport",
+                initialScale >= cropScale * 0.99f,
+            )
+            assertTrue(
+                "Fullscreen should start cropped to fill the screen, while allowing zoom out to the full image",
+                initialScale > fitScale * 1.01f,
+            )
+            assertTrue(
+                "The minimum zoom must fit the complete source inside the fullscreen viewport",
+                imageView.sWidth * fitScale <= viewport.width * 1.01f &&
+                    imageView.sHeight * fitScale <= viewport.height * 1.01f,
+            )
+            imageView.setScaleAndCenter(
+                fitScale,
+                imageView.center ?: PointF(imageView.sWidth / 2f, imageView.sHeight / 2f),
+            )
+        }
+        awaitCondition("The fullscreen image must zoom out from the initial crop") {
+            var zoomedOut = false
+            instrumentation.runOnMainSync {
+                val imageView = comparisonContainer?.getChildAt(0) as? SubsamplingScaleImageView
+                zoomedOut = imageView != null && imageView.scale <= fitScale * 1.02f
+            }
+            zoomedOut
+        }
         clickText(context.getString(R.string.preview_close))
         clickText(context.getString(R.string.preview_fullscreen))
         awaitNode {
@@ -497,7 +736,8 @@ class UiUpgradeSmokeTest {
                     try { scroll.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id) }
                     finally { scroll.recycle() }
                 }
-                instrumentation.waitForIdleSync()
+                swipeUp(current)
+                SystemClock.sleep(100)
             }
             result != null
         }
@@ -616,6 +856,10 @@ class UiUpgradeSmokeTest {
     }
 
     private fun tap(x: Float, y: Float): Boolean {
+        virtualDisplayId?.let { displayId ->
+            runInputCommand("input -d $displayId tap ${x.toInt()} ${y.toInt()}")
+            return true
+        }
         val downTime = SystemClock.uptimeMillis()
         val down = android.view.MotionEvent.obtain(
             downTime, downTime, android.view.MotionEvent.ACTION_DOWN, x, y, 0,
@@ -631,6 +875,59 @@ class UiUpgradeSmokeTest {
         } finally {
             down.recycle()
             up.recycle()
+        }
+    }
+
+    private fun swipeUp(current: Activity) {
+        var width = 0
+        var height = 0
+        instrumentation.runOnMainSync {
+            width = current.window.decorView.width
+            height = current.window.decorView.height
+        }
+        if (width <= 0 || height <= 0) return
+        val x = width / 2f
+        val startY = height * 0.82f
+        val endY = height * 0.24f
+        virtualDisplayId?.let { displayId ->
+            runInputCommand(
+                "input -d $displayId swipe ${x.toInt()} ${startY.toInt()} ${x.toInt()} ${endY.toInt()} 180",
+            )
+            return
+        }
+        val downTime = SystemClock.uptimeMillis()
+        val down = android.view.MotionEvent.obtain(
+            downTime, downTime, android.view.MotionEvent.ACTION_DOWN, x, startY, 0,
+        )
+        try {
+            instrumentation.uiAutomation.injectInputEvent(down, true)
+            repeat(6) { index ->
+                val fraction = (index + 1) / 6f
+                val event = android.view.MotionEvent.obtain(
+                    downTime,
+                    SystemClock.uptimeMillis(),
+                    android.view.MotionEvent.ACTION_MOVE,
+                    x,
+                    startY + (endY - startY) * fraction,
+                    0,
+                )
+                try { instrumentation.uiAutomation.injectInputEvent(event, true) }
+                finally { event.recycle() }
+                SystemClock.sleep(24)
+            }
+            val up = android.view.MotionEvent.obtain(
+                downTime, SystemClock.uptimeMillis(), android.view.MotionEvent.ACTION_UP, x, endY, 0,
+            )
+            try { instrumentation.uiAutomation.injectInputEvent(up, true) }
+            finally { up.recycle() }
+        } finally {
+            down.recycle()
+        }
+    }
+
+    private fun runInputCommand(command: String) {
+        instrumentation.uiAutomation.executeShellCommand(command).use { descriptor ->
+            ParcelFileDescriptor.AutoCloseInputStream(descriptor).use { it.readBytes() }
         }
     }
 

@@ -37,3 +37,15 @@
 - `git diff --check -- RealSR-NCNN-Android-GUI`
 
 截图：`/tmp/realsr-audit-home.png`、`/tmp/realsr-audit-settings.png`、`/tmp/realsr-audit-settings-dark.png`。设备复核覆盖当前连接的平板和本次检查到的浅/深色页面；尚未覆盖其他厂商设备、TalkBack/键盘、大字号和所有错误状态。构建输出只有既有 Android API 弃用警告。工作区中的其他未提交 UI、CLI、MNN 改动均保留，未清理、回滚或提交。
+
+## 全屏预览与处理中状态收尾（2026-12-13）
+
+根据主屏复验补充了设备回归检查：当前主页所选倍率只出现一次；全屏比较的视口覆盖窗口至少 95%，并通过实屏四角像素确认图片铺到边缘。全屏入口使用预热的输入/输出比较位图，首次打开等待标签可见小于 1 秒，关闭后再次打开也可用。移除了全屏预览的外层圆角裁切；打开时先以 `CENTER_CROP` 比例铺满视口，同时将最小缩放保留为 `CENTER_INSIDE`，用户可缩小查看整张原图。处理前的 Canvas 预览和实时图层使用相同的居中裁切方式，避免加载切换时拉伸图片。比较拖柄和“原图 / 处理结果”浮标仍覆盖在图像上方。
+
+处理中设备检查确认输入图片仍保持可见、遮罩只覆盖图片像素且亮度在脉动，任务结束后遮罩清除。主页不再额外显示输入文件摘要；图片下方的分辨率/完成提示保持单份显示，应用名标题保留。
+
+2026-12-13 使用本地 USB 设备 `64a4bad0` 的主显示屏 display 0 完成 `:app:connectedDebugAndroidTest`，12/12 项通过，包含以上处理状态、重复内容与全屏边缘检查。之后的设备检查确认 `settings get global overlay_display_devices` 为 `null`，唯一活动显示器为 display 0，应用焦点回到主 Activity；第三方悬浮窗 `com.omarea.vtools` 的 `SYSTEM_ALERT_WINDOW` app-op 为 `ignore`。最终主屏空闲截图为 `/tmp/realsr-closeout-main-final.png`。
+
+收尾构建通过 `:app:testDebugUnitTest`、`:app:lintDebug`、`:app:assembleDebug`、`:app:assembleDebugAndroidTest` 与 `:app:assembleRelease`；随后重新运行主屏 `:app:connectedDebugAndroidTest`，12/12 通过，包括打开时裁切铺满、缩小到完整图像和四角无黑边检查。默认全屏视图仍会按屏幕比例裁掉不匹配的照片边缘，以满足铺满屏幕的要求；用户可以缩小查看完整画幅。边缘设备用例使用纯色图片验证显示范围，尚未人工评估真实照片初始裁切对构图的影响。主屏当前停留在应用主页，未启用虚拟显示屏。
+
+最后复核发现 `setMinimumDpi(40)` 也限制最大缩放；低分辨率照片原先可能无法达到铺满屏幕所需倍率。全屏预览现在会按需提高最大倍率，保留缩小查看原图的最小倍率。将全屏回归图片降为 256×128 后，主屏设备检查通过最大倍率、初始铺满、四角图像像素和缩小查看完整图像的断言。之后重新运行以上单元测试、lint、debug/release 构建和 `:app:connectedDebugAndroidTest`，12/12 通过。

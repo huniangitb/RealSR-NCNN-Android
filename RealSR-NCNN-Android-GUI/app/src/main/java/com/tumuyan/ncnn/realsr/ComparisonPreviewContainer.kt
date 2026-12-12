@@ -4,21 +4,20 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.PointF
 import android.graphics.RectF
 import android.view.View
-import android.view.ViewOutlineProvider
 import android.widget.FrameLayout
 import com.davemorrissey.labs.subscaleview.ImageSource
 import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView
+import kotlin.math.max
 
 /** Keeps the before image in the same Android view traversal as the zoomable after image. */
 internal class ComparisonPreviewContainer(context: Context) : FrameLayout(context) {
-    private val cornerRadius = 24f * context.resources.displayMetrics.density
     private val outputView = SubsamplingScaleImageView(context).apply {
         setMinimumDpi(40)
+        setMinimumScaleType(SubsamplingScaleImageView.SCALE_TYPE_CENTER_INSIDE)
     }
     private val inputOverlay = ComparisonBitmapOverlay(context)
 
@@ -34,6 +33,7 @@ internal class ComparisonPreviewContainer(context: Context) : FrameLayout(contex
         }
 
     private var imageReady = false
+    private var initialCropApplied = false
 
     var comparisonBitmap: Bitmap? = null
         set(value) {
@@ -56,21 +56,17 @@ internal class ComparisonPreviewContainer(context: Context) : FrameLayout(contex
 
     init {
         background = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
-        clipToOutline = true
-        outlineProvider = object : ViewOutlineProvider() {
-            override fun getOutline(view: View, outline: Outline) {
-                outline.setRoundRect(0, 0, view.width, view.height, cornerRadius)
-            }
-        }
         addView(outputView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(inputOverlay, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
         outputView.setOnImageEventListener(object : SubsamplingScaleImageView.OnImageEventListener {
             override fun onReady() {
+                applyInitialCropScale()
                 markImageReady()
                 syncTransform()
             }
             override fun onImageLoaded() {
+                applyInitialCropScale()
                 markImageReady()
                 syncTransform()
             }
@@ -94,6 +90,7 @@ internal class ComparisonPreviewContainer(context: Context) : FrameLayout(contex
     ) {
         if (imagePath == path && imageRevision == revision && imagePreview === preview) return
         imageReady = false
+        initialCropApplied = false
         imagePath = path
         imageRevision = revision
         imagePreview = preview
@@ -119,6 +116,17 @@ internal class ComparisonPreviewContainer(context: Context) : FrameLayout(contex
     private fun syncTransform() {
         val center = outputView.getCenter() ?: return
         inputOverlay.setTransform(outputView.getScale(), center.x, center.y)
+    }
+
+    private fun applyInitialCropScale() {
+        if (initialCropApplied || !outputView.isReady || width <= 0 || height <= 0) return
+        val imageWidth = outputView.sWidth
+        val imageHeight = outputView.sHeight
+        if (imageWidth <= 0 || imageHeight <= 0) return
+        val cropScale = max(width.toFloat() / imageWidth, height.toFloat() / imageHeight)
+        outputView.setMaxScale(max(outputView.maxScale, cropScale))
+        outputView.setScaleAndCenter(cropScale, PointF(imageWidth / 2f, imageHeight / 2f))
+        initialCropApplied = true
     }
 
     private fun markImageReady() {
