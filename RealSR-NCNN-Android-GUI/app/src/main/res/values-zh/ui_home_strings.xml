@@ -13,8 +13,9 @@
     <string name="file_wait_for_task">请等待当前操作结束后再导入图片。</string>
     <string name="home_input">输入图片</string>
     <string name="home_input_selected">已选择图片</string>
+    <string name="home_preview_empty">选择图片后可预览处理结果</string>
     <string name="home_task_stopped">任务已停止</string>
-    <string name="home_result_ready">处理结果已就绪 · 可全屏查看对比</string>
+    <string name="home_result_ready">处理完成 · 可对比原图</string>
     <string name="home_stop">停止</string>
     <string name="home_share">分享</string>
     <string name="home_more">更多</string>
@@ -25,4 +26,9 @@
     <string name="home_diagnostics">诊断工具</string>
     <string name="file_sharing">正在准备分享图片…</string>
     <string name="file_assets_failed">资源准备失败，请检查剩余空间后重启应用。</string>
+    <string name="home_plan_title">处理方案</string>
+    <string name="home_preview_title">图像预览</string>
+    <string name="home_preview_empty_hint">支持多选批量处理，图片只在本机处理。</string>
+    <string name="home_original_dimensions">原图 %1$d × %2$d 像素</string>
+    <string name="home_output_estimate">预计输出 %1$d × %2$d 像素</string>
 </resources>

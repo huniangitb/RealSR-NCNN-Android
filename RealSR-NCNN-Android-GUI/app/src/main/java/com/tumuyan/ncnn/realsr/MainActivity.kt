@@ -76,6 +76,8 @@ class MainActivity : ComponentActivity() {
     internal var imagePath by mutableStateOf<String?>(null)
     internal var imageRevision by mutableStateOf(0L)
     internal var imageDimensions by mutableStateOf<Pair<Int, Int>?>(null)
+    /** 最近一次选中的输入图尺寸: 结果预览下方向用户交代原图大小, 与当前显示的[imageDimensions]区分开 */
+    internal var sourceImageDimensions by mutableStateOf<Pair<Int, Int>?>(null)
     internal var previewUnavailable by mutableStateOf(false)
     internal var fileOperationText by mutableStateOf("")
     internal var fileOperationJob: kotlinx.coroutines.Job? = null
@@ -155,6 +157,8 @@ class MainActivity : ComponentActivity() {
     internal var mnnAutoTileMargin by mutableStateOf(-1)
     // 缩小插值核(透传 -I): 0=AREA(默认)/1=LANCZOS4/2=CUBIC; 仅"模型倍率 > 目标倍率"时生效
     internal var mnnDownscaleInterp by mutableStateOf(0)
+    /** 外观: 0=跟随系统, 1=浅色, 2=深色(取值与 ui/Theme.kt 的 AppTheme 一致) */
+    internal var themeMode by mutableStateOf(0)
     internal var keepScreen = false
     internal var prePng = true
     internal var preFrame = true
@@ -253,8 +257,10 @@ class MainActivity : ComponentActivity() {
             benchmarkInProgress = savedInstanceState.getBoolean(STATE_BENCHMARK_IN_PROGRESS, false)
         }
         enableEdgeToEdge()
+        // 主题模式必须在首帧前读入, 否则深色模式启动时会先闪一帧浅色
+        themeMode = getSharedPreferences("config", Activity.MODE_PRIVATE).getInt("themeMode", 0)
         setContent {
-            AppTheme {
+            AppTheme(colorMode = themeMode) {
                 MainScreen()
             }
         }
@@ -291,12 +297,13 @@ class MainActivity : ComponentActivity() {
             deleteFile(inputFile)
         }
         refreshHasInput()
-        // 重建(转屏/小窗)时恢复已选图片的预览, 冷启动则显示内置横幅
+        // 重建(转屏/小窗)时恢复已选图片的预览; 冷启动没有输入时展示空状态引导,
+        // 不再把内置横幅当作用户图片显示(会带上虚假的“700 × 280 像素”)
         val restoredInput = inputFile
         if (savedInstanceState != null && hasInput && restoredInput?.isFile == true) {
             showImage(restoredInput, "")
         } else {
-            showImage(titleFile, "")
+            showImage(null, "")
         }
 
         // 资源释放放后台: 首次安装/升级要拷 369MB(698 个文件), 主线程做必 ANR。
@@ -348,6 +355,7 @@ class MainActivity : ComponentActivity() {
         mnnAutoTile = sp.getInt("mnnAutoTile", 1)
         mnnAutoTileMargin = sp.getInt("mnnAutoTileMargin", -1)
         mnnDownscaleInterp = sp.getInt("mnnsrDownscaleInterp", 0)
+        themeMode = sp.getInt("themeMode", 0)
         // 旧版按模型调优键已不适配全局档位, 直接清空
         if (sp.contains("tuneModels")) sp.edit().remove("tuneModels").apply()
         autoSave = sp.getBoolean("autoSave", false)
@@ -485,9 +493,13 @@ class MainActivity : ComponentActivity() {
         )
         progressText = getString(if (success) R.string.done else R.string.notification_fail)
         taskFailed = !success
-        taskFeedback = ProgressLogHelper().getCompletionSummary(
-            success, restoredTaskModelName, restoredTaskNcnn, elapsedMs / 1000f,
-        ) + if (error.isNotBlank()) "\n" + error.take(1000) else ""
+        // 诊断日志里已有 finish/fail 精确耗时; 界面上只保留能读懂的结果一句话。
+        taskFeedback = if (success) {
+            getString(if (shareEnabled) R.string.home_result_ready else R.string.done)
+        } else {
+            getString(R.string.notification_fail) +
+                if (error.isNotBlank()) "\n" + error.take(1000) else ""
+        }
 
         val helper = ProgressLogHelper().also { it.reset() }
         if (restoredTaskBenchmark && success) {
@@ -1016,7 +1028,7 @@ class MainActivity : ComponentActivity() {
         if (q.isEmpty()) return true
         return when {
             q == "help" -> {
-                showImage(titleFile, getString(R.string.default_log))
+                showImage(titleFile, getString(R.string.command_reference))
                 true
             }
             q == "in" -> {

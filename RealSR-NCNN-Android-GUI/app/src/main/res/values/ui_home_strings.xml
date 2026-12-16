@@ -13,8 +13,9 @@
     <string name="file_wait_for_task">Wait for the current operation to finish before importing images.</string>
     <string name="home_input">Input</string>
     <string name="home_input_selected">Image selected</string>
+    <string name="home_preview_empty">Select an image to preview its result</string>
     <string name="home_task_stopped">Task stopped</string>
-    <string name="home_result_ready">Result ready · Open full screen to compare</string>
+    <string name="home_result_ready">Done · Compare with original</string>
     <string name="home_stop">Stop</string>
     <string name="home_share">Share</string>
     <string name="home_more">More</string>
@@ -25,4 +26,9 @@
     <string name="home_diagnostics">Diagnostics</string>
     <string name="file_sharing">Preparing image to share…</string>
     <string name="file_assets_failed">Resources could not be prepared. Check free space and restart the app.</string>
+    <string name="home_plan_title">Processing setup</string>
+    <string name="home_preview_title">Image preview</string>
+    <string name="home_preview_empty_hint">Choose one or more images. Everything is processed on this device.</string>
+    <string name="home_original_dimensions">Original %1$d × %2$d px</string>
+    <string name="home_output_estimate">Estimated output %1$d × %2$d px</string>
 </resources>

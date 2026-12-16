@@ -686,6 +686,7 @@ internal fun MainActivity.updateImage(path: String, text: String, keepScreen: Bo
                     previewUnavailable = bounds.outWidth <= 0 || bounds.outHeight <= 0
                     showImagePreview = !previewUnavailable
                     imagePath = firstImage.path
+                    if (file.absolutePath == inputFile?.absolutePath) sourceImageDimensions = imageDimensions
                     Log.i("saveInputImage", "finish, directory")
                 } else {
                     imageDimensions = null
@@ -703,6 +704,8 @@ internal fun MainActivity.updateImage(path: String, text: String, keepScreen: Bo
                 previewUnavailable = bounds.outWidth <= 0 || bounds.outHeight <= 0
                 showImagePreview = !previewUnavailable
                 imagePath = path
+                // 只有输入图(选中时/转屏恢复时)才记住原图尺寸; 结果预览保留它用于对照
+                if (file.absolutePath == inputFile?.absolutePath) sourceImageDimensions = imageDimensions
                 // 仅在选中输入图片时估算内存; 处理完成后显示输出图不估算(避免对输出图重复放大)
                 log = getImageResolution(file, text)
                 memoryEstimateBase = log
@@ -723,8 +726,10 @@ internal fun MainActivity.showImage(file: File?, info: String) {
     memoryEstimateInput = null
     if (file == null) {
         imageDimensions = null
+        sourceImageDimensions = null
         previewUnavailable = false
         showImagePreview = false
+        imagePath = null
         log = info
     } else if (file.exists() && !file.isDirectory) {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -735,6 +740,7 @@ internal fun MainActivity.showImage(file: File?, info: String) {
         previewUnavailable = bounds.outWidth <= 0 || bounds.outHeight <= 0
         showImagePreview = !previewUnavailable
         imagePath = file.absolutePath
+        if (file.absolutePath == inputFile?.absolutePath) sourceImageDimensions = imageDimensions
         log = getImageResolution(file, info)
     } else if (file.isDirectory) {
         imageDimensions = null

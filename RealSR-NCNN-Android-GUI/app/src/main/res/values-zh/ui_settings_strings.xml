@@ -4,8 +4,10 @@
     <string name="ui_advanced_settings">高级设置</string>
     <string name="ui_advanced_settings_hint">自定义命令、插值滤镜与重置</string>
     <string name="ui_advanced_commands">自定义命令</string>
-    <string name="ui_settings_save_policy">开关和选项即时生效；修改需要保存的内容后，右下角会出现“保存”按钮。</string>
-    <string name="ui_tile_size_hint">切块边长，单位为像素。0 为自动；固定值至少为 32。修改后点“保存”应用。</string>
+    <string name="ui_command_display">命令显示</string>
+    <string name="ui_edit_model_labels">编辑模型备注</string>
+    <string name="ui_settings_save_policy">开关和选项立即生效；其他修改需点右下角“保存”。</string>
+    <string name="ui_tile_size_hint">0 表示自动；手动值至少为 32 像素。</string>
     <string name="ui_tile_size_error">请输入 0（自动），或至少为 32 的整数。</string>
     <string name="ui_tuning_requires_opencl">算子调优仅适用于 OpenCL。选择 Vulkan 时会保留已保存的档位。</string>
     <string name="ui_interp_area">AREA（默认）</string>
@@ -32,4 +34,9 @@
     <string name="ui_unsaved_labels_hint">可以继续编辑并保存修改，或放弃修改后离开。</string>
     <string name="ui_keep_editing">继续编辑</string>
     <string name="ui_discard">放弃修改</string>
+    <string name="ui_appearance">外观</string>
+    <string name="ui_theme_mode">主题</string>
+    <string name="ui_theme_system">跟随系统</string>
+    <string name="ui_theme_light">浅色</string>
+    <string name="ui_theme_dark">深色</string>
 </resources>

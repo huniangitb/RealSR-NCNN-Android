@@ -89,7 +89,8 @@ class LabelEditorActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         sp = getSharedPreferences("config", Activity.MODE_PRIVATE)
-        setContent { AppTheme { LabelEditorScreen() } }
+        val themeMode = sp.getInt("themeMode", 0)
+        setContent { AppTheme(colorMode = themeMode) { LabelEditorScreen() } }
     }
 
     @Composable

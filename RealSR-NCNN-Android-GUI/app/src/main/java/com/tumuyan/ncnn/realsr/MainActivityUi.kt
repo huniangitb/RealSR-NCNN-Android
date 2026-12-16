@@ -11,7 +11,13 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.FastOutLinearInEasing
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -38,6 +44,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.text.ClickableText
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
@@ -48,6 +55,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.AbsoluteAlignment
@@ -92,9 +100,11 @@ import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.NavigationBar
 import top.yukonga.miuix.kmp.basic.NavigationBarItem
 import top.yukonga.miuix.kmp.basic.Scaffold
+import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.SmallTopAppBar
 import top.yukonga.miuix.kmp.basic.SnackbarHost
 import top.yukonga.miuix.kmp.basic.Text
+import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.symbol.Close1
 import top.yukonga.miuix.kmp.icon.symbol.HomeScreen
@@ -105,6 +115,7 @@ import top.yukonga.miuix.kmp.symbol.toImageVector
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
 import top.yukonga.miuix.kmp.basic.TopAppBar
+import top.yukonga.miuix.kmp.preference.ArrowPreference
 import top.yukonga.miuix.kmp.utils.overScrollVertical
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -212,21 +223,6 @@ internal fun MainActivity.MainScreen() {
             selectPage(0)
         }
     }
-    val view = LocalView.current
-    // 全屏时隐藏系统栏(类似视频全屏), 退出时恢复
-    DisposableEffect(previewFullscreen) {
-        val window = (view.context as Activity).window
-        val controller = WindowCompat.getInsetsController(window, view)
-        if (previewFullscreen) {
-            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            controller.hide(WindowInsetsCompat.Type.systemBars())
-        } else {
-            controller.show(WindowInsetsCompat.Type.systemBars())
-        }
-        onDispose {
-            controller.show(WindowInsetsCompat.Type.systemBars())
-        }
-    }
     Box(modifier = Modifier.fillMaxSize()) {
         // 宽屏(pad/折叠屏展开/大屏横屏)判定: 侧边 NavigationRail; 窄屏: 底部导航栏。
         // **用 BoxWithConstraints 的真实测量约束, 而不是 LocalWindowInfo.containerSize**:
@@ -317,10 +313,36 @@ internal fun MainActivity.MainScreen() {
         // abruptly tearing down the zoomable image when the user presses Back or Close.
         AnimatedVisibility(
             visible = previewFullscreen,
-            enter = fadeIn(tween(170)),
-            exit = fadeOut(tween(220)),
+            enter = fadeIn(tween(220, easing = FastOutSlowInEasing)),
+            exit = fadeOut(tween(180, easing = FastOutLinearInEasing)),
         ) {
+            // Image first (soft zoom + fade), then the controls settle in a beat later.
+            // Exit reverses the hierarchy: controls leave first so only the image fades back.
+            val chromeModifier = Modifier.animateEnterExit(
+                enter = fadeIn(tween(150, delayMillis = 90, easing = LinearOutSlowInEasing)) +
+                    slideInVertically(
+                        animationSpec = tween(220, delayMillis = 90, easing = LinearOutSlowInEasing),
+                    ) { height -> height / 14 },
+                exit = fadeOut(tween(90, easing = FastOutLinearInEasing)) +
+                    slideOutVertically(
+                        animationSpec = tween(140, easing = FastOutLinearInEasing),
+                    ) { height -> height / 20 },
+            )
             FullscreenPreviewOverlay(
+                imageModifier = Modifier.animateEnterExit(
+                    enter = fadeIn(
+                        tween(180, delayMillis = 24, easing = LinearOutSlowInEasing),
+                    ) + scaleIn(
+                        initialScale = 0.90f,
+                        animationSpec = spring(dampingRatio = 0.86f, stiffness = 360f),
+                    ),
+                    exit = fadeOut(tween(140, easing = FastOutLinearInEasing)) +
+                        scaleOut(
+                            targetScale = 0.96f,
+                            animationSpec = tween(170, easing = FastOutLinearInEasing),
+                        ),
+                ),
+                chromeModifier = chromeModifier,
                 previewData = comparisonData,
                 comparisonLoading = comparisonLoading,
             )
@@ -428,11 +450,24 @@ private fun DrawScope.drawCenterCropped(image: ImageBitmap) {
 /** 全屏预览覆盖层:黑底全窗口显示处理结果, 支持左右拖动虚线对比处理前后图片 */
 @Composable
 private fun MainActivity.FullscreenPreviewOverlay(
+    imageModifier: Modifier,
+    chromeModifier: Modifier,
     previewData: ComparisonPreviewData?,
     comparisonLoading: Boolean,
 ) {
+    val view = LocalView.current
+    DisposableEffect(view) {
+        val controller = WindowCompat.getInsetsController((view.context as Activity).window, view)
+        val previousBehavior = controller.systemBarsBehavior
+        controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller.hide(WindowInsetsCompat.Type.systemBars())
+        onDispose {
+            controller.systemBarsBehavior = previousBehavior
+            controller.show(WindowInsetsCompat.Type.systemBars())
+        }
+    }
     val previewPath = imagePath
-    var fullscreenImageReady by remember(previewPath) { mutableStateOf(false) }
+    var fullscreenImageReady by remember(previewPath, imageRevision, previewData) { mutableStateOf(false) }
     var dividerFraction by remember { mutableFloatStateOf(0.5f) }
     var previewWidth by remember { mutableIntStateOf(0) }
     val previewViewRef = remember { arrayOfNulls<ComparisonPreviewContainer>(1) }
@@ -442,15 +477,9 @@ private fun MainActivity.FullscreenPreviewOverlay(
     val inputBitmap = remember(previewData) { previewData?.input?.asImageBitmap() }
     val liveImageAlpha by animateFloatAsState(
         targetValue = if (fullscreenImageReady) 1f else 0f,
-        animationSpec = tween(180),
+        animationSpec = tween(220, easing = FastOutSlowInEasing),
         label = "comparisonTileHandoff",
     )
-    val dimensions = previewData?.let { it.outputWidth to it.outputHeight } ?: imageDimensions
-    val previewAspectRatio = dimensions
-        ?.takeIf { it.first > 0 && it.second > 0 }
-        ?.let { it.first.toFloat() / it.second }
-        ?.takeIf { it.isFinite() && it > 0f }
-        ?: 1f
     val comparisonDescription = getString(R.string.preview_compare_position)
     val comparisonInteraction = remember { MutableInteractionSource() }
     val comparisonFocused by comparisonInteraction.collectIsFocusedAsState()
@@ -466,14 +495,8 @@ private fun MainActivity.FullscreenPreviewOverlay(
     Box(
         modifier = Modifier.fillMaxSize().background(Color.Black),
     ) {
-        AnimatedVisibility(
-            visible = previewFullscreen,
-            modifier = Modifier.align(Alignment.Center),
-            enter = scaleIn(initialScale = 0.94f, animationSpec = tween(240)),
-            exit = scaleOut(targetScale = 0.94f, animationSpec = tween(180)),
-        ) {
             Box(
-                modifier = Modifier
+                modifier = imageModifier
                     .fillMaxSize()
                     .onSizeChanged {
                         previewWidth = it.width
@@ -503,7 +526,7 @@ private fun MainActivity.FullscreenPreviewOverlay(
                         view.onImageReady = null
                         view.release()
                     },
-                    modifier = Modifier.fillMaxSize().graphicsLayer { alpha = liveImageAlpha },
+                    modifier = Modifier.fillMaxSize(),
                 )
                 if (previewData != null && outputBitmap != null && inputBitmap != null) {
                     Canvas(
@@ -571,7 +594,10 @@ private fun MainActivity.FullscreenPreviewOverlay(
                         )
                     }
                     Card(
-                        modifier = Modifier.align(AbsoluteAlignment.BottomLeft).padding(12.dp),
+                        modifier = Modifier
+                            .align(AbsoluteAlignment.BottomLeft)
+                            .padding(12.dp)
+                            .then(chromeModifier),
                         cornerRadius = 12.dp,
                         insideMargin = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                     ) {
@@ -582,7 +608,10 @@ private fun MainActivity.FullscreenPreviewOverlay(
                         )
                     }
                     Card(
-                        modifier = Modifier.align(AbsoluteAlignment.BottomRight).padding(12.dp),
+                        modifier = Modifier
+                            .align(AbsoluteAlignment.BottomRight)
+                            .padding(12.dp)
+                            .then(chromeModifier),
                         cornerRadius = 12.dp,
                         insideMargin = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                     ) {
@@ -594,7 +623,10 @@ private fun MainActivity.FullscreenPreviewOverlay(
                     }
                 } else {
                     Card(
-                        modifier = Modifier.align(Alignment.BottomCenter).padding(16.dp),
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(16.dp)
+                            .then(chromeModifier),
                         cornerRadius = 12.dp,
                         insideMargin = PaddingValues(horizontal = 14.dp, vertical = 9.dp),
                     ) {
@@ -606,14 +638,14 @@ private fun MainActivity.FullscreenPreviewOverlay(
                     }
                 }
         }
-        }
         IconButton(
             onClick = { previewFullscreen = false },
             modifier = Modifier
                 .align(Alignment.TopEnd)
                 .displayCutoutPadding()
                 .padding(8.dp)
-                .size(48.dp),
+                .size(48.dp)
+                .then(chromeModifier),
             backgroundColor = MiuixTheme.colorScheme.surface.copy(alpha = 0.86f),
         ) {
             Icon(
@@ -662,6 +694,10 @@ internal fun AdaptiveTopAppBar(
 private fun MainActivity.AboutContent(isWideScreen: Boolean) {
     val topAppBarScrollBehavior = MiuixScrollBehavior()
     val listState = rememberLazyListState()
+    var referenceExpanded by rememberSaveable { mutableStateOf(false) }
+    val aboutSummary = getString(R.string.about_summary)
+    val (aboutIntro, aboutLinks) = remember(aboutSummary) { parseAboutSummary(aboutSummary) }
+    val uriHandler = LocalUriHandler.current
     Column(
         modifier = Modifier
             .fillMaxSize(),
@@ -680,76 +716,93 @@ private fun MainActivity.AboutContent(isWideScreen: Boolean) {
             LazyColumn(
                 state = listState,
                 modifier = Modifier
+                    .widthIn(max = 840.dp)
                     .fillMaxSize()
+                    .align(Alignment.TopCenter)
                     .overScrollVertical(onOffsetChanged = { topAppBarScrollBehavior.state.overscrollOffset = it })
                     .nestedScroll(topAppBarScrollBehavior.nestedScrollConnection),
                 contentPadding = PaddingValues(bottom = 16.dp),
                 overscrollEffect = null,
             ) {
-                item(key = "log") {
-                    Card(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                    ) {
-                        val linkColor = MiuixTheme.colorScheme.primary
-                        val uriHandler = LocalUriHandler.current
-                        val annotated = buildAnnotatedString {
-                            val text = getString(R.string.default_log)
-                            val urlRegex = Regex("""https?://[^\s<>"']+""")
-                            var last = 0
-                            for (m in urlRegex.findAll(text)) {
-                                append(text.substring(last, m.range.first))
-                                val url = m.value
-                                pushStringAnnotation("URL", url)
-                                withStyle(
-                                    SpanStyle(
-                                        color = linkColor,
-                                        textDecoration = TextDecoration.Underline,
-                                    ),
-                                ) { append(url) }
-                                pop()
-                                last = m.range.last + 1
-                            }
-                            append(text.substring(last))
-                        }
-                        ClickableText(
-                            text = annotated,
-                            onClick = { offset ->
-                                annotated.getStringAnnotations("URL", offset, offset)
-                                    .firstOrNull()
-                                    ?.let { uriHandler.openUri(it.item) }
-                            },
+                item(key = "about") {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        SmallTitle(getString(R.string.about_summary_title))
+                        Card(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(12.dp),
-                            style = MiuixTheme.textStyles.button.copy(
-                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                            ),
-                        )
+                                .padding(horizontal = 12.dp)
+                                .padding(bottom = 12.dp),
+                        ) {
+                            if (aboutLinks.isEmpty()) {
+                                AboutLinkedText(
+                                    text = aboutSummary,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(12.dp),
+                                )
+                            } else {
+                                Text(
+                                    text = aboutIntro,
+                                    modifier = Modifier.padding(12.dp),
+                                    style = MiuixTheme.textStyles.body2.copy(
+                                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                    ),
+                                )
+                                aboutLinks.forEach { link ->
+                                    ArrowPreference(
+                                        title = link.label,
+                                        summary = link.note.ifBlank { null },
+                                        onClick = { uriHandler.openUri(link.url) },
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
-                // 添加新模型方法说明
+                // Keep the short actionable guide ahead of the long command reference.
                 item(key = "addModel") {
-                    Card(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(12.dp),
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        SmallTitle(getString(R.string.about_add_model_title))
+                        Card(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp)
+                                .padding(bottom = 12.dp),
                         ) {
                             Text(
-                                text = getString(R.string.about_add_model_title),
-                                style = MiuixTheme.textStyles.title3,
-                            )
-                            Spacer(modifier = Modifier.height(8.dp))
-                            Text(
                                 text = getString(R.string.about_add_model_body),
+                                modifier = Modifier.padding(12.dp),
                                 style = MiuixTheme.textStyles.body2.copy(
                                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                                 ),
                             )
+                        }
+                    }
+                }
+                item(key = "reference") {
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp)
+                            .padding(bottom = 12.dp),
+                    ) {
+                        Column {
+                            TextButton(
+                                text = getString(
+                                    if (referenceExpanded) R.string.about_reference_collapse
+                                    else R.string.about_reference_expand,
+                                ),
+                                onClick = { referenceExpanded = !referenceExpanded },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            AnimatedVisibility(visible = referenceExpanded) {
+                                AboutLinkedText(
+                                    text = getString(R.string.command_reference),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(12.dp),
+                                )
+                            }
                         }
                     }
                 }
@@ -763,6 +816,70 @@ private fun MainActivity.AboutContent(isWideScreen: Boolean) {
             )
         }
     }
+}
+
+internal data class AboutLink(val label: String, val url: String, val note: String = "")
+
+/**
+ * 把 about_summary 里的引导语与 Markdown 链接拆开, 让链接渲染成整行可点的
+ * 偏好项(触控目标远大于正文里的小字链接); 没有链接时调用方回退到整段文本。
+ */
+internal fun parseAboutSummary(text: String): Pair<String, List<AboutLink>> {
+    val linkLine = Regex("""\[([^\]]+)]\((https?://[^)\s]+)\)\s*(.*)""")
+    val intro = mutableListOf<String>()
+    val links = mutableListOf<AboutLink>()
+    for (line in text.lines()) {
+        val trimmed = line.trim()
+        val match = if (trimmed.startsWith("[")) linkLine.matchEntire(trimmed) else null
+        if (match != null) {
+            links += AboutLink(match.groupValues[1], match.groupValues[2], match.groupValues[3])
+        } else if (links.isNotEmpty() && trimmed.isNotEmpty()) {
+            val last = links.removeAt(links.lastIndex)
+            links += last.copy(note = listOf(last.note, trimmed).filter { it.isNotBlank() }.joinToString(" "))
+        } else if (links.isEmpty()) {
+            intro += line
+        }
+    }
+    return intro.joinToString("\n").trim() to links
+}
+
+@Composable
+private fun AboutLinkedText(text: String, modifier: Modifier = Modifier) {
+    val linkColor = MiuixTheme.colorScheme.primary
+    val uriHandler = LocalUriHandler.current
+    val annotated = remember(text, linkColor) {
+        buildAnnotatedString {
+            val urlRegex = Regex("""\[([^\]]+)]\((https?://[^)\s]+)\)|https?://[^\s<>"']+""")
+            var last = 0
+            for (match in urlRegex.findAll(text)) {
+                append(text.substring(last, match.range.first))
+                val url = match.groups[2]?.value ?: match.value
+                val label = match.groups[1]?.value ?: url
+                pushStringAnnotation("URL", url)
+                withStyle(
+                    SpanStyle(
+                        color = linkColor,
+                        textDecoration = TextDecoration.Underline,
+                    ),
+                ) { append(label) }
+                pop()
+                last = match.range.last + 1
+            }
+            append(text.substring(last))
+        }
+    }
+    ClickableText(
+        text = annotated,
+        onClick = { offset ->
+            annotated.getStringAnnotations("URL", offset, offset)
+                .firstOrNull()
+                ?.let { uriHandler.openUri(it.item) }
+        },
+        modifier = modifier,
+        style = MiuixTheme.textStyles.body2.copy(
+            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+        ),
+    )
 }
 
 /** 对比位图最长边上限(硬件纹理安全值), 超过则降采样, 避免 "trying to draw too large bitmap" 崩溃 */

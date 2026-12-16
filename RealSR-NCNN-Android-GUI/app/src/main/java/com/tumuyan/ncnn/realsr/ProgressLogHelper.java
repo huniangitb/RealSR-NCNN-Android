@@ -62,7 +62,7 @@ public class ProgressLogHelper {
                             sessions,
                             sessions,
                             total,
-                            sessions * 100 / total,
+                            sessions * 100L / total,
                             candidates,
                             seconds);
                 }
@@ -79,7 +79,7 @@ public class ProgressLogHelper {
                 int cur = Integer.parseInt(m.group(1));
                 int total = Integer.parseInt(m.group(2));
                 if (total > 0 && cur >= 0 && cur <= total) {
-                    return (cur * 100 / total) + "%";
+                    return (cur * 100L / total) + "%";
                 }
             }
             return line;
@@ -115,24 +115,7 @@ public class ProgressLogHelper {
     }
 
     public synchronized String getProgressText(android.content.Context context) {
-        if (lastProgressLine.isEmpty()) return "";
-        // MNN 调优进度会带候选计数; 总 session 数未知时不显示百分比。
-        if (lastProgressLine.startsWith("TUNE_PROGRESS:")) {
-            return getProgressTextFor(context, lastProgressLine);
-        }
-        // JNI 机器格式 "PROGRESS:3/10" → 百分比 "30%"
-        if (lastProgressLine.startsWith("PROGRESS:")) {
-            java.util.regex.Matcher m = PROGRESS_PATTERN.matcher(lastProgressLine);
-            if (m.find()) {
-                int cur = Integer.parseInt(m.group(1));
-                int total = Integer.parseInt(m.group(2));
-                if (total > 0 && cur >= 0 && cur <= total) {
-                    return (cur * 100 / total) + "%";
-                }
-            }
-            return lastProgressLine;
-        }
-        return lastProgressLine.trim().split("\\s")[0];
+        return getProgressTextFor(context, lastProgressLine);
     }
 
     public synchronized boolean hasProgress() {

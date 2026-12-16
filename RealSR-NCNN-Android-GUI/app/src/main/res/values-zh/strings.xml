@@ -1,21 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">RealSR放大图片 Fork</string>
-    <string name="default_log">
-        \n这是一个兼具人工智能和传统插值算法的图片放大的应用。
-        \n\n最初使用了Real ESRGAN和RealSR NCNN的成果实现安卓本地超分，后来又添加了SRMD NCNN和Real CUGAN NCNN，再往后又加入了传统插值缩放算法nearest/bilinear/bicubic和sinc类型插值算法avir/avir-lancir，最后更是直接加入了强大的图标处理工具ImageMagick以及Anime4kCPP，逐步成为一个算法完善的图片放大的工具。
-        \n在内置的超分模型中，本人对其中的Real ESRGAN最为推崇。Real ESRGAN所实现的放大和修复做到了一定程度上化腐朽为神奇。
-
-        \n\n与借助云计算的商业服务相比，图片处理过程完全在本地运行，处理耗时取决于图片大小以及设备的性能；但正因此，使用本应用可以进行可靠稳定的运算，并且没有被收集隐私的隐忧。
-
-        \n项目地址：https://github.com/tumuyan/RealSR-NCNN-Android
-        \n常见错误：https://note.youdao.com/s/3xv6h5iv
-        \n模型和算法的说明：https://note.youdao.com/s/6XlIFbWt
-        \n添加更多模型: https://note.youdao.com/s/XEv68sBU (包含waifu2x realsr real-esrgan模型，欢迎在酷安、github或者这篇笔记的评论区讨论这些额外的模型)
-        \n在线转换mnn模型：https://huggingface.co/spaces/tumuyan2/model2mnn
-        \n爱发电打赏: https://afdian.com/a/tumuyan
-
-        \n\n\n本应用除使用下拉选项中的预设参数外，还支持在输入框内输入命令。
+    <string name="command_reference">
+        \n可在命令输入框中直接运行以下命令：
         \n一、调用超分辨率程序(MNN 推理, 模型为 .mnn 格式)
         \n./mnnsr-ncnn -i 输入的图片路径 -o 输出的图片路径 -m 模型.mnn的路径 [其他可选参数]…
         \n主要参数有：\n
@@ -72,14 +59,14 @@
     <string name="run">运行</string>
     <string name="setting">设置</string>
     <string name="done">完成</string>
-    <string name="busy">在忙</string>
+    <string name="busy">正在处理…</string>
     <string name="default_select_command">默认选中哪个预设命令</string>
-    <string name="tile_size">预设命令的Tile尺寸</string>
+    <string name="tile_size">预设命令切块边长</string>
     <string name="decensor">去马赛克</string>
     <string name="off">关闭</string>
     <string name="mnn_settings">MNN</string>
     <string name="max_tile_size">最大切块大小</string>
-    <string name="save_setting">保存设置</string>
+    <string name="save_setting">输出设置</string>
 
     <string name="lr">当前显示处理前的图像</string>
     <string name="hr">当前显示处理后的图像</string>
@@ -112,7 +99,7 @@
     <string name="auto_save">处理结束后自动导出到相册</string>
     <string name="save_name">导出单图使用的文件名</string>
     <string name="save_name2">导出多图使用的文件名</string>
-    <string name="save_path">导出图片的路径</string>
+    <string name="save_path">导出目录</string>
     <string name="start">开始</string>
     <string name="image_is_directory">输入的是一个目录</string>
     <string name="output_is_dir">跳过：无需导出</string>
@@ -128,7 +115,7 @@
     <string name="classical_interpolation">经典插值算法</string>
     <string name="interpolation">插值算法</string>
     <string name="menu_reset_cache">重置缓存</string>
-    <string name="preprocess_frames">预处理动图（只支持处理单个gif）</string>
+    <string name="preprocess_frames">预处理 GIF 动图（一次处理一个文件）</string>
     <string name="not_support_animation">不支持动画</string>
     <string name="mnn_backend">MNN 后端</string>
     <string name="mnn_load_opt">切块预加载</string>
@@ -137,7 +124,7 @@
     <string name="mnn_tune_fast">快速(推荐)</string>
     <string name="mnn_tune_normal">标准</string>
     <string name="mnn_tune_wide">深度</string>
-    <string name="show_final_command">使用列表中的模型时，在命令输入框内显示最终调用的命令</string>
+    <string name="show_final_command">从列表选模型时显示最终命令</string>
     <string name="label_editor_title">模型备注</string>
     <string name="label_editor_desc">自定义命令列表的显示名称</string>
     <string name="use_custom_label">在命令列表中使用自定义备注</string>
@@ -246,11 +233,15 @@
     <string name="hide_resize">隐藏经典插值算法 (resize-ncnn)</string>
     <string name="hide_magick">隐藏 ImageMagick (magick)</string>
     <string name="hide_anime4k">隐藏 Anime4K</string>
-    <string name="command_warn">⚠️在此处输入的命令将直接以 shell 权限执行，请确保您了解命令的含义。您需要为自己的操作承担全部责任。</string>
+    <string name="command_warn">此处命令会在应用的 shell 环境中执行。请只运行可信且了解用途的命令。</string>
     <string name="multi_output_format">多图输出格式</string>
     <string name="notify">通知方式</string>
-    <string name="about_add_model_title">如何添加新模型</string>
-    <string name="about_add_model_body">1. 在手机上创建文件夹, 如 /sdcard/models/, 把模型文件夹放入其中。\n2. 模型文件夹以 "models-" 开头命名, 文件名中需包含倍率, 如 models-Real-4x-UltraSharp、models-MNN/xxx-x4.mnn(倍率形式 x2/x3/x4 或 up2x/up3x 均可)。\n3. 进入设置 → 在"自定义模型路径"中填入该文件夹路径并保存。\n4. 返回主页, 新模型会自动出现在模型列表中。</string>
+    <string name="about_summary_title">关于应用</string>
+    <string name="about_summary">支持 MNN 超分、传统缩放、ImageMagick 和 Anime4K；图片均在本机处理。\n\n[项目与使用指南](https://github.com/tumuyan/RealSR-NCNN-Android)\n[常见问题](https://note.youdao.com/s/3xv6h5iv)\n[模型与算法](https://note.youdao.com/s/6XlIFbWt)\n[更多模型](https://note.youdao.com/s/XEv68sBU)\n[MNN 模型转换](https://huggingface.co/spaces/tumuyan2/model2mnn)\n[支持项目](https://afdian.com/a/tumuyan)（赞助不会解锁额外功能）</string>
+    <string name="about_add_model_title">添加自定义 MNN 模型</string>
+    <string name="about_add_model_body">1. 在设备存储中创建目录，例如 /sdcard/models/。\n2. 将 .mnn 文件放在该目录或其一级子目录中。文件名含倍率（如 x4.mnn）时可自动识别；未标注时按 x1 处理。子目录可使用 models- 前缀。\n3. 进入设置 → 自定义模型路径，填写该目录并保存。\n4. 返回主页，在模型列表中选择新模型。</string>
+    <string name="about_reference_expand">查看命令行参考</string>
+    <string name="about_reference_collapse">收起命令行参考</string>
     <string name="nav_home">主页</string>
     <string name="nav_about">关于</string>
     <string name="current_model">当前选择模型</string>

@@ -1,15 +1,8 @@
 <resources>
     <string name="app_name">RealSR BigImage Fork</string>
-    <string name="default_log">\n
-        This is a simple Android application that uses MNN for AI super resolution (Real-ESRGAN, Real-CUGAN, ESRGAN and more), plus Anime4kCPP and ImageMagick.
-
-        \nThe application does not collect any private information from your device.
-        \nAdd more models: https://github.com/tumuyan/RealSR-NCNN-Android#add-more-models-to-realsr-ncnn-android-gui
-        \nGithub: https://github.com/tumuyan/RealSR-NCNN-Android
-        \nSponsor: https://afdian.com/a/tumuyan (No additional function will be unlocked)
-        \n
-        \nYou can run these programs:
-        \n1.Super resolution (MNN inference, .mnn models)
+    <string name="command_reference">\n
+        Commands can be entered in the command field.
+        \n1. Super-resolution (MNN inference, .mnn models)
         \n./mnnsr-ncnn -i input.png -o output.png -m models-Real-ESRGAN/x4.mnn -s 4 -P 10
 
 
@@ -22,49 +15,49 @@
         \n\n3.ImageMagick
         \n./magick input.png -filter filter -resize widthxheight output.png
         \n./magick input.png -filter filter -resize n% output.png
-        \nfilter could be Box Cubic Hamming Jinc Lanczos Lagrange Mitchell Sinc, etc，intpu ./magick -list filter and see more filter, or visit https://legacy.imagemagick.org/Usage/filter
+        \nFilters include Box, Cubic, Hamming, Jinc, Lanczos, Lagrange, Mitchell, and Sinc. Run ./magick -list filter for the full list, or see https://legacy.imagemagick.org/Usage/filter.
 
-        \n\n4、Anime4K https://github.com/TianZerL/Anime4KCPP
+        \n\n4. Anime4K https://github.com/TianZerL/Anime4KCPP
         \nIt contains Anime4KCPP v3.2.0 (ACNet/ARNet/ArtCNN/FSRCNNX models, OpenCL GPU accelerated).
         \nPlease visit the wiki to get more information. https://github.com/TianZerL/Anime4KCPP/wiki/CLI
 
-        \n\n5.Show image/info
+        \n\n5. Show image or help
         \n in
         \n out
         \n show
         \n help
 
-        \n\n6.Shell command
-        \nls head cp rm etc.
+        \n\n6. Shell commands
+        \nFor example: ls, head, cp, rm.
      \n\n
         Tips.
-\n1. Pleas visit https://github.com/tumuyan/RealSR-NCNN-Android#how-to-use-realsr-ncnn-android-gui for more information.
+\n1. See the usage guide: https://github.com/tumuyan/RealSR-NCNN-Android#how-to-use-realsr-ncnn-android-gui
 \n2. The App supports waifu2x, SRMD and other models through MNN (models in .mnn format). Put .mnn files in the extra path or a folder, commands will be generated automatically, such as ./mnnsr-ncnn -i input.png -o output.png -m /sdcard/10086/models-upconv_7_photo/upconv_7_anime_style_art_rgb-x2.mnn -s 2 -P 7
 \n3. You can download other ESRGAN models and use them yourself.
 https://upscale.wiki/wiki/Model_Database There are many models here. Download the .pth models and convert them to MNN (.mnn) format: use https://huggingface.co/spaces/tumuyan2/model2mnn (pth -> onnx -> mnn, enable dynamic axes and fp16). Put the .mnn file in the extra path or a folder, commands will be generated automatically.
-\n4. If you get a black result and "vkQueueSubmit failed -4" in log output, please config the tile-size parameter. The default tile-size parameter is 0, the tile-szie will be automatically adjusted according to the remaining memory on the device, up to a maximum of 200-400 depending on the model you selected. User could apply a integer >= 32, for devices with this problem, you can usually set the value 32 to 100.
+\n4. If output is black and the log shows "vkQueueSubmit failed -4", try lowering the tile size in Settings. Manual values must be at least 32.
     </string>
-    <string name="open">Open</string>
+    <string name="open">Choose image</string>
     <string name="assets_preparing">Preparing models, please wait…</string>
     <string name="select_image_first">Select an image first</string>
     <string name="cannot_read_image">Cannot read the selected image, please pick another one</string>
     <string name="run">Run</string>
     <string name="save">Save</string>
-    <string name="setting">Config</string>
+    <string name="setting">Settings</string>
     <string name="done">Done</string>
-    <string name="busy">Busy</string>
+    <string name="busy">Processing…</string>
     <string name="default_select_command">Default command in the command list</string>
-    <string name="tile_size">Tile size</string>
+    <string name="tile_size">Preset command tile size</string>
     <string name="decensor">Decensor</string>
     <string name="off">Off</string>
     <string name="mnn_settings">MNN</string>
     <string name="max_tile_size">Max tile size</string>
-    <string name="save_setting">Save Setting</string>
+    <string name="save_setting">Output settings</string>
     <string name="lr">▲ input image</string>
     <string name="hr">▲ output image</string>
     <string name="show">Show image</string>
-    <string name="save_succeed">Save Succeed!</string>
-    <string name="save_fail">Save Fail!</string>
+    <string name="save_succeed">Saved</string>
+    <string name="save_fail">Could not save</string>
     <string name="reset">Reset default parameters</string>
     <string name="keep_screen">Keep screen on when it works</string>
     <string name="extra_command">Extra command in the command list</string>
@@ -90,14 +83,14 @@ https://upscale.wiki/wiki/Model_Database There are many models here. Download th
     <string name="auto_save">Save image to gallery after processing</string>
     <string name="save_name">File name for output one image</string>
     <string name="save_name2">File name for output images</string>
-    <string name="save_path">Path for save images</string>
+    <string name="save_path">Export folder</string>
     <string name="start">Start</string>
     <string name="image_is_directory">Image input is directory</string>
     <string name="output_is_dir">Skip: don\'t need export</string>
     <string name="input_file_size">Input %d files</string>
-    <string name="orientation">Screen orientaion</string>
+    <string name="orientation">Screen orientation</string>
     <string name="error">Error</string>
-    <string name="menu_bench_mark">Bench Mark</string>
+    <string name="menu_bench_mark">Benchmark</string>
     <string name="model">Device Model</string>
     <string name="system_version">Android Version</string>
     <string name="cpu_model">CPU</string>
@@ -108,7 +101,7 @@ https://upscale.wiki/wiki/Model_Database There are many models here. Download th
     <string name="default_classical_filters" translatable="false">nearest bilinear bicubic avir avir-lancir</string>
     <string name="default_magick_filters" translatable="false">Hermite Hamming Lanczos LanczosRadius Lanczos2 LanczosSharp Lanczos2Sharp Lagrange Mitchell Blackman</string>
     <string name="menu_reset_cache">Reset Cache</string>
-    <string name="preprocess_frames">Preprocess gif with mult frames(only support one gif)</string>
+    <string name="preprocess_frames">Preprocess animated GIF (one file at a time)</string>
     <string name="not_support_animation">Animations are not supported</string>
     <string name="mnn_backend">MNN backend</string>
     <string name="mnn_load_opt">Tile preloading</string>
@@ -117,7 +110,7 @@ https://upscale.wiki/wiki/Model_Database There are many models here. Download th
     <string name="mnn_tune_fast">FAST (recommended)</string>
     <string name="mnn_tune_normal">NORMAL</string>
     <string name="mnn_tune_wide">WIDE</string>
-    <string name="show_final_command">Show the final command in the command input area.</string>
+    <string name="show_final_command">Show command when a model is selected</string>
     <string name="label_editor_title">Model Labels</string>
     <string name="label_editor_desc">Edit custom display names for command list</string>
     <string name="use_custom_label">Use custom labels in command list</string>
@@ -256,11 +249,15 @@ https://upscale.wiki/wiki/Model_Database There are many models here. Download th
     <string name="hide_resize">Hide Classical Interpolation (resize-ncnn)</string>
     <string name="hide_magick">Hide ImageMagick (magick)</string>
     <string name="hide_anime4k">Hide Anime4K</string>
-    <string name="command_warn">⚠️Commands entered here will be executed directly with shell permissions. Please ensure you understand the command\'s purpose. You are fully responsible for your actions.</string>
+    <string name="command_warn">Commands run through the app shell. Only use commands you trust and understand.</string>
     <string name="multi_output_format">Multi-image output format</string>
     <string name="notify">Notification</string>
-    <string name="about_add_model_title">How to Add New Models</string>
-    <string name="about_add_model_body">1. Create a folder on your phone, e.g. /sdcard/models/ and put the model folder in it.\n2. Name the model folder with a "models-" prefix and include the scale in the file name, e.g. models-Real-4x-UltraSharp, models-MNN/xxx-x4.mnn (scale like x2/x3/x4 or up2x/up3x).\n3. Go to Settings -> enter the folder path in "Path for custom models", then save.\n4. Back to Home, the new models will appear in the model list automatically.</string>
+    <string name="about_summary_title">About this app</string>
+    <string name="about_summary">MNN super-resolution, classic resizing, ImageMagick, and Anime4K, all processed on-device.\n\n[Project and usage guide](https://github.com/tumuyan/RealSR-NCNN-Android#how-to-use-realsr-ncnn-android-gui)\n[More models](https://github.com/tumuyan/RealSR-NCNN-Android#add-more-models-to-realsr-ncnn-android-gui)\n[Model database](https://upscale.wiki/wiki/Model_Database)\n[Convert models to MNN](https://huggingface.co/spaces/tumuyan2/model2mnn)\n[Support the project](https://afdian.com/a/tumuyan) (No extra features unlocked)</string>
+    <string name="about_add_model_title">Add Custom MNN Models</string>
+    <string name="about_add_model_body">1. Create a directory on device storage, e.g. /sdcard/models/.\n2. Place .mnn files there or in a one-level subfolder. Include the scale in the filename (e.g. x4.mnn) for automatic detection; files without a scale default to x1. Subfolders may start with models-.\n3. Go to Settings → Custom model path, enter the directory, and save.\n4. Return to Home and select the model from the list.</string>
+    <string name="about_reference_expand">Show command-line reference</string>
+    <string name="about_reference_collapse">Hide command-line reference</string>
     <string name="nav_home">Home</string>
     <string name="nav_about">About</string>
     <string name="current_model">Current Model</string>

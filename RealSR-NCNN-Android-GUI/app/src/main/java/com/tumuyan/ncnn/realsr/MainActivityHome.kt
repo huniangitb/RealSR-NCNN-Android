@@ -3,7 +3,13 @@
 package com.tumuyan.ncnn.realsr
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
@@ -22,10 +28,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.text.selection.SelectionContainer
 import top.yukonga.miuix.kmp.symbol.rememberSymbolPainter
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -34,24 +42,34 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
+import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.TextButton
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.viewinterop.AndroidView
 import com.davemorrissey.labs.subscaleview.ImageSource
 import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView
@@ -64,10 +82,11 @@ import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.icon.MiuixIcons
+import top.yukonga.miuix.kmp.icon.symbol.Ai
 import top.yukonga.miuix.kmp.icon.symbol.Close1
-import top.yukonga.miuix.kmp.icon.symbol.ExpandLess
-import top.yukonga.miuix.kmp.icon.symbol.ExpandMore1
 import top.yukonga.miuix.kmp.icon.symbol.Image
+import top.yukonga.miuix.kmp.icon.symbol.Resolution
+import top.yukonga.miuix.kmp.icon.symbol.Tune
 import top.yukonga.miuix.kmp.icon.symbol.More
 import top.yukonga.miuix.kmp.icon.symbol.Share
 import top.yukonga.miuix.kmp.menu.OverlayDropdownMenu
@@ -84,6 +103,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import kotlin.math.roundToInt
 
 @Composable
 internal fun MainActivity.HomeContent(isWideScreen: Boolean) {
@@ -93,7 +113,6 @@ internal fun MainActivity.HomeContent(isWideScreen: Boolean) {
         AdaptiveTopAppBar(
             title = getString(R.string.app_name),
             isWideScreen = isWideScreen,
-            forceCompact = true,
             scrollBehavior = topAppBarScrollBehavior,
             actions = {
                 // 进度展示(位于停止/分享按钮左边)
@@ -199,7 +218,7 @@ internal fun MainActivity.HomeContent(isWideScreen: Boolean) {
                     BoxWithConstraints(Modifier.weight(1f).fillMaxHeight()) {
                         val previewHeight = (maxHeight - 160.dp).coerceIn(320.dp, 720.dp)
                         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 16.dp)) {
-                            item(key = "preview") { HomePreview(previewHeight) }
+                            item(key = "preview") { HomePreview(maxImageHeight = previewHeight) }
                             item(key = "log") { HomeLog() }
                         }
                     }
@@ -216,7 +235,7 @@ internal fun MainActivity.HomeContent(isWideScreen: Boolean) {
                     ) {
                         item(key = "commands") { HomeCommandCard() }
                         item(key = "actions") { HomeActions() }
-                        item(key = "preview") { HomePreview(320.dp) }
+                        item(key = "preview") { HomePreview(420.dp) }
                         item(key = "log") { HomeLog() }
                     }
                     VerticalScrollBar(
@@ -237,11 +256,13 @@ internal fun shouldUseTwoColumnHome(isWideScreen: Boolean, availableWidth: Dp): 
 
 @Composable
 private fun MainActivity.HomeCommandCard() {
-    Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 6.dp),
-    ) {
+    Column(Modifier.fillMaxWidth()) {
+        SmallTitle(getString(R.string.home_plan_title))
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 12.dp),
+        ) {
         val cmds = command
         // 三维结构用"未备注"的原始标签解析(自定义备注只影响模型名称显示,
         // 不污染 x<数字> 锚点划分倍率/参数)。
@@ -315,8 +336,8 @@ private fun MainActivity.HomeCommandCard() {
             startAction = {
                 Icon(
                     modifier = Modifier.padding(end = 16.dp),
-                    painter = rememberSymbolPainter(MiuixIcons.Symbol.Image),
-                    contentDescription = getString(R.string.current_model),
+                    painter = rememberSymbolPainter(MiuixIcons.Symbol.Ai),
+                    contentDescription = null,
                     tint = MiuixTheme.colorScheme.onBackground,
                 )
             },
@@ -344,8 +365,8 @@ private fun MainActivity.HomeCommandCard() {
             startAction = {
                 Icon(
                     modifier = Modifier.padding(end = 16.dp),
-                    painter = rememberSymbolPainter(MiuixIcons.Symbol.ExpandMore1),
-                    contentDescription = getString(R.string.select_scale),
+                    painter = rememberSymbolPainter(MiuixIcons.Symbol.Resolution),
+                    contentDescription = null,
                     tint = MiuixTheme.colorScheme.onBackground,
                 )
             },
@@ -372,15 +393,15 @@ private fun MainActivity.HomeCommandCard() {
                 startAction = {
                     Icon(
                         modifier = Modifier.padding(end = 16.dp),
-                        painter = rememberSymbolPainter(MiuixIcons.Symbol.ExpandLess),
-                        contentDescription = paramsTitle,
+                        painter = rememberSymbolPainter(MiuixIcons.Symbol.Tune),
+                        contentDescription = null,
                         tint = MiuixTheme.colorScheme.onBackground,
                     )
                 },
             )
         }
+        }
     }
-
 }
 
 @Composable
@@ -400,7 +421,7 @@ private fun MainActivity.HomeActions() {
 }
 
 @Composable
-private fun MainActivity.HomeStatus() {
+private fun MainActivity.HomeStatus(showCompare: Boolean) {
     val status = when {
         assetsPreparationFailed -> getString(R.string.file_assets_failed)
         !assetsReady -> getString(R.string.assets_preparing)
@@ -409,186 +430,358 @@ private fun MainActivity.HomeStatus() {
         else -> ""
     }
     val dimensions = imageDimensions
-    if (status.isNotEmpty() || dimensions != null) {
-        Card(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
-            Column(Modifier.padding(16.dp).semantics { liveRegion = LiveRegionMode.Polite }) {
-                if (dimensions != null) {
-                    Text(
-                        getString(R.string.preview_dimensions, dimensions.first, dimensions.second),
-                        style = MiuixTheme.textStyles.body1,
-                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                    )
-                }
-                if (status.isNotEmpty()) Text(status, style = MiuixTheme.textStyles.main)
-                if (taskFailed && hasInput && assetsReady) {
-                    TextButton(text = getString(R.string.run), onClick = { runSelectedCommand() })
-                } else if (shareEnabled && outputSavePath.isNotBlank()) {
-                    Text(outputSavePath, style = MiuixTheme.textStyles.body1,
-                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
-                }
+    if (status.isEmpty() && dimensions == null) return
+
+    val cmds = command
+    val baseLabels = remember(cmds, hiddenPrograms, commandListManager) {
+        commandListManager?.getFilteredLabels(hiddenPrograms, false) ?: displayLabels
+    }
+    val selectedLabel = baseLabels.getOrNull(selectCommand).orEmpty()
+    val selectedScale = parseLabelDims(selectedLabel, cmds?.getOrNull(selectCommand).orEmpty()).second
+    val scaleFactor = selectedScale.removePrefix("x").toIntOrNull()?.takeIf { it > 0 }
+    val secondary = when {
+        shareEnabled -> sourceImageDimensions?.let {
+            getString(R.string.home_original_dimensions, it.first, it.second)
+        }
+        hasInput && dimensions != null && scaleFactor != null ->
+            getString(
+                R.string.home_output_estimate,
+                dimensions.first.toLong() * scaleFactor,
+                dimensions.second.toLong() * scaleFactor,
+            )
+        else -> null
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .animateContentSize(tween(220))
+            .padding(horizontal = 16.dp, vertical = 12.dp)
+            .semantics { liveRegion = LiveRegionMode.Polite },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            if (dimensions != null) {
+                Text(
+                    getString(R.string.preview_dimensions, dimensions.first, dimensions.second),
+                    style = MiuixTheme.textStyles.body1,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
             }
+            if (secondary != null) {
+                Text(
+                    secondary,
+                    style = MiuixTheme.textStyles.body2,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
+            }
+            if (status.isNotEmpty()) Text(status, style = MiuixTheme.textStyles.main)
+            if (taskFailed && hasInput && assetsReady) {
+                TextButton(text = getString(R.string.run), onClick = { runSelectedCommand() })
+            } else if (shareEnabled && outputSavePath.isNotBlank()) {
+                Text(outputSavePath, style = MiuixTheme.textStyles.body1,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+            }
+        }
+        if (showCompare) {
+            TextButton(
+                text = getString(R.string.preview_fullscreen),
+                onClick = { previewFullscreen = true },
+                colors = ButtonDefaults.textButtonColorsPrimary(),
+            )
         }
     }
 }
 
 @Composable
-private fun MainActivity.HomePreview(previewHeight: Dp) {
+private fun MainActivity.HomePreview(maxImageHeight: Dp) {
+    val showEmptyPreview = imagePath == null && !previewUnavailable && !hasInput
+    val showImage = showImagePreview && imagePath != null
+    val hasStage = showImage || previewUnavailable || showEmptyPreview
+    val hasStatus = assetsPreparationFailed || !assetsReady || taskFeedback.isNotBlank() ||
+        shareEnabled || imageDimensions != null
+    if (!hasStage && !hasStatus) return
+
+    val isProcessing = busy || fileOperationActive
+    val previewViewRef = remember { arrayOfNulls<SubsamplingScaleImageView>(1) }
     Column(Modifier.fillMaxWidth()) {
-        if ((showImagePreview && imagePath != null) || previewUnavailable) {
-            val isProcessing = busy || fileOperationActive
-            val processingOverlayAlpha by animateFloatAsState(
-                targetValue = if (isProcessing) 1f else 0f,
-                animationSpec = tween(durationMillis = if (isProcessing) 220 else 280),
-                label = "previewProcessingVisibility",
-            )
-            val previewViewRef = remember { arrayOfNulls<SubsamplingScaleImageView>(1) }
-            Box(
+        SmallTitle(getString(R.string.home_preview_title))
+        Card(Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
+        if (hasStage) {
+            BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(vertical = 6.dp)
-                    .clipToBounds()
-                    .height(previewHeight),
+                    .padding(start = 8.dp, end = 8.dp, top = 8.dp),
             ) {
-                val path = imagePath
-                if (showImagePreview && path != null) {
-                    key(path, imageRevision) {
-                        AndroidView(
-                            factory = { ctx ->
-                                SubsamplingScaleImageView(ctx).apply {
-                                    setMinimumDpi(40)
-                                    setImage(ImageSource.uri(path))
-                                    contentDescription = getString(if (shareEnabled) R.string.preview_after else R.string.preview_before)
-                                    previewViewRef[0] = this
-                                }
-                            },
-                            update = { view -> previewViewRef[0] = view },
-                            onRelease = { view ->
-                                if (previewViewRef[0] === view) previewViewRef[0] = null
-                                view.recycle()
-                            },
-                            modifier = Modifier.matchParentSize(),
-                        )
-                    }
+                val dimensions = imageDimensions
+                val stageHeight = if (showImage && dimensions != null && dimensions.first > 0 && dimensions.second > 0) {
+                    val aspect = dimensions.second.toFloat() / dimensions.first.toFloat()
+                    (maxWidth * aspect).coerceIn(160.dp, maxImageHeight.coerceAtLeast(160.dp))
+                } else if (showEmptyPreview) {
+                    236.dp
                 } else {
-                    Column(
-                        modifier = Modifier
-                            .matchParentSize()
-                            .background(MiuixTheme.colorScheme.surfaceContainerHigh)
-                            .padding(20.dp),
-                        verticalArrangement = Arrangement.Center,
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        Icon(
-                            painter = rememberSymbolPainter(MiuixIcons.Symbol.Image),
-                            contentDescription = null,
-                            tint = MiuixTheme.colorScheme.onSurfaceContainerHigh,
-                        )
-                        Text(
-                            getString(R.string.preview_unavailable),
-                            modifier = Modifier.padding(top = 8.dp),
-                            style = MiuixTheme.textStyles.body1,
-                            color = MiuixTheme.colorScheme.onSurfaceContainerHigh,
-                        )
-                    }
+                    220.dp
                 }
-                if (processingOverlayAlpha > 0f && showImagePreview) {
-                    val transition = rememberInfiniteTransition(label = "previewProcessing")
-                    val veilPulse by transition.animateFloat(
-                        initialValue = 0f,
-                        targetValue = 1f,
-                        animationSpec = infiniteRepeatable(
-                            animation = tween(
-                                durationMillis = 1100,
-                                easing = androidx.compose.animation.core.FastOutSlowInEasing,
-                            ),
-                            repeatMode = RepeatMode.Reverse,
-                        ),
-                        label = "previewProcessingVeil",
-                    )
-                    val indicatorRotation by transition.animateFloat(
-                        initialValue = 0f,
-                        targetValue = 360f,
-                        animationSpec = infiniteRepeatable(
-                            animation = tween(durationMillis = 900, easing = LinearEasing),
-                        ),
-                        label = "previewProcessingRotation",
-                    )
-                    Canvas(
-                        modifier = Modifier
-                            .matchParentSize()
-                            .semantics {
-                                contentDescription = getString(R.string.notification_processing)
-                                progressBarRangeInfo = ProgressBarRangeInfo.Indeterminate
-                            },
-                    ) {
-                        val imageView = previewViewRef[0] ?: return@Canvas
-                        if (!imageView.isReady || imageView.sWidth <= 0 || imageView.sHeight <= 0) {
-                            return@Canvas
-                        }
-                        val sourceTopLeft = imageView.sourceToViewCoord(0f, 0f) ?: return@Canvas
-                        val sourceBottomRight = imageView.sourceToViewCoord(
-                            imageView.sWidth.toFloat(),
-                            imageView.sHeight.toFloat(),
-                        ) ?: return@Canvas
-                        val left = sourceTopLeft.x.coerceAtLeast(0f)
-                        val top = sourceTopLeft.y.coerceAtLeast(0f)
-                        val right = sourceBottomRight.x.coerceAtMost(size.width)
-                        val bottom = sourceBottomRight.y.coerceAtMost(size.height)
-                        if (right <= left || bottom <= top) return@Canvas
-
-                        val imageBounds = androidx.compose.ui.geometry.Rect(left, top, right, bottom)
-                        drawRect(
-                            color = Color.Black.copy(
-                                alpha = (0.26f + 0.14f * veilPulse) * processingOverlayAlpha,
-                            ),
-                            topLeft = Offset(imageBounds.left, imageBounds.top),
-                            size = Size(imageBounds.width, imageBounds.height),
-                        )
-                        val center = Offset(imageBounds.center.x, imageBounds.center.y)
-                        val radius = 26.dp.toPx()
-                        val arcTopLeft = Offset(center.x - radius, center.y - radius)
-                        val arcSize = Size(radius * 2f, radius * 2f)
-                        val strokeWidth = 4.dp.toPx()
-                        rotate(indicatorRotation, pivot = center) {
-                            drawArc(
-                                color = Color.White.copy(alpha = 0.34f * processingOverlayAlpha),
-                                startAngle = 0f,
-                                sweepAngle = 360f,
-                                useCenter = false,
-                                topLeft = arcTopLeft,
-                                size = arcSize,
-                                style = Stroke(strokeWidth),
-                            )
-                            drawArc(
-                                color = Color.White.copy(alpha = processingOverlayAlpha),
-                                startAngle = -90f,
-                                sweepAngle = 112f,
-                                useCenter = false,
-                                topLeft = arcTopLeft,
-                                size = arcSize,
-                                style = Stroke(strokeWidth, cap = StrokeCap.Round),
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(stageHeight)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(MiuixTheme.colorScheme.surfaceContainerHigh),
+                ) {
+                    val path = imagePath
+                    if (showImage && path != null) {
+                        key(path, imageRevision) {
+                            AndroidView(
+                                factory = { ctx ->
+                                    SubsamplingScaleImageView(ctx).apply {
+                                        setMinimumDpi(40)
+                                        setImage(ImageSource.uri(path))
+                                        contentDescription = getString(if (shareEnabled) R.string.preview_after else R.string.preview_before)
+                                        previewViewRef[0] = this
+                                    }
+                                },
+                                update = { view -> previewViewRef[0] = view },
+                                onRelease = { view ->
+                                    if (previewViewRef[0] === view) previewViewRef[0] = null
+                                    view.recycle()
+                                },
+                                modifier = Modifier.matchParentSize(),
                             )
                         }
+                    } else {
+                        Column(
+                            modifier = Modifier
+                                .matchParentSize()
+                                .padding(20.dp),
+                            verticalArrangement = Arrangement.Center,
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            if (showEmptyPreview) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(72.dp)
+                                        .clip(CircleShape)
+                                        .background(MiuixTheme.colorScheme.primaryContainer),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        painter = rememberSymbolPainter(MiuixIcons.Symbol.Image),
+                                        contentDescription = null,
+                                        modifier = Modifier.size(36.dp),
+                                        tint = MiuixTheme.colorScheme.onPrimaryContainer,
+                                    )
+                                }
+                                Text(
+                                    getString(R.string.home_preview_empty),
+                                    modifier = Modifier.padding(top = 16.dp),
+                                    style = MiuixTheme.textStyles.body1,
+                                    color = MiuixTheme.colorScheme.onSurfaceContainerHigh,
+                                )
+                                Text(
+                                    getString(R.string.home_preview_empty_hint),
+                                    modifier = Modifier.padding(top = 4.dp),
+                                    style = MiuixTheme.textStyles.body2,
+                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                    textAlign = TextAlign.Center,
+                                )
+                            } else {
+                                Icon(
+                                    painter = rememberSymbolPainter(MiuixIcons.Symbol.Image),
+                                    contentDescription = null,
+                                    modifier = Modifier.size(48.dp),
+                                    tint = MiuixTheme.colorScheme.onSurfaceContainerHigh,
+                                )
+                                Text(
+                                    getString(R.string.preview_unavailable),
+                                    modifier = Modifier.padding(top = 8.dp),
+                                    style = MiuixTheme.textStyles.body1,
+                                    color = MiuixTheme.colorScheme.onSurfaceContainerHigh,
+                                )
+                            }
+                        }
                     }
-                }
-                // Keep the viewport control crisp and interactive above the image scrim.
-                if (shareEnabled && showImagePreview) {
-                    IconButton(
-                        onClick = { previewFullscreen = true },
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(8.dp),
-                        backgroundColor = MiuixTheme.colorScheme.surface.copy(alpha = 0.7f),
-                    ) {
-                        Icon(
-                            painter = rememberSymbolPainter(MiuixIcons.Symbol.ExpandMore1),
-                            contentDescription = getString(R.string.preview_fullscreen),
-                        )
-                    }
+                    PreviewProcessingVisibility(
+                        visible = isProcessing && showImage,
+                        imageView = previewViewRef[0],
+                        modifier = Modifier.matchParentSize(),
+                    )
                 }
             }
         }
-        HomeStatus()
+        HomeStatus(showCompare = shareEnabled && showImage && !isProcessing)
+        }
+    }
+}
+
+internal fun processingFraction(text: String): Float? = text.takeIf { it.endsWith('%') }
+    ?.dropLast(1)?.toFloatOrNull()?.takeIf { it in 0f..100f }?.div(100f)
+
+/**
+ * 单独一层: Card 内容自带 ColumnScope, 在嵌套的 Box 中直接调用 AnimatedVisibility 会被
+ * ColumnScope 扩展的隐式接收者截胡(DSL_SCOPE_VIOLATION); 提成 MainActivity 扩展后,
+ * 这里只剩顶层 AnimatedVisibility, 相位与 matchParentSize 都显式传入。
+ */
+@Composable
+private fun MainActivity.PreviewProcessingVisibility(
+    visible: Boolean,
+    imageView: SubsamplingScaleImageView?,
+    modifier: Modifier = Modifier,
+) {
+    AnimatedVisibility(
+        visible = visible,
+        modifier = modifier,
+        enter = fadeIn(tween(180)),
+        exit = fadeOut(tween(240)),
+    ) {
+        ProcessingIndicator(imageView)
+    }
+}
+
+@Composable
+private fun MainActivity.ProcessingIndicator(imageView: SubsamplingScaleImageView?) {
+    val fraction = if (busy && !fileOperationActive) processingFraction(progressText) else null
+    val transition = rememberInfiniteTransition(label = "processingOverlay")
+    // Slow breathing scrim + a soft light sweep keep the stage alive while a tile is busy.
+    val pulse by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            tween(1600, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "processingPulse",
+    )
+    val sweepPosition by transition.animateFloat(
+        initialValue = -0.35f,
+        targetValue = 1.35f,
+        animationSpec = infiniteRepeatable(tween(2600, easing = LinearEasing)),
+        label = "processingSweep",
+    )
+    // Indeterminate: arc length breathes while the whole dial rotates.
+    val indeterminateSweep by transition.animateFloat(
+        initialValue = 84f,
+        targetValue = 156f,
+        animationSpec = infiniteRepeatable(
+            tween(1500, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "processingArc",
+    )
+    // Determinate: follow the real percentage from the task, never snap.
+    val progressSweep by animateFloatAsState(
+        targetValue = fraction?.times(360f) ?: 0f,
+        animationSpec = tween(320, easing = FastOutSlowInEasing),
+        label = "processingProgress",
+    )
+    val arcSweep = if (fraction != null) progressSweep else indeterminateSweep
+    val rotation = if (fraction == null) {
+        rememberInfiniteTransition(label = "processing").animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(tween(1100, easing = LinearEasing)),
+            label = "processingRotation",
+        )
+    } else null
+    val dialScale = remember { Animatable(0.84f) }
+    LaunchedEffect(Unit) {
+        dialScale.animateTo(
+            targetValue = 1f,
+            animationSpec = spring(dampingRatio = 0.8f, stiffness = 380f),
+        )
+    }
+    Box(Modifier.fillMaxSize()) {
+    Canvas(
+        Modifier.fillMaxSize().semantics {
+            contentDescription = getString(R.string.notification_processing)
+            progressBarRangeInfo = fraction?.let { ProgressBarRangeInfo(it, 0f..1f) }
+                ?: ProgressBarRangeInfo.Indeterminate
+        },
+    ) {
+        val preview = imageView ?: return@Canvas
+        if (!preview.isReady || preview.sWidth <= 0 || preview.sHeight <= 0) return@Canvas
+        val sourceTopLeft = preview.sourceToViewCoord(0f, 0f) ?: return@Canvas
+        val sourceBottomRight = preview.sourceToViewCoord(
+            preview.sWidth.toFloat(), preview.sHeight.toFloat(),
+        ) ?: return@Canvas
+        val left = sourceTopLeft.x.coerceAtLeast(0f)
+        val top = sourceTopLeft.y.coerceAtLeast(0f)
+        val right = sourceBottomRight.x.coerceAtMost(size.width)
+        val bottom = sourceBottomRight.y.coerceAtMost(size.height)
+        if (right <= left || bottom <= top) return@Canvas
+        val imageBounds = Rect(left, top, right, bottom)
+        drawRect(
+            color = Color.Black.copy(alpha = 0.25f + 0.12f * pulse),
+            topLeft = Offset(imageBounds.left, imageBounds.top),
+            size = Size(imageBounds.width, imageBounds.height),
+        )
+        val sweepCenter = size.width * sweepPosition
+        drawContext.canvas.save()
+        drawContext.canvas.clipRect(imageBounds.left, imageBounds.top, imageBounds.right, imageBounds.bottom)
+        drawRect(
+            brush = Brush.linearGradient(
+                colors = listOf(Color.Transparent, Color.White.copy(alpha = 0.075f), Color.Transparent),
+                start = Offset(sweepCenter - size.width * 0.28f, imageBounds.top),
+                end = Offset(sweepCenter + size.width * 0.28f, imageBounds.bottom),
+            ),
+            topLeft = imageBounds.topLeft,
+            size = imageBounds.size,
+        )
+        drawContext.canvas.restore()
+        val imageCenter = Offset(imageBounds.center.x, imageBounds.center.y)
+        scale(dialScale.value, pivot = imageCenter) {
+            val discRadius = 34.dp.toPx()
+            drawCircle(
+                color = Color.Black.copy(alpha = 0.52f),
+                radius = discRadius,
+                center = imageCenter,
+            )
+            drawCircle(
+                color = Color.White.copy(alpha = 0.12f),
+                radius = discRadius,
+                center = imageCenter,
+                style = Stroke(1.dp.toPx()),
+            )
+            val ringRadius = 24.dp.toPx()
+            val ringStroke = Stroke(3.5.dp.toPx(), cap = StrokeCap.Round)
+            drawCircle(
+                color = Color.White.copy(alpha = 0.22f),
+                radius = ringRadius,
+                center = imageCenter,
+                style = ringStroke,
+            )
+            rotate(rotation?.value ?: 0f, pivot = imageCenter) {
+                drawArc(
+                    color = Color.White,
+                    startAngle = -90f,
+                    sweepAngle = arcSweep,
+                    useCenter = false,
+                    topLeft = imageCenter - Offset(ringRadius, ringRadius),
+                    size = Size(ringRadius * 2, ringRadius * 2),
+                    style = ringStroke,
+                )
+            }
+        }
+    }
+    if (fraction != null) {
+        Text(
+            text = (fraction * 100f).roundToInt().toString() + "%",
+            modifier = Modifier
+                .align(Alignment.Center)
+                .graphicsLayer {
+                    scaleX = dialScale.value
+                    scaleY = dialScale.value
+                }
+                .clearAndSetSemantics { },
+            color = Color.White,
+            style = MiuixTheme.textStyles.body1.copy(fontWeight = FontWeight.SemiBold),
+        )
+    }
     }
 }
 
@@ -596,7 +789,7 @@ private fun MainActivity.HomePreview(previewHeight: Dp) {
 private fun MainActivity.HomeLog() {
     var expanded by rememberSaveable { mutableStateOf(false) }
     if (log.isEmpty()) return
-    Card(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+    Card(Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
         TextButton(
             text = getString(if (expanded) R.string.home_hide_log else R.string.home_show_log),
             onClick = { expanded = !expanded }, modifier = Modifier.fillMaxWidth(),

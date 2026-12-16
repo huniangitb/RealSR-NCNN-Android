@@ -4,9 +4,11 @@
     <string name="ui_advanced_settings">Advanced settings</string>
     <string name="ui_advanced_settings_hint">Custom commands, interpolation filters and reset</string>
     <string name="ui_advanced_commands">Custom commands</string>
-    <string name="ui_settings_save_policy">Switches and selections apply immediately. The Save button appears at the bottom right when saved fields change.</string>
-    <string name="ui_tile_size_hint">Tile size in pixels: 0 selects automatically; a fixed tile must be at least 32. Tap Save to apply.</string>
-    <string name="ui_tile_size_error">Enter 0 for automatic tiles, or a whole number of at least 32.</string>
+    <string name="ui_command_display">Command display</string>
+    <string name="ui_edit_model_labels">Edit model labels</string>
+    <string name="ui_settings_save_policy">Toggles and selections apply immediately. Tap Save for other changes.</string>
+    <string name="ui_tile_size_hint">0 = automatic; manual values must be at least 32 px.</string>
+    <string name="ui_tile_size_error">Enter 0 for automatic sizing, or an integer of at least 32.</string>
     <string name="ui_tuning_requires_opencl">Operator tuning is available on OpenCL. The saved value is kept while Vulkan is selected.</string>
     <string name="ui_interp_area">AREA (default)</string>
     <string name="ui_interp_lanczos">LANCZOS4 (sharper)</string>
@@ -33,4 +35,9 @@
     <string name="ui_unsaved_labels_hint">Keep editing to save your changes, or discard them and leave.</string>
     <string name="ui_keep_editing">Keep editing</string>
     <string name="ui_discard">Discard</string>
+    <string name="ui_appearance">Appearance</string>
+    <string name="ui_theme_mode">Theme</string>
+    <string name="ui_theme_system">Follow system</string>
+    <string name="ui_theme_light">Light</string>
+    <string name="ui_theme_dark">Dark</string>
 </resources>

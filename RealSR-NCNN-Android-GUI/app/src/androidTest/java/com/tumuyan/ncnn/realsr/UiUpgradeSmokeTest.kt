@@ -139,6 +139,48 @@ class UiUpgradeSmokeTest {
     }
 
     @Test
+    fun aboutShowsTheModelGuideBeforeTheCollapsedCommandReference() {
+        clickText(context.getString(R.string.nav_about))
+        awaitNode {
+            it.isVisibleToUser && it.text?.toString() == context.getString(R.string.about_add_model_title)
+        }.recycle()
+
+        val referenceToggle = context.getString(R.string.about_reference_expand)
+        awaitNode {
+            it.isVisibleToUser && it.text?.toString() == referenceToggle
+        }.recycle()
+        val referenceMarker = context.getString(R.string.command_reference).trim().take(20)
+        val hiddenReferenceNodes = findNodes {
+            it.isVisibleToUser && it.text?.toString()?.contains(referenceMarker) == true
+        }
+        try {
+            assertTrue("Long command reference must start collapsed", hiddenReferenceNodes.isEmpty())
+        } finally {
+            hiddenReferenceNodes.forEach(AccessibilityNodeInfo::recycle)
+        }
+
+        clickText(referenceToggle)
+        awaitNode {
+            it.isVisibleToUser && it.text?.toString()?.contains(referenceMarker) == true
+        }.recycle()
+    }
+
+    @Test
+    fun emptyHomeShowsPreviewGuidance() {
+        val current = requireNotNull(activity)
+        instrumentation.runOnMainSync {
+            current.imagePath = null
+            current.hasInput = false
+            current.shareEnabled = false
+            current.previewUnavailable = false
+            current.showImagePreview = false
+        }
+        awaitNode {
+            it.isVisibleToUser && it.text?.toString() == context.getString(R.string.home_preview_empty)
+        }.recycle()
+    }
+
+    @Test
     fun selectedScaleIsVisibleOnlyOnceOnHome() {
         val current = requireNotNull(activity)
         awaitAssets(current)

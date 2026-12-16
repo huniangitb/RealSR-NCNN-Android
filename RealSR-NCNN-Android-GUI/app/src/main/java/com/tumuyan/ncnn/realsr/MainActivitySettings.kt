@@ -123,6 +123,8 @@ internal fun MainActivity.SettingsContent(isWideScreen: Boolean) {
     var useCPU by rememberSaveable { mutableStateOf(sp.getBoolean("useCPU", false)) }
     var showFinalCommand by rememberSaveable { mutableStateOf(sp.getBoolean("showFinalCommand", false)) }
     var useCustomLabel by rememberSaveable { mutableStateOf(sp.getBoolean("useCustomLabel", false)) }
+    // 0=跟随系统 / 1=浅色 / 2=深色, 与 Theme.kt 的 AppTheme(colorMode) 取值一致
+    var themeMode by rememberSaveable { mutableIntStateOf(sp.getInt("themeMode", 0).coerceIn(0, 2)) }
 
     var format by rememberSaveable { mutableIntStateOf(sp.getInt("format", 0)) }
     var dirOutputFormat by rememberSaveable { mutableIntStateOf(sp.getInt("dirOutputFormat", 0)) }
@@ -205,7 +207,6 @@ internal fun MainActivity.SettingsContent(isWideScreen: Boolean) {
             title = getString(R.string.setting),
             isWideScreen = isWideScreen,
             scrollBehavior = topAppBarScrollBehavior,
-            forceCompact = true,
         )
 
         Box(
@@ -232,12 +233,36 @@ internal fun MainActivity.SettingsContent(isWideScreen: Boolean) {
                         modifier = Modifier.padding(horizontal = 24.dp, vertical = 12.dp),
                     )
                 }
+                item(key = "appearance") {
+                    SmallTitle(getString(R.string.ui_appearance))
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp)
+                            .padding(bottom = 12.dp),
+                    ) {
+                        OverlayDropdownPreference(
+                            items = listOf(
+                                getString(R.string.ui_theme_system),
+                                getString(R.string.ui_theme_light),
+                                getString(R.string.ui_theme_dark),
+                            ),
+                            selectedIndex = themeMode,
+                            title = getString(R.string.ui_theme_mode),
+                            onSelectedIndexChange = {
+                                themeMode = it
+                                sp.edit().putInt("themeMode", it).applyAndReload(activity)
+                            },
+                        )
+                    }
+                }
                 item(key = "general") {
                 SmallTitle(getString(R.string.ui_general_settings))
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                        .padding(horizontal = 12.dp)
+                        .padding(bottom = 12.dp),
                 ) {
                     Text(
                         text = getString(R.string.ui_tile_size_hint),
@@ -321,7 +346,8 @@ internal fun MainActivity.SettingsContent(isWideScreen: Boolean) {
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                        .padding(horizontal = 12.dp)
+                        .padding(bottom = 12.dp),
                 ) {
                     SwitchPreference(
                         title = getString(R.string.decensor),
@@ -448,7 +474,8 @@ internal fun MainActivity.SettingsContent(isWideScreen: Boolean) {
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                        .padding(horizontal = 12.dp)
+                        .padding(bottom = 12.dp),
                 ) {
                     OverlayDropdownPreference(
                         items = formatOptions,
@@ -520,11 +547,12 @@ internal fun MainActivity.SettingsContent(isWideScreen: Boolean) {
 
                 }
                 item(key = "label") {
-                SmallTitle(getString(R.string.label_editor_title))
+                SmallTitle(getString(R.string.ui_command_display))
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                        .padding(horizontal = 12.dp)
+                        .padding(bottom = 12.dp),
                 ) {
                     SwitchPreference(
                         title = getString(R.string.use_custom_label),
@@ -535,7 +563,7 @@ internal fun MainActivity.SettingsContent(isWideScreen: Boolean) {
                         },
                     )
                     ArrowPreference(
-                        title = getString(R.string.label_editor_title),
+                        title = getString(R.string.ui_edit_model_labels),
                         onClick = {
                             startActivity(Intent(activity, LabelEditorActivity::class.java))
                         },
@@ -548,7 +576,8 @@ internal fun MainActivity.SettingsContent(isWideScreen: Boolean) {
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                        .padding(horizontal = 12.dp)
+                        .padding(bottom = 12.dp),
                 ) {
                     HIDDEN_PROGRAM_ITEMS.forEach { (program, titleRes) ->
                         CheckboxPreference(
@@ -564,7 +593,7 @@ internal fun MainActivity.SettingsContent(isWideScreen: Boolean) {
 
                 }
                 item(key = "advanced_toggle") {
-                    Card(modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
+                    Card(modifier = Modifier.padding(horizontal = 12.dp).padding(bottom = 12.dp)) {
                         SwitchPreference(
                             title = getString(R.string.ui_advanced_settings),
                             summary = getString(R.string.ui_advanced_settings_hint),
@@ -579,7 +608,8 @@ internal fun MainActivity.SettingsContent(isWideScreen: Boolean) {
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                        .padding(horizontal = 12.dp)
+                        .padding(bottom = 12.dp),
                 ) {
                     OverlayDropdownPreference(
                         items = displayLabels,
@@ -620,7 +650,8 @@ internal fun MainActivity.SettingsContent(isWideScreen: Boolean) {
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                        .padding(horizontal = 12.dp)
+                        .padding(bottom = 12.dp),
                 ) {
                     TextField(
                         value = classicalFilters,
@@ -717,9 +748,11 @@ internal fun MainActivity.SettingsContent(isWideScreen: Boolean) {
                     mnnBackend = "3"; mnnsrLoadOpt = 0
                     mnnTuneMode = CommandParams.DEFAULT_TUNE_MODE
                     mnnAutoTile = 1; mnnAutoTileMargin = -1; mnnDownscaleInterp = 0
+                    themeMode = 0
                     hiddenPrograms.clear()
                     sp.edit()
                         .remove("mnnTuneMode")
+                        .remove("themeMode")
                         .remove("tuneModels")
                         .remove("mnnAutoTileMargin")
                         .putInt("mnnAutoTile", 1)
