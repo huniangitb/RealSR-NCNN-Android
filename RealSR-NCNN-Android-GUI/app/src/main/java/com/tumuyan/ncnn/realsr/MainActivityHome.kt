@@ -18,6 +18,8 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.width
@@ -27,6 +29,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -68,6 +71,9 @@ import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.TextButton
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.viewinterop.AndroidView
@@ -204,22 +210,16 @@ internal fun MainActivity.HomeContent(isWideScreen: Boolean) {
         )
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
             if (shouldUseTwoColumnHome(isWideScreen, maxWidth)) {
+                val availableHeight = maxHeight
                 Row(
                     modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
                     horizontalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
-                    LazyColumn(
-                        modifier = Modifier.width(360.dp).fillMaxHeight(),
-                        contentPadding = PaddingValues(bottom = 16.dp),
-                    ) {
-                        item(key = "commands") { HomeCommandCard() }
-                        item(key = "actions") { HomeActions() }
-                    }
+                    HomeControls(availableHeight, Modifier.width(360.dp).fillMaxHeight())
                     BoxWithConstraints(Modifier.weight(1f).fillMaxHeight()) {
                         val previewHeight = (maxHeight - 160.dp).coerceIn(320.dp, 720.dp)
                         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 16.dp)) {
                             item(key = "preview") { HomePreview(maxImageHeight = previewHeight) }
-                            item(key = "log") { HomeLog() }
                         }
                     }
                 }
@@ -236,7 +236,7 @@ internal fun MainActivity.HomeContent(isWideScreen: Boolean) {
                         item(key = "commands") { HomeCommandCard() }
                         item(key = "actions") { HomeActions() }
                         item(key = "preview") { HomePreview(420.dp) }
-                        item(key = "log") { HomeLog() }
+                        item(key = "log") { CollapsibleHomeLog() }
                     }
                     VerticalScrollBar(
                         adapter = rememberScrollBarAdapter(listState),
@@ -786,33 +786,62 @@ private fun MainActivity.ProcessingIndicator(imageView: SubsamplingScaleImageVie
 }
 
 @Composable
-private fun MainActivity.HomeLog() {
-    var expanded by rememberSaveable { mutableStateOf(false) }
-    if (log.isEmpty()) return
-    Card(Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
-        TextButton(
-            text = getString(if (expanded) R.string.home_hide_log else R.string.home_show_log),
-            onClick = { expanded = !expanded }, modifier = Modifier.fillMaxWidth(),
-        )
-        if (expanded) {
-            val shownLog = remember(log) {
-                if (log.length <= 16000) log else "…\n" + log.takeLast(16000)
-            }
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .background(MiuixTheme.colorScheme.surfaceContainerHigh),
-            ) {
-                SelectionContainer {
-                    Text(
-                        shownLog,
-                        modifier = Modifier.fillMaxWidth().padding(16.dp),
-                        style = MiuixTheme.textStyles.body1.copy(fontFamily = FontFamily.Monospace),
-                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                    )
+private fun MainActivity.HomeControls(availableHeight: Dp, modifier: Modifier) {
+    val density = LocalDensity.current
+    var headerHeight by remember { mutableStateOf(0.dp) }
+    val bottomPadding = 16.dp
+    // Short windows can scroll the whole column. Otherwise only the log needs to scroll.
+    Column(modifier.verticalScroll(rememberScrollState()).padding(bottom = bottomPadding)) {
+        val hasLog = log.isNotBlank()
+        Column(Modifier.onSizeChanged { headerHeight = with(density) { it.height.toDp() } }) {
+            HomeCommandCard()
+            HomeActions()
+            if (hasLog) SmallTitle(getString(R.string.home_log_title))
+        }
+        if (hasLog) {
+            val logHeight = (availableHeight - headerHeight - bottomPadding).coerceAtLeast(160.dp)
+            Card(Modifier.fillMaxWidth()) {
+                val scroll = rememberScrollState()
+                Box(Modifier.heightIn(max = logHeight).padding(vertical = 12.dp)) {
+                    DiagnosticText(log, Modifier.verticalScroll(scroll))
+                    Box(Modifier.matchParentSize()) {
+                        VerticalScrollBar(
+                            adapter = rememberScrollBarAdapter(scroll),
+                            modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight(),
+                        )
+                    }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun MainActivity.CollapsibleHomeLog() {
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    if (log.isBlank()) return
+    Card(Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
+        TextButton(
+            text = getString(if (expanded) R.string.home_hide_log else R.string.home_show_log),
+            onClick = { expanded = !expanded },
+            modifier = Modifier.fillMaxWidth(),
+        )
+        if (expanded) DiagnosticText(log, Modifier.padding(vertical = 12.dp))
+    }
+}
+
+@Composable
+private fun DiagnosticText(log: String, modifier: Modifier = Modifier) {
+    val shownLog = remember(log) {
+        if (log.length <= 16000) log else "…\n" + log.takeLast(16000)
+    }
+    SelectionContainer(modifier) {
+        Text(
+            shownLog,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+            style = MiuixTheme.textStyles.body2.copy(fontFamily = FontFamily.Monospace, lineHeight = 21.sp),
+            color = MiuixTheme.colorScheme.onSurfaceContainer,
+        )
     }
 }
 

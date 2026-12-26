@@ -19,6 +19,7 @@
     <string name="home_stop">Stop</string>
     <string name="home_share">Share</string>
     <string name="home_more">More</string>
+    <string name="home_log_title">Diagnostic log</string>
     <string name="home_hide_log">Hide diagnostic log</string>
     <string name="home_show_log">Show diagnostic log</string>
     <string name="home_image_tools">Image tools</string>

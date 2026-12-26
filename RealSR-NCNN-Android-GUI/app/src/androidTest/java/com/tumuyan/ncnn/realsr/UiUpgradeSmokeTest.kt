@@ -17,11 +17,21 @@ import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
 import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView
+import com.tumuyan.ncnn.realsr.ui.AppTheme
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertArrayEquals
@@ -501,6 +511,91 @@ class UiUpgradeSmokeTest {
         } finally {
             duplicateDoneNodes.forEach(AccessibilityNodeInfo::recycle)
         }
+    }
+
+    private fun showHomeWithLog(widthDp: Int, heightDp: Int, mode: Int): String {
+        val current = requireNotNull(activity)
+        awaitAssets(current)
+        val sample = "[test] diagnostic output"
+        instrumentation.runOnMainSync {
+            current.log = sample
+            val decor = current.window.decorView
+            val density = minOf(decor.width.toFloat() / widthDp, decor.height.toFloat() / heightDp)
+            current.setContent {
+                CompositionLocalProvider(LocalDensity provides Density(density)) {
+                    Box(Modifier.widthIn(max = widthDp.dp).heightIn(max = heightDp.dp)) {
+                        AppTheme(colorMode = mode) { current.MainScreen() }
+                    }
+                }
+            }
+        }
+        instrumentation.waitForIdleSync()
+        return sample
+    }
+
+    @Test
+    fun wideHomeKeepsDiagnosticLogBelowActions() {
+        val sample = showHomeWithLog(1100, 740, 2)
+        fun bounds(text: String): android.graphics.Rect {
+            val node = awaitNode { it.isVisibleToUser && it.text?.toString() == text }
+            return try { android.graphics.Rect().also(node::getBoundsInScreen) } finally { node.recycle() }
+        }
+        val logBounds = bounds(sample)
+        val runBounds = bounds(context.getString(R.string.run))
+        val previewBounds = bounds(context.getString(R.string.home_preview_title))
+        assertTrue(logBounds.top > runBounds.bottom && logBounds.right < previewBounds.left)
+        assertSingleVisibleText(context.getString(R.string.home_log_title))
+        val toggles = setOf(context.getString(R.string.home_show_log), context.getString(R.string.home_hide_log))
+        assertTrue(findNode { it.text?.toString() in toggles } == null)
+
+        val current = requireNotNull(activity)
+        instrumentation.runOnMainSync { current.log = (1..100).joinToString("\n") { "$sample $it" } }
+        var scrollNode: AccessibilityNodeInfo? = null
+        awaitCondition("A long log should have its own scrollable area below Run") {
+            if (android.os.Build.VERSION.SDK_INT >= 34) instrumentation.uiAutomation.clearCache()
+            scrollNode = findNode { node ->
+                val area = android.graphics.Rect().also(node::getBoundsInScreen)
+                node.isVisibleToUser && area.top >= runBounds.bottom && area.right < previewBounds.left &&
+                    node.actionList.any { it.id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id }
+            }
+            scrollNode != null
+        }
+        val scroll = requireNotNull(scrollNode)
+        try {
+            assertTrue(scroll.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id))
+            awaitCondition("Long logs must scroll independently of the action buttons") {
+                scroll.refresh() && scroll.actionList.any {
+                    it.id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP.id
+                }
+            }
+            assertEquals(runBounds, bounds(context.getString(R.string.run)))
+        } finally {
+            scroll.recycle()
+        }
+    }
+
+    @Test
+    fun phoneHomeCanExpandAndCollapseDiagnosticLog() {
+        val sample = showHomeWithLog(420, 1100, 1)
+        val show = context.getString(R.string.home_show_log)
+        val hide = context.getString(R.string.home_hide_log)
+        fun awaitLog(expanded: Boolean) {
+            val label = if (expanded) hide else show
+            awaitCondition("Expected log toggle $label and expanded=$expanded") {
+                // The same accessibility node is reused when only the button label changes.
+                if (android.os.Build.VERSION.SDK_INT >= 34) instrumentation.uiAutomation.clearCache()
+                val toggle = findNode { it.isVisibleToUser && it.text?.toString() == label }
+                val content = findNode { it.isVisibleToUser && it.text?.toString() == sample }
+                toggle?.recycle()
+                content?.recycle()
+                toggle != null && (content != null) == expanded
+            }
+        }
+        awaitLog(false)
+        clickText(show)
+        awaitLog(true)
+        clickText(hide)
+        awaitLog(false)
     }
 
     @Test
