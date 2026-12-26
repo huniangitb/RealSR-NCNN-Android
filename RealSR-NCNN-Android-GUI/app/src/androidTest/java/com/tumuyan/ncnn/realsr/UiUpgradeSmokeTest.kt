@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.PointF
 import android.os.ParcelFileDescriptor
@@ -503,6 +504,40 @@ class UiUpgradeSmokeTest {
     }
 
     @Test
+    fun comparisonUsesTheDrawnCropFromTheFirstFrameThroughZoomOut() {
+        val output = File(requireNotNull(workDirectory), "output.png")
+        writeImage(output, 256, 128)
+        val preview = Bitmap.createBitmap(128, 64, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.BLUE) }
+        val input = Bitmap.createBitmap(128, 64, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.RED) }
+        val frame = Bitmap.createBitmap(120, 240, Bitmap.Config.ARGB_8888)
+        instrumentation.runOnMainSync {
+            val view = ComparisonPreviewView(requireNotNull(activity))
+            try {
+                view.setImagePath(output.absolutePath, 1L, preview, 256, 128)
+                view.comparisonBitmap = input
+                view.layout(0, 0, frame.width, frame.height)
+                val canvas = Canvas(frame)
+                // Draw before the async decoder can deliver any callbacks to the main thread.
+                view.draw(canvas)
+                assertEquals("Original must fill the first cropped frame", Color.RED, frame.getPixel(10, 10))
+                assertEquals(Color.BLUE, frame.getPixel(110, 10))
+                view.setScaleAndCenter(view.minScale, PointF(128f, 64f))
+                frame.eraseColor(Color.BLACK)
+                view.draw(canvas)
+                assertEquals("Both halves must leave the fitted margins clear", Color.BLACK, frame.getPixel(10, 10))
+                assertEquals(Color.BLACK, frame.getPixel(110, 10))
+                assertEquals(Color.RED, frame.getPixel(10, 120))
+                assertEquals(Color.BLUE, frame.getPixel(110, 120))
+            } finally {
+                view.recycle()
+                input.recycle()
+                preview.recycle()
+                frame.recycle()
+            }
+        }
+    }
+
+    @Test
     fun fullscreenComparisonIsReadyOnFirstOpenAndCanBeReopened() {
         val current = requireNotNull(activity)
         awaitAssets(current)
@@ -534,12 +569,12 @@ class UiUpgradeSmokeTest {
             "The warmed before/after comparison should be available promptly on first entry",
             SystemClock.uptimeMillis() - openedAt < 1_000,
         )
-        var comparisonContainer: ComparisonPreviewContainer? = null
+        var comparisonView: ComparisonPreviewView? = null
         awaitCondition("Fullscreen image viewport must fill the available display area") {
             instrumentation.runOnMainSync {
-                comparisonContainer = comparisonContainers(current).singleOrNull()
+                comparisonView = previewViews(current).filterIsInstance<ComparisonPreviewView>().singleOrNull()
             }
-            comparisonContainer?.let { viewport ->
+            comparisonView?.let { viewport ->
                 val decor = current.window.decorView
                 viewport.width >= decor.width * 0.95f &&
                     viewport.height >= decor.height * 0.95f &&
@@ -549,7 +584,7 @@ class UiUpgradeSmokeTest {
         awaitCondition("Fullscreen output image must be ready before checking its edge pixels") {
             var ready = false
             instrumentation.runOnMainSync {
-                ready = (comparisonContainer?.getChildAt(0) as? SubsamplingScaleImageView)?.isReady == true
+                ready = comparisonView?.isReady == true
             }
             ready
         }
@@ -557,16 +592,19 @@ class UiUpgradeSmokeTest {
         val screenshot = takeScreenshot()
         try {
             val origin = IntArray(2)
-            instrumentation.runOnMainSync { comparisonContainer?.getLocationOnScreen(origin) }
+            instrumentation.runOnMainSync { comparisonView?.getLocationOnScreen(origin) }
             val edgePoints = listOf(
-                0.08f to 0.08f,
-                0.92f to 0.08f,
-                0.08f to 0.92f,
-                0.92f to 0.92f,
+                // Sample each edge away from the close button and the comparison labels.
+                0.30f to 0.08f,
+                0.70f to 0.08f,
+                0.30f to 0.92f,
+                0.70f to 0.92f,
+                0.08f to 0.50f,
+                0.92f to 0.50f,
             )
             edgePoints.forEach { (xFraction, yFraction) ->
-                val x = origin[0] + (comparisonContainer!!.width * xFraction).toInt()
-                val y = origin[1] + (comparisonContainer!!.height * yFraction).toInt()
+                val x = origin[0] + (comparisonView!!.width * xFraction).toInt()
+                val y = origin[1] + (comparisonView!!.height * yFraction).toInt()
                 val pixel = screenshot.getPixel(x, y)
                 assertTrue(
                     "Fullscreen image should reach the display edges without broad black margins " +
@@ -579,13 +617,12 @@ class UiUpgradeSmokeTest {
         }
         var fitScale = 0f
         instrumentation.runOnMainSync {
-            val viewport = requireNotNull(comparisonContainer)
-            val imageView = viewport.getChildAt(0) as SubsamplingScaleImageView
+            val imageView = requireNotNull(comparisonView)
             val initialScale = imageView.scale
             fitScale = imageView.minScale
             val cropScale = maxOf(
-                viewport.width.toFloat() / imageView.sWidth,
-                viewport.height.toFloat() / imageView.sHeight,
+                imageView.width.toFloat() / imageView.sWidth,
+                imageView.height.toFloat() / imageView.sHeight,
             )
             assertTrue(
                 "The maximum zoom must allow a low-resolution source to fill the fullscreen viewport",
@@ -601,8 +638,8 @@ class UiUpgradeSmokeTest {
             )
             assertTrue(
                 "The minimum zoom must fit the complete source inside the fullscreen viewport",
-                imageView.sWidth * fitScale <= viewport.width * 1.01f &&
-                    imageView.sHeight * fitScale <= viewport.height * 1.01f,
+                imageView.sWidth * fitScale <= imageView.width * 1.01f &&
+                    imageView.sHeight * fitScale <= imageView.height * 1.01f,
             )
             imageView.setScaleAndCenter(
                 fitScale,
@@ -612,7 +649,7 @@ class UiUpgradeSmokeTest {
         awaitCondition("The fullscreen image must zoom out from the initial crop") {
             var zoomedOut = false
             instrumentation.runOnMainSync {
-                val imageView = comparisonContainer?.getChildAt(0) as? SubsamplingScaleImageView
+                val imageView = comparisonView
                 zoomedOut = imageView != null && imageView.scale <= fitScale * 1.02f
             }
             zoomedOut
@@ -789,14 +826,6 @@ class UiUpgradeSmokeTest {
     private fun previewViews(current: Activity): List<SubsamplingScaleImageView> = buildList {
         fun collect(view: View) {
             if (view is SubsamplingScaleImageView) add(view)
-            if (view is ViewGroup) for (index in 0 until view.childCount) collect(view.getChildAt(index))
-        }
-        collect(current.window.decorView)
-    }
-
-    private fun comparisonContainers(current: Activity): List<ComparisonPreviewContainer> = buildList {
-        fun collect(view: View) {
-            if (view is ComparisonPreviewContainer) add(view)
             if (view is ViewGroup) for (index in 0 until view.childCount) collect(view.getChildAt(index))
         }
         collect(current.window.decorView)

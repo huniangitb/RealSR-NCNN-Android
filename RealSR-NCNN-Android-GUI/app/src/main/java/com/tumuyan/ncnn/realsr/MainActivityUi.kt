@@ -13,13 +13,11 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.focusable
@@ -61,7 +59,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -69,11 +66,6 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.graphics.FilterQuality
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.drawscope.DrawScope
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalDensity
@@ -87,7 +79,6 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.IntOffset
-import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import kotlin.math.roundToInt
@@ -356,8 +347,6 @@ private data class ComparisonPreviewData(
     val outputPreview: Bitmap,
     val outputWidth: Int,
     val outputHeight: Int,
-    /** Bitmap pixels per source-image pixel. */
-    val outputRatio: Float,
 ) {
     fun recycleUnpublished() {
         input.recycle()
@@ -384,7 +373,7 @@ private fun decodeComparisonPreviewData(inputPath: String, outputPath: String): 
     try {
         val inputPreview = decodeScaledBitmap(inputPath, targetWidth, targetHeight) ?: return null
         keepOutputPreview = true
-        return ComparisonPreviewData(inputPreview, outputPreview, outputWidth, outputHeight, ratio)
+        return ComparisonPreviewData(inputPreview, outputPreview, outputWidth, outputHeight)
     } finally {
         if (!keepOutputPreview) outputPreview.recycle()
     }
@@ -417,36 +406,6 @@ private fun decodeScaledBitmap(path: String, targetWidth: Int, targetHeight: Int
     }
 }
 
-private fun DrawScope.drawCenterCropped(image: ImageBitmap) {
-    val targetWidth = size.width.roundToInt().coerceAtLeast(1)
-    val targetHeight = size.height.roundToInt().coerceAtLeast(1)
-    val targetAspect = targetWidth.toFloat() / targetHeight
-    val imageAspect = image.width.toFloat() / image.height
-    val sourceWidth: Int
-    val sourceHeight: Int
-    val sourceX: Int
-    val sourceY: Int
-    if (imageAspect > targetAspect) {
-        sourceWidth = (image.height * targetAspect).roundToInt().coerceIn(1, image.width)
-        sourceHeight = image.height
-        sourceX = (image.width - sourceWidth) / 2
-        sourceY = 0
-    } else {
-        sourceWidth = image.width
-        sourceHeight = (image.width / targetAspect).roundToInt().coerceIn(1, image.height)
-        sourceX = 0
-        sourceY = (image.height - sourceHeight) / 2
-    }
-    drawImage(
-        image = image,
-        srcOffset = IntOffset(sourceX, sourceY),
-        srcSize = IntSize(sourceWidth, sourceHeight),
-        dstOffset = IntOffset.Zero,
-        dstSize = IntSize(targetWidth, targetHeight),
-        filterQuality = FilterQuality.Medium,
-    )
-}
-
 /** 全屏预览覆盖层:黑底全窗口显示处理结果, 支持左右拖动虚线对比处理前后图片 */
 @Composable
 private fun MainActivity.FullscreenPreviewOverlay(
@@ -467,19 +426,9 @@ private fun MainActivity.FullscreenPreviewOverlay(
         }
     }
     val previewPath = imagePath
-    var fullscreenImageReady by remember(previewPath, imageRevision, previewData) { mutableStateOf(false) }
     var dividerFraction by remember { mutableFloatStateOf(0.5f) }
     var previewWidth by remember { mutableIntStateOf(0) }
-    val previewViewRef = remember { arrayOfNulls<ComparisonPreviewContainer>(1) }
     val compareBitmap = previewData?.input
-    val compareRatio = previewData?.outputRatio ?: 1f
-    val outputBitmap = remember(previewData) { previewData?.outputPreview?.asImageBitmap() }
-    val inputBitmap = remember(previewData) { previewData?.input?.asImageBitmap() }
-    val liveImageAlpha by animateFloatAsState(
-        targetValue = if (fullscreenImageReady) 1f else 0f,
-        animationSpec = tween(220, easing = FastOutSlowInEasing),
-        label = "comparisonTileHandoff",
-    )
     val comparisonDescription = getString(R.string.preview_compare_position)
     val comparisonInteraction = remember { MutableInteractionSource() }
     val comparisonFocused by comparisonInteraction.collectIsFocusedAsState()
@@ -490,7 +439,6 @@ private fun MainActivity.FullscreenPreviewOverlay(
     }
     val setDividerFraction: (Float) -> Unit = { fraction ->
         dividerFraction = fraction.coerceIn(0f, 1f)
-        previewViewRef[0]?.dividerX = dividerFraction * previewWidth
     }
     Box(
         modifier = Modifier.fillMaxSize().background(Color.Black),
@@ -498,15 +446,11 @@ private fun MainActivity.FullscreenPreviewOverlay(
             Box(
                 modifier = imageModifier
                     .fillMaxSize()
-                    .onSizeChanged {
-                        previewWidth = it.width
-                        previewViewRef[0]?.dividerX = dividerFraction * it.width
-                    },
+                    .onSizeChanged { previewWidth = it.width },
             ) {
                 AndroidView(
-                    factory = { ctx -> ComparisonPreviewContainer(ctx) },
+                    factory = { ctx -> ComparisonPreviewView(ctx) },
                     update = { view ->
-                        previewViewRef[0] = view
                         if (previewPath != null) {
                             view.setImagePath(
                                 previewPath,
@@ -516,29 +460,15 @@ private fun MainActivity.FullscreenPreviewOverlay(
                                 previewData?.outputHeight ?: 0,
                             )
                         }
-                        view.onImageReady = { fullscreenImageReady = true }
                         view.comparisonBitmap = compareBitmap
-                        view.comparisonRatio = compareRatio
-                        view.dividerX = dividerFraction * previewWidth
+                        view.dividerFraction = dividerFraction
                     },
                     onRelease = { view ->
-                        previewViewRef[0] = null
-                        view.onImageReady = null
-                        view.release()
+                        view.comparisonBitmap = null
+                        view.recycle()
                     },
                     modifier = Modifier.fillMaxSize(),
                 )
-                if (previewData != null && outputBitmap != null && inputBitmap != null) {
-                    Canvas(
-                        modifier = Modifier.matchParentSize().graphicsLayer { alpha = 1f - liveImageAlpha },
-                    ) {
-                        drawCenterCropped(outputBitmap)
-                        drawContext.canvas.save()
-                        drawContext.canvas.clipRect(Rect(0f, 0f, dividerFraction * size.width, size.height))
-                        drawCenterCropped(inputBitmap)
-                        drawContext.canvas.restore()
-                    }
-                }
                 if (compareBitmap != null) {
                     Box(
                         modifier = Modifier
